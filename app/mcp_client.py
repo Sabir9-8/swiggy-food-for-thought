@@ -238,7 +238,8 @@ class BaseSwiggyMCPClient:
         self.nutrition = nutrition_extractor or NutritionExtractor(db_path=self.db_path)
         self.catalog_ttl_seconds = catalog_ttl_seconds
         self._catalog_cache: dict[tuple[str, str], tuple[float, list[CandidateItem]]] = {}
-        self._cached_default_address: tuple[float, str] | None = None
+        self._cached_default_address: tuple[float, str | None] | None = None
+        self._last_http_status: int | None = None
 
         if not self.db_path.exists():
             seed_database(self.db_path)
@@ -266,13 +267,33 @@ class BaseSwiggyMCPClient:
             return False
         return self.oauth.has_tokens(self.channel)
 
+    def _raise_mapped_live_error(self, exc: Exception) -> None:
+        if isinstance(exc, (OAuthError, LiveMCPError)):
+            raise exc
+        detail = _unwrap_exception_message(exc)
+        status_code = self._last_http_status
+        if status_code == 429 or "429" in detail:
+            raise LiveMCPError(
+                f"Swiggy {self.channel} MCP rate-limited (HTTP 429). Wait 1–2 minutes and retry."
+            ) from exc
+        if "server returned an error response" in detail.lower():
+            raise LiveMCPError(
+                f"Swiggy {self.channel} MCP rejected the request (likely temporary HTTP 429 rate limit). Wait 1–2 minutes and retry."
+            ) from exc
+        raise LiveMCPError(f"Live Swiggy {self.channel} MCP error: {detail}") from exc
+
     async def _run_with_token(
         self,
         token: str,
         fn: Callable[[ClientSession], Awaitable[T]],
     ) -> T:
+        self._last_http_status = None
         headers = {"Authorization": f"Bearer {token}"}
         async with create_mcp_http_client(headers=headers) as http_client:
+            async def _on_response(resp: httpx.Response) -> None:
+                self._last_http_status = resp.status_code
+
+            http_client.event_hooks["response"].append(_on_response)
             async with streamable_http_client(
                 self.endpoint_url, http_client=http_client, terminate_on_close=False
             ) as (read_stream, write_stream):
@@ -290,17 +311,20 @@ class BaseSwiggyMCPClient:
         try:
             return await self._run_with_token(token, fn)
         except Exception as exc:
-            if _is_unauthorized_error(exc):
+            if _is_unauthorized_error(exc) or self._last_http_status == 401:
                 refreshed = await self.oauth.get_valid_access_token(
                     self.channel, force_refresh=True
                 )
                 if refreshed:
-                    return await self._run_with_token(refreshed, fn)
+                    try:
+                        return await self._run_with_token(refreshed, fn)
+                    except Exception as retry_exc:
+                        self._raise_mapped_live_error(retry_exc)
                 raise OAuthError(
                     f"Swiggy {self.channel} MCP returned 401 Unauthorized and refresh failed. "
                     "Re-authenticate via /oauth/login (and close the Swiggy mobile app to prevent session conflicts)."
                 ) from exc
-            raise
+            self._raise_mapped_live_error(exc)
 
     async def _call_live_mcp_once(
         self,
@@ -322,19 +346,23 @@ class BaseSwiggyMCPClient:
         token = await self.oauth.get_valid_access_token(self.channel)
         if not token:
             raise OAuthError(f"Missing OAuth token for live Swiggy {self.channel} MCP")
+        self._last_http_status = None
         try:
             return await self._call_live_mcp_once(token, tool_name, arguments)
         except Exception as exc:
-            if _is_unauthorized_error(exc):
+            if _is_unauthorized_error(exc) or self._last_http_status == 401:
                 refreshed = await self.oauth.get_valid_access_token(
                     self.channel, force_refresh=True
                 )
                 if refreshed:
-                    return await self._call_live_mcp_once(refreshed, tool_name, arguments)
+                    try:
+                        return await self._call_live_mcp_once(refreshed, tool_name, arguments)
+                    except Exception as retry_exc:
+                        self._raise_mapped_live_error(retry_exc)
                 raise OAuthError(
                     f"Swiggy {self.channel} MCP returned 401 Unauthorized and refresh failed."
                 ) from exc
-            raise
+            self._raise_mapped_live_error(exc)
 
     async def list_live_tools(self) -> list[dict[str, Any]]:
         async def _list(session: ClientSession) -> list[dict[str, Any]]:
@@ -429,6 +457,8 @@ class BaseSwiggyMCPClient:
                 if self._is_live_ready():
                     self._cached_default_address = (time.time(), resolved)
                 return resolved
+        if self._is_live_ready():
+            self._cached_default_address = (time.time(), None)
         return None
 
     async def _resolve_location_args(
@@ -1344,14 +1374,23 @@ class SwiggyMCPGateway:
         dietary_preference: str = "veg",
         force_refresh: bool = False,
     ) -> list[CandidateItem]:
+        resolved_addr = address_id
+        resolved_lat = latitude
+        resolved_lng = longitude
+        if self.mode == "live" and resolved_addr is None and (resolved_lat is None or resolved_lng is None):
+            resolver = self.instamart if self.instamart._is_live_ready() else self.food
+            resolved_addr = await resolver.resolve_address_id(None)
+            if not resolved_addr:
+                resolved_lat, resolved_lng = CITY_COORDS.get(city.strip().lower(), (12.9716, 77.5946))
+
         tasks: list[Awaitable[list[CandidateItem]]] = []
         if channel_mode in {"instamart_only", "hybrid"}:
             tasks.append(
                 self.instamart.search_catalog(
                     city=city,
-                    address_id=address_id,
-                    latitude=latitude,
-                    longitude=longitude,
+                    address_id=resolved_addr,
+                    latitude=resolved_lat,
+                    longitude=resolved_lng,
                     dietary_preference=dietary_preference,
                     force_refresh=force_refresh,
                 )
@@ -1360,9 +1399,9 @@ class SwiggyMCPGateway:
             tasks.append(
                 self.food.search_catalog(
                     city=city,
-                    address_id=address_id,
-                    latitude=latitude,
-                    longitude=longitude,
+                    address_id=resolved_addr,
+                    latitude=resolved_lat,
+                    longitude=resolved_lng,
                     dietary_preference=dietary_preference,
                     force_refresh=force_refresh,
                 )

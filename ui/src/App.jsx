@@ -18,6 +18,16 @@ import {
 const API_BASE = import.meta.env.VITE_API_URL || '/api'
 const AUTH_BASE = import.meta.env.VITE_AUTH_BASE_URL || 'http://localhost:8000'
 
+async function parseJsonSafe(res) {
+  const text = await res.text()
+  if (!text) return {}
+  try {
+    return JSON.parse(text)
+  } catch {
+    return { detail: text }
+  }
+}
+
 const DIET_OPTIONS = [
   { id: 'veg', label: 'Veg' },
   { id: 'eggetarian', label: 'Eggetarian' },
@@ -115,7 +125,7 @@ export default function App() {
         qs.set('longitude', String(intake.longitude))
       }
       const res = await fetch(`${API_BASE}/locations/addresses?${qs.toString()}`)
-      const data = await res.json()
+      const data = await parseJsonSafe(res)
       if (res.status === 401 || data.needs_auth) {
         setNeedsAuth(true)
         throw new Error(
@@ -209,8 +219,8 @@ export default function App() {
         }),
       ])
       const [targetsJson, planJson] = await Promise.all([
-        targetsRes.json(),
-        planRes.json(),
+        parseJsonSafe(targetsRes),
+        parseJsonSafe(planRes),
       ])
       if (planRes.status === 401 || planJson.needs_auth) {
         setNeedsAuth(true)
@@ -275,7 +285,7 @@ export default function App() {
           longitude: intake.longitude,
         }),
       })
-      const syncData = await res.json()
+      const syncData = await parseJsonSafe(res)
       if (res.status === 401 || syncData.needs_auth) {
         setNeedsAuth(true)
         throw new Error(syncData.detail || 'Swiggy sign-in required to verify cart.')
@@ -306,8 +316,9 @@ export default function App() {
           top_k: 4,
         }),
       })
-      if (!res.ok) throw new Error('Recipe allocation request failed.')
-      setRecipeResult(await res.json())
+      const data = await parseJsonSafe(res)
+      if (!res.ok) throw new Error(data.detail || 'Recipe allocation request failed.')
+      setRecipeResult(data)
     } catch (err) {
       setError(err.message || 'Failed to load recipe allocation.')
     }

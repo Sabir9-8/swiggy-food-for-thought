@@ -1191,6 +1191,73 @@ def test_live_diet_allergen_fridge_and_food_variations_integrity(
     asyncio.run(_run())
 
 
+def test_addresses_and_tools_map_429_without_500_and_cache_empty_addresses(
+    seeded_db: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """Verify /locations/addresses and /mcp/tools map MCP errors to JSON 429/502 (never 500),
+    and negative address resolution (0 saved addresses) is cached across /im and /food."""
+    from fastapi.testclient import TestClient
+    import app.main as main_mod
+
+    oauth = OAuth2PKCEClient(token_path=tmp_path / "tok.json")
+    oauth.save_tokens("default", {"access_token": "tok_live"})
+    gw = SwiggyMCPGateway(db_path=seeded_db, use_mock=False, oauth_manager=oauth)
+
+    # 1. Verify _with_live_session / _call_live_mcp map rate-limit errors to LiveMCPError (JSON 429)
+    async def fail_session(*args, **kwargs):
+        raise RuntimeError("Server returned an error response")
+
+    monkeypatch.setattr(gw.instamart, "_run_with_token", fail_session)
+    monkeypatch.setenv("USE_MOCK_MCP", "false")
+    monkeypatch.setattr(main_mod, "_get_gateway", lambda: gw)
+
+    client = TestClient(main_mod.app)
+    r_addr = client.get("/locations/addresses")
+    assert r_addr.status_code == 429
+    assert "429" in r_addr.json()["detail"]
+
+    r_tools = client.get("/mcp/tools?server=im")
+    assert r_tools.status_code == 429
+    assert "429" in r_tools.json()["detail"]
+
+    # 2. Verify 0 saved addresses is cached and shared between /im and /food in hybrid mode
+    gw2 = SwiggyMCPGateway(db_path=seeded_db, use_mock=False, oauth_manager=oauth)
+    get_addr_calls = 0
+
+    async def fake_im_call(tool_name: str, arguments: dict):
+        nonlocal get_addr_calls
+        if tool_name == "get_addresses":
+            get_addr_calls += 1
+            return {"ok": True, "data": {"addresses": []}, "isError": False}
+        return {
+            "ok": True,
+            "data": {"products": [{"skuId": "s1", "spinId": "sp1", "displayName": "Rolled Oats", "price": 150, "quantityDescription": "1 kg", "inStock": True}]},
+            "isError": False,
+        }
+
+    async def fake_food_call(tool_name: str, arguments: dict):
+        nonlocal get_addr_calls
+        if tool_name == "get_addresses":
+            get_addr_calls += 1
+            return {"ok": True, "data": {"addresses": []}, "isError": False}
+        return {
+            "ok": True,
+            "data": {"items": [{"menu_item_id": "m1", "name": "Paneer Bowl", "price": 210, "restaurant_id": "r1", "restaurant_name": "FitBowl", "isVeg": 1, "inStock": 1}]},
+            "isError": False,
+        }
+
+    monkeypatch.setattr(gw2.instamart, "_call_live_mcp", fake_im_call)
+    monkeypatch.setattr(gw2.food, "_call_live_mcp", fake_food_call)
+
+    items = asyncio.run(gw2.fetch_candidates(channel_mode="hybrid", dietary_preference="veg"))
+    assert len(items) == 2
+    assert get_addr_calls == 1
+
+    # Second search on another diet still reuses cached negative address lookup (0 new get_addresses)
+    asyncio.run(gw2.fetch_candidates(channel_mode="hybrid", dietary_preference="non_veg"))
+    assert get_addr_calls == 1
+
+
 def _live_tests_enabled() -> bool:
     if os.getenv("RUN_LIVE_SWIGGY_MCP_TESTS", "0").strip() != "1":
         return False
