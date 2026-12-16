@@ -84,32 +84,45 @@ def parse_pack_or_portion(text: str, description: str = "") -> ParsedPackInfo:
 
     # Check multi-pack pattern like "2 x 200 g" or "4x250ml"
     multipack = re.search(
-        r"(\d+)\s*[x×]\s*(\d+(?:\.\d+)?)\s*(kg|g|gm|gms|grams|l|litre|liter|ml)\b",
+        r"(\d+)\s*[x×]\s*(\d+(?:\.\d+)?)\s*(kg|kgs|g|gm|gms|grams|l|ltr|ltrs|litre|liter|ml)\b",
         lower,
     )
     if multipack:
         count = int(multipack.group(1))
         val = float(multipack.group(2))
         unit = multipack.group(3)
-        unit_g = val * 1000.0 if unit in {"kg", "l", "litre", "liter"} else val
+        unit_g = val * 1000.0 if unit in {"kg", "kgs", "l", "ltr", "ltrs", "litre", "liter"} else val
         return ParsedPackInfo(
             raw_text=text,
             total_grams=round(count * unit_g, 2),
             unit_count=count,
             unit_grams=round(unit_g, 2),
-            is_liquid=unit in {"l", "litre", "liter", "ml"},
+            is_liquid=unit in {"l", "ltr", "ltrs", "litre", "liter", "ml"},
         )
 
-    # Extract explicit count like "6 pcs", "12 eggs", "5 sachets", "1 bowl"
+    # Extract explicit count like "6 pcs", "12 eggs", "pack of 6", "5 sachets", "1 bowl"
     count_match = re.search(
-        r"\b(\d+)\s*(pcs|pc|pieces|eggs|egg|sachets|sachet|packs|pack|bowls|bowl|thali|wraps|wrap|portion|servings)\b",
+        r"\b(\d+)\s*(pcs|pc|pieces|eggs|egg|sachets|sachet|packs|pack|bowls|bowl|thali|wraps|wrap|portion|servings|serves|serve)\b",
         lower,
     )
-    unit_count = int(count_match.group(1)) if count_match else None
+    pack_of_match = re.search(
+        r"\b(?:pack|box|set|combo|tray|carton)\s+of\s+(\d+)\b",
+        lower,
+    )
+    serve_of_match = re.search(r"\bserves?\s+(\d+)\b", lower)
+    unit_count = (
+        int(count_match.group(1))
+        if count_match
+        else int(pack_of_match.group(1))
+        if pack_of_match
+        else int(serve_of_match.group(1))
+        if serve_of_match
+        else None
+    )
 
-    # Extract explicit weight/volume like "(330 g)", "500g", "1.5 kg", "1 L", "200 ml"
+    # Extract explicit weight/volume like "(330 g)", "500g", "1.5 kg", "1 L", "200ml", "1 Ltr"
     weight_match = re.search(
-        r"(\d+(?:\.\d+)?)\s*(kg|kgs|g|gm|gms|grams|l|litre|liter|ml)\b",
+        r"(\d+(?:\.\d+)?)\s*(kg|kgs|g|gm|gms|grams|l|ltr|ltrs|litre|liter|ml)\b",
         lower,
     )
     total_grams: float | None = None
@@ -117,8 +130,8 @@ def parse_pack_or_portion(text: str, description: str = "") -> ParsedPackInfo:
     if weight_match:
         val = float(weight_match.group(1))
         unit = weight_match.group(2)
-        is_liquid = unit in {"l", "litre", "liter", "ml"}
-        if unit in {"kg", "kgs", "l", "litre", "liter"}:
+        is_liquid = unit in {"l", "ltr", "ltrs", "litre", "liter", "ml"}
+        if unit in {"kg", "kgs", "l", "ltr", "ltrs", "litre", "liter"}:
             total_grams = val * 1000.0
         else:
             total_grams = val
@@ -144,7 +157,7 @@ def _normalize_text(value: str) -> str:
 
 
 def _make_cache_key(name: str, pack_or_portion: str) -> str:
-    canonical = f"{_normalize_text(name)}|{_normalize_text(pack_or_portion)}"
+    canonical = f"v2|{_normalize_text(name)}|{_normalize_text(pack_or_portion)}"
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -307,8 +320,26 @@ class NutritionExtractor:
         best_score = 0.0
         query_tokens = set(norm_query.split())
 
+        # Avoid letting pure supplement entries ("Whey Protein Powder") hijack composite foods
+        # like "High Protein Oats Whey Protein Added" or "Whey Protein Milkshake".
+        food_carriers = {
+            "oats", "oat", "muesli", "granola", "cereal", "bread", "roti",
+            "biscuit", "cookie", "pancake", "lassi", "milk", "curd", "yogurt",
+            "yoghurt", "shake", "smoothie", "bar", "chocolate", "butter",
+            "sandwich", "bowl", "salad", "biryani", "wrap", "paratha", "khichdi",
+        }
+        has_food_carrier = bool(query_tokens & food_carriers)
+
         for norm_cand, entry in search_index:
             cand_tokens = set(norm_cand.split())
+            cat = str(entry.get("category", "")).lower()
+            ref_name_l = str(entry.get("name", "")).lower()
+            if (
+                has_food_carrier
+                and (cat in {"supplement", "supplements"} or "whey" in ref_name_l or "casein" in ref_name_l)
+                and not (query_tokens & {"powder", "isolate", "concentrate", "sachet", "sachets", "scoop"})
+            ):
+                continue
             w_score = fuzz.WRatio(norm_query, norm_cand)
             sort_score = fuzz.token_sort_ratio(norm_query, norm_cand)
             # Full multi-word or exact token containment (e.g. "malai paneer" inside "amul fresh malai paneer block")
@@ -481,5 +512,85 @@ class NutritionExtractor:
                 parsed=parsed,
             )
 
+        breakdown = self._apply_explicit_macro_claims(
+            name=name,
+            description=description,
+            parsed=parsed,
+            breakdown=breakdown,
+        )
         self._save_cache(cache_key, name, pack_or_portion, breakdown)
+        return breakdown
+
+    @staticmethod
+    def _apply_explicit_macro_claims(
+        name: str,
+        description: str,
+        parsed: ParsedPackInfo,
+        breakdown: NutritionBreakdown,
+    ) -> NutritionBreakdown:
+        """Apply explicit label claims like '27% Protein', '[44g Protein]', or '480 kcal'."""
+        combined = f"{name} {description}".lower()
+        effective_g = breakdown.parsed_weight_g or parsed.total_grams
+
+        # 1. Explicit percentage protein claim (e.g. "27% Protein" on 500 g oats -> 135g protein)
+        pct_match = re.search(
+            r"(?:(\d+(?:\.\d+)?)\s*%\s*protein|protein\s*(\d+(?:\.\d+)?)\s*%)",
+            combined,
+        )
+        if pct_match and effective_g and effective_g > 0:
+            pct = float(pct_match.group(1) or pct_match.group(2))
+            if 1.0 <= pct <= 95.0:
+                declared_p = round(effective_g * (pct / 100.0), 1)
+                delta_kcal = (declared_p - breakdown.protein_g) * 4.0
+                new_kcal = round(max(declared_p * 4.0, breakdown.calories_kcal + delta_kcal), 1)
+                breakdown = breakdown.model_copy(
+                    update={
+                        "protein_g": declared_p,
+                        "calories_kcal": new_kcal,
+                        "confidence": max(breakdown.confidence, 0.88),
+                    }
+                )
+
+        # 2. Explicit gram protein claim on dishes / RTD drinks (e.g. "[44g Protein]", "15g dairy protein")
+        gram_match = re.search(
+            r"(?<!\d)(\d+(?:\.\d+)?)\s*g\s+(?:[a-z]+\s+){0,2}protein\b",
+            combined,
+        )
+        per_serving_hint = any(
+            kw in combined for kw in ("per serve", "per serving", "per scoop", "per 100", "per sachet")
+        )
+        bulk_powder = (
+            any(kw in combined for kw in ("whey", "isolate", "concentrate", "mass gainer", "powder"))
+            and (effective_g or 0.0) >= 400.0
+            and parsed.unit_count in {None, 1}
+        )
+        if gram_match and not per_serving_hint and not bulk_powder:
+            declared_p = float(gram_match.group(1))
+            if 2.0 <= declared_p <= 150.0:
+                if (effective_g or 0.0) <= 650.0 or any(
+                    kw in combined
+                    for kw in (
+                        "sandwich", "bowl", "salad", "wrap", "burger", "biryani",
+                        "roll", "meal", "thali", "lassi", "shake", "bar", "khichdi",
+                    )
+                ):
+                    delta_kcal = (declared_p - breakdown.protein_g) * 4.0
+                    new_kcal = round(max(declared_p * 4.0, breakdown.calories_kcal + delta_kcal), 1)
+                    breakdown = breakdown.model_copy(
+                        update={
+                            "protein_g": round(declared_p, 1),
+                            "calories_kcal": new_kcal,
+                            "confidence": max(breakdown.confidence, 0.88),
+                        }
+                    )
+
+        # 3. Explicit calorie label on single dish/pack when not "per 100"
+        kcal_match = re.search(r"(?<!\d)(\d{2,4}(?:\.\d+)?)\s*k?cal\b", combined)
+        if kcal_match and "per 100" not in combined and "per serve" not in combined:
+            declared_kcal = float(kcal_match.group(1))
+            if 40.0 <= declared_kcal <= 2500.0:
+                breakdown = breakdown.model_copy(
+                    update={"calories_kcal": round(declared_kcal, 1)}
+                )
+
         return breakdown

@@ -815,7 +815,7 @@ export default function App() {
                     {plan.total_protein_g.toFixed(0)}g
                   </div>
                   <div className="mt-1 text-xs text-stone-500">
-                    Target {targets?.weekly_protein_g.toFixed(0)}g ({plan.protein_attainment_pct}%)
+                    Target {(plan.targets?.weekly_protein_g ?? targets?.weekly_protein_g ?? 0).toFixed(0)}g ({plan.protein_attainment_pct}%)
                   </div>
                 </div>
 
@@ -828,7 +828,7 @@ export default function App() {
                     {plan.total_calories_kcal.toFixed(0)}
                   </div>
                   <div className="mt-1 text-xs text-stone-500">
-                    Target {targets?.weekly_calories_kcal.toFixed(0)} kcal ({plan.calorie_attainment_pct}%)
+                    Target {(plan.targets?.weekly_calories_kcal ?? targets?.weekly_calories_kcal ?? 0).toFixed(0)} kcal ({plan.calorie_attainment_pct}%)
                   </div>
                 </div>
               </div>
@@ -884,28 +884,57 @@ export default function App() {
                   </div>
                 </div>
 
-                {syncResult && (
-                  <div className="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800">
-                    <div className="font-semibold">
-                      Cart Synced ({syncResult.mcp_mode.toUpperCase()}) · Verified Total: ₹
-                      {syncResult.grand_verified_total_inr.toFixed(2)}
+                {plan.food_items?.length > 1 &&
+                  new Set(
+                    plan.food_items
+                      .map((r) => r.item.restaurant_id || r.item.brand_or_restaurant)
+                      .filter(Boolean)
+                  ).size > 1 && (
+                    <div className="mb-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                      Swiggy Food cart supports 1 restaurant at a time. Enable{' '}
+                      <strong>Single-restaurant Food cart</strong> to match the whole Food cart, or{' '}
+                      Fill Swiggy Cart will sync the primary restaurant and list skipped items.
                     </div>
-                    {syncResult.details.map((d, i) => (
-                      <div key={i} className="mt-0.5 text-emerald-700">
-                        {d}
+                  )}
+
+                {syncResult && (() => {
+                  const hasWarning =
+                    !syncResult.synced ||
+                    (syncResult.trimmed_items?.length ?? 0) > 0 ||
+                    syncResult.details.some(
+                      (d) => d.toLowerCase().includes('skipped') || d.toLowerCase().includes('read-only')
+                    )
+                  return (
+                    <div
+                      className={`mb-4 rounded-xl border p-3 text-xs ${hasWarning
+                        ? 'border-amber-200 bg-amber-50 text-amber-900'
+                        : 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                        }`}
+                    >
+                      <div className="font-semibold">
+                        Cart Synced ({syncResult.mcp_mode.toUpperCase()}) · Verified Total: ₹
+                        {syncResult.grand_verified_total_inr.toFixed(2)}
                       </div>
-                    ))}
-                  </div>
-                )}
+                      {syncResult.details.map((d, i) => (
+                        <div
+                          key={i}
+                          className={`mt-0.5 ${hasWarning ? 'text-amber-800' : 'text-emerald-700'}`}
+                        >
+                          {d}
+                        </div>
+                      ))}
+                    </div>
+                  )
+                })()}
 
                 <div className="divide-y divide-stone-100">
                   {plan.items.map((row) => (
                     <div
-                      key={row.item.item_id}
+                      key={`${row.item.channel}:${row.item.item_id}`}
                       className="flex flex-wrap items-center justify-between gap-3 py-3"
                     >
                       <div>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span
                             className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${row.item.channel === 'instamart'
                               ? 'bg-blue-50 text-blue-700'
@@ -922,6 +951,11 @@ export default function App() {
                           </span>
                         </div>
                         <div className="mt-1 flex flex-wrap gap-3 text-[11px] text-stone-500">
+                          {row.item.brand_or_restaurant && (
+                            <span className="font-medium text-stone-600">
+                              {row.item.brand_or_restaurant}
+                            </span>
+                          )}
                           <span>{row.item.pack_or_portion}</span>
                           <span>{row.total_protein_g.toFixed(1)}g protein</span>
                           <span>{row.total_calories_kcal.toFixed(0)} kcal</span>

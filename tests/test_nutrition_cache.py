@@ -141,3 +141,38 @@ def test_nutrition_cache_ttl_auto_expiry_and_deletion(tmp_path: Path) -> None:
     )
     assert third.source == "structured_fallback"
 
+
+def test_real_swiggy_oats_and_declared_protein_claims(tmp_path: Path) -> None:
+    """Verify 'Whey Protein Added' oats don't mis-match pure Whey Powder (380g) and honor explicit macro tags."""
+    from app.nutrition import parse_pack_or_portion
+
+    db_file = tmp_path / "claims.db"
+    seed_database(db_file, force=True)
+    extractor = NutritionExtractor(db_file)
+
+    # Bug regression: Sundrop Oats 27% Protein Whey Protein Added (500 g) -> 135g protein, not 380g
+    oats = extractor.extract(
+        "Sundrop Heart High Protein Oats 27% Protein Zero Sugar Added Whey Protein Added Chocolate",
+        "500 g",
+    )
+    assert oats.protein_g == pytest.approx(135.0, abs=0.5)
+    assert oats.matched_reference_name == "Rolled Oats"
+
+    # Swiggy Food declared protein claim on dish name
+    sandwich = extractor.extract(
+        "Overload Chicken Mighty Sandwich [44g Protein]",
+        "1 portion (260 g)",
+    )
+    assert sandwich.protein_g == pytest.approx(44.0, abs=0.5)
+
+    # Pack-of-N and unitless ml/Ltr pack parsing
+    pack_6 = parse_pack_or_portion("Pack of 6 (600ml)")
+    assert pack_6.unit_count == 6
+    assert pack_6.total_grams == pytest.approx(600.0)
+    assert pack_6.unit_grams == pytest.approx(100.0)
+
+    ltr_1 = parse_pack_or_portion("1 Ltr")
+    assert ltr_1.total_grams == pytest.approx(1000.0)
+    assert ltr_1.is_liquid is True
+
+

@@ -162,12 +162,20 @@ def optimize_cart(
                 key = it.restaurant_id or it.brand_or_restaurant or "default"
                 by_rest.setdefault(key, []).append(it)
             if len(by_rest) > 1:
-                best_rest = max(
-                    by_rest,
-                    key=lambda k: sum(
-                        _item_macros(x)[0] / max(1.0, x.price_inr) for x in by_rest[k]
-                    ),
-                )
+                def _rest_score(key: str) -> tuple[int, float, int, float]:
+                    items_r = by_rest[key]
+                    max_cap = sum(x.price_inr * x.max_weekly_units for x in items_r)
+                    # Prefer restaurants that can reach the +/-10% budget floor and offer diverse high-protein dishes
+                    can_reach_floor = 1 if (intake.channel_mode != "food_only" or max_cap >= budget_min) else 0
+                    total_protein_cap = sum(
+                        _item_macros(x)[0] * x.max_weekly_units for x in items_r
+                    )
+                    efficiency = sum(
+                        _item_macros(x)[0] / max(1.0, x.price_inr) for x in items_r
+                    )
+                    return (can_reach_floor, min(total_protein_cap, targets.weekly_protein_g), len(items_r), efficiency)
+
+                best_rest = max(by_rest, key=_rest_score)
                 eligible = [
                     it
                     for it in eligible
@@ -255,7 +263,10 @@ def optimize_cart(
             )
             if total_cost + best_im.price_inr <= budget_max:
                 add_unit(best_im)
-            if total_cost + best_fd.price_inr <= budget_max:
+            if (
+                total_cost + best_fd.price_inr <= budget_max
+                and best_fd.price_inr <= budget_max * 0.65
+            ):
                 add_unit(best_fd)
 
     # Phase 2: Two-stage greedy fill (Pass A: variety-capped, Pass B: sparse-pool / floor top-up)

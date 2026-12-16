@@ -363,8 +363,9 @@ async def sync_cart(request: CartSyncRequest):
     budget_max = round(request.weekly_budget_inr * 1.10, 2)
     trimmed_items: list[str] = []
 
-    while response.grand_verified_total_inr > budget_max and working_items:
-        # Pick lowest protein-per-rupee unit to trim
+    def _trim_one_lowest_value_unit() -> str | None:
+        if not working_items:
+            return None
         worst_idx = min(
             range(len(working_items)),
             key=lambda idx: (
@@ -375,11 +376,36 @@ async def sync_cart(request: CartSyncRequest):
             ),
         )
         target = working_items[worst_idx]
-        trimmed_items.append(target.name)
+        name = target.name
         if target.quantity > 1:
             target.quantity -= 1
         else:
             working_items.pop(worst_idx)
+        return name
+
+    max_rounds = 12
+    rounds = 0
+    while response.grand_verified_total_inr > budget_max and working_items and rounds < max_rounds:
+        rounds += 1
+        excess = response.grand_verified_total_inr - budget_max
+        removed_price = 0.0
+        # Batch enough lowest protein/rupee units to cover observed excess before re-hitting MCP
+        while working_items and (removed_price < excess or not trimmed_items):
+            worst_idx = min(
+                range(len(working_items)),
+                key=lambda idx: (
+                    gateway.resolve_item_protein(working_items[idx])
+                    / max(1.0, working_items[idx].unit_price_inr),
+                    gateway.resolve_item_protein(working_items[idx]),
+                    -working_items[idx].quantity,
+                ),
+            )
+            removed_price += working_items[worst_idx].unit_price_inr
+            name = _trim_one_lowest_value_unit()
+            if name:
+                trimmed_items.append(name)
+            if removed_price >= excess:
+                break
 
         response = await gateway.sync_and_verify(
             items=working_items,

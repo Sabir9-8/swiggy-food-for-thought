@@ -512,8 +512,12 @@ class BaseSwiggyMCPClient:
                 return ["oats", "eggs"]
             return ["oats", "paneer"]
 
-        if dietary_preference == "non_veg":
-            return ["protein", "chicken"]
+        if self.channel == "food":
+            if dietary_preference == "non_veg":
+                return ["protein", "chicken"]
+            if dietary_preference == "jain":
+                return ["khichdi", "paneer"]
+            return ["protein", "paneer"]
         return ["protein"]
 
     async def _invoke_calls_batch(
@@ -530,9 +534,13 @@ class BaseSwiggyMCPClient:
             out: list[dict[str, Any]] = []
             for idx, (tool, args) in enumerate(calls):
                 if idx > 0:
-                    await asyncio.sleep(0.4)
+                    await asyncio.sleep(0.6)
                 res = await session.call_tool(tool, args)
-                out.append(unwrap_mcp_result(res))
+                parsed = unwrap_mcp_result(res)
+                out.append(parsed)
+                err_msg = str(parsed.get("error") or "").lower()
+                if "429" in err_msg or "rate limit" in err_msg:
+                    break
             return out
 
         return await self._with_live_session(_batch)
@@ -635,19 +643,171 @@ class BaseSwiggyMCPClient:
     def _diet_from_row(row: dict[str, Any]) -> str:
         if row.get("diet_classification"):
             return str(row["diet_classification"])
+
+        text = " ".join(
+            str(row.get(k) or "")
+            for k in ("displayName", "name", "description", "category")
+        ).lower()
+        meat_kw = (
+            "chicken", "mutton", "lamb", "fish", "prawn", "shrimp", "tuna",
+            "salmon", "bacon", "ham", "keema", "pepperoni", "turkey", "seafood", "meat",
+        )
+        egg_kw = ("egg", "eggs", "omelette", "omelet", "bhurji", "anda", "frittata")
+        has_meat = any(re.search(rf"\b{k}s?\b", text) for k in meat_kw)
+        has_egg = (
+            "eggless" not in text
+            and any(re.search(rf"\b{k}\b", text) for k in egg_kw)
+        )
+
         veg_cls = str(row.get("vegClassifier") or "").upper()
-        if veg_cls == "VEG":
-            return "veg"
-        if veg_cls == "NON_VEG":
-            return "non_veg"
+        is_veg = row.get("isVeg")
+
         if veg_cls == "EGG":
             return "eggetarian"
-        is_veg = row.get("isVeg")
-        if is_veg is True:
-            return "veg"
-        if is_veg is False:
+        if veg_cls == "NON_VEG" or is_veg in (False, 0, "0", "false", "False"):
+            if has_egg and not has_meat:
+                return "eggetarian"
             return "non_veg"
+
+        if has_meat:
+            return "non_veg"
+        if has_egg:
+            return "eggetarian"
+
+        # Explicit Jain or clean Jain-compatible Instamart staples (no onion/garlic/root veg)
+        if "jain" in text or "no onion" in text or "without onion" in text:
+            return "jain"
+
+        non_jain_kw = (
+            "onion", "garlic", "pyaz", "lehsun", "potato", "aloo", "ginger",
+            "carrot", "beetroot", "radish", "mooli", "mushroom", "biryani", "tikka",
+            "gravy", "masala", "curry", "sandwich", "burger", "pizza", "wrap", "bread",
+        )
+        is_explicit_veg = veg_cls == "VEG" or is_veg in (True, 1, "1", "true", "True")
+        channel = str(row.get("channel") or "").lower()
+        jain_staple_kw = (
+            "paneer", "whey", "oats", "quinoa", "poha", "tofu", "soya",
+            "chana", "sattu", "besan", "dal", "moong", "toor", "masoor",
+            "rajma", "peanut", "almond",
+        )
+        if is_explicit_veg and channel != "food":
+            if any(k in text for k in jain_staple_kw) and not any(k in text for k in non_jain_kw):
+                return "jain"
         return "veg"
+
+    @staticmethod
+    def _infer_live_metadata(
+        name: str,
+        description: str,
+        category: str,
+        channel: ItemChannel,
+        price_inr: float,
+        weight_g: float | None,
+        diet_cls: str,
+    ) -> dict[str, Any]:
+        """Infer missing allergens, appliances, fridge, prep_time, and cap for live MCP items."""
+        text = f"{name} {description} {category}".lower()
+
+        allergens: list[str] = []
+        dairy_free = "dairy free" in text or "dairy-free" in text or "vegan" in text
+        non_dairy_butter = any(
+            k in text for k in ("peanut butter", "almond butter", "cashew butter", "nut butter", "cocoa butter")
+        )
+        has_butter = re.search(r"\bbutter\b", text) is not None and not non_dairy_butter
+        dairy_kw = (
+            "milk", "curd", "dahi", "yogurt", "yoghurt", "paneer", "cheese",
+            "ghee", "whey", "lassi", "buttermilk", "chaas", "cream", "khoya",
+            "malai", "makhani", "casein", "kheer",
+        )
+        if not dairy_free and (has_butter or any(re.search(rf"\b{k}\b", text) for k in dairy_kw)):
+            allergens.append("dairy")
+
+        gluten_free = "gluten free" in text or "gluten-free" in text
+        gluten_kw = (
+            "wheat", "atta", "maida", "bread", "roti", "chapati", "paratha",
+            "naan", "kulcha", "pasta", "noodles", "vermicelli", "suji",
+            "semolina", "rava", "biscuit", "cookie", "bun", "wrap", "sandwich", "burger",
+        )
+        if not gluten_free and any(re.search(rf"\b{k}\b", text) for k in gluten_kw):
+            allergens.append("gluten")
+
+        if any(re.search(rf"\b{k}\b", text) for k in ("soy", "soya", "tofu", "edamame", "tempeh")):
+            allergens.append("soy")
+
+        if any(re.search(rf"\b{k}s?\b", text) for k in ("peanut", "groundnut", "moongfali", "singdana")):
+            allergens.append("peanut")
+
+        egg_kw = ("egg", "eggs", "omelette", "omelet", "bhurji", "anda", "frittata", "mayo", "mayonnaise")
+        if diet_cls == "eggetarian" or (
+            "eggless" not in text and any(re.search(rf"\b{k}\b", text) for k in egg_kw)
+        ):
+            allergens.append("egg")
+
+        if channel == "food":
+            return {
+                "allergens": allergens,
+                "prep_time_min": 0,
+                "appliance_options": [],
+                "requires_fridge": False,
+                "max_weekly_units": 4 if price_inr >= 150 else 6,
+            }
+
+        # Instamart cooking/fridge requirements
+        prep_time = 0
+        appliances: list[list[str]] = []
+        requires_fridge = False
+
+        if any(k in text for k in ("chicken", "mutton", "fish", "prawn", "meat", "fillet", "keema")):
+            prep_time = 18
+            appliances = [["induction", "pan"], ["gas_stove", "pan"], ["microwave"]]
+            requires_fridge = True
+        elif "egg" in allergens and "mayo" not in text:
+            prep_time = 10
+            appliances = [
+                ["kettle"], ["induction", "pot"], ["gas_stove", "pot"],
+                ["induction", "pan"], ["gas_stove", "pan"],
+            ]
+            requires_fridge = (weight_g or 0) >= 500
+        elif "paneer" in text and "tofu" not in text:
+            prep_time = 10
+            appliances = [["induction", "pan"], ["gas_stove", "pan"], ["microwave"]]
+            requires_fridge = True
+        elif any(k in text for k in ("curd", "dahi", "yogurt", "yoghurt")) or (
+            "milk" in text and not any(k in text for k in ("uht", "tetra", "powder", "shake", "oat"))
+        ):
+            prep_time = 0
+            appliances = []
+            requires_fridge = True
+        elif "soya chunk" in text or "soya mini" in text or "soya granules" in text:
+            prep_time = 12
+            appliances = [["kettle"], ["induction", "pot"], ["gas_stove", "pot"]]
+        elif any(k in text for k in ("oats", "poha", "muesli")):
+            if "muesli" in text:
+                prep_time = 0
+            else:
+                prep_time = 6
+                appliances = [
+                    ["kettle"], ["microwave"], ["induction", "pot"],
+                    ["gas_stove", "pot"], ["induction", "pan"], ["gas_stove", "pan"],
+                ]
+        elif any(k in text for k in ("dal", "rajma", "chole", "quinoa", "besan")):
+            prep_time = 15
+            appliances = [["induction", "pot"], ["gas_stove", "pot"], ["kettle"]]
+
+        if (weight_g or 0) >= 900 or price_inr >= 500:
+            max_units = 2
+        elif (weight_g or 0) >= 400 or price_inr >= 250:
+            max_units = 3
+        else:
+            max_units = 5
+
+        return {
+            "allergens": allergens,
+            "prep_time_min": prep_time,
+            "appliance_options": appliances,
+            "requires_fridge": requires_fridge,
+            "max_weekly_units": max_units,
+        }
 
     @staticmethod
     def _default_variant_price(row: dict[str, Any]) -> float | None:
@@ -765,13 +925,39 @@ class BaseSwiggyMCPClient:
             pack_or_portion=pack,
             description=desc,
         )
-        diet_cls = self._diet_from_row({**base, **row})
+        merged_meta = {**base, **row, "channel": self.channel}
+        diet_cls = self._diet_from_row(merged_meta)
         rest_id = row.get("restaurant_id") or row.get("restaurantId") or base.get("restaurant_id")
         spin_id = row.get("spinId")
         food_variants: list[dict[str, Any]] = []
         food_variants_v2: list[dict[str, Any]] = []
         if self.channel == "food":
             food_variants, food_variants_v2 = self._extract_default_food_variants(row)
+
+        category_val = str(row.get("category") or base.get("category") or "general")
+        inferred = self._infer_live_metadata(
+            name=str(name),
+            description=desc,
+            category=category_val,
+            channel=self.channel,
+            price_inr=max(1.0, price_val),
+            weight_g=nutrition.parsed_weight_g,
+            diet_cls=diet_cls,
+        )
+        explicit_allergens = row.get("allergens") if "allergens" in row else base.get("allergens")
+        explicit_appliances = (
+            row.get("appliance_options")
+            if "appliance_options" in row
+            else base.get("appliance_options")
+        )
+        explicit_prep = row.get("prep_time_min") if "prep_time_min" in row else base.get("prep_time_min")
+        explicit_fridge = (
+            row.get("requires_fridge")
+            if "requires_fridge" in row
+            else base.get("requires_fridge")
+        )
+        explicit_max_units = row.get("max_weekly_units")
+
         return CandidateItem(
             item_id=str(
                 row.get("skuId")
@@ -783,7 +969,7 @@ class BaseSwiggyMCPClient:
             ),
             name=str(name),
             channel=self.channel,
-            category=str(row.get("category") or base.get("category") or "general"),
+            category=category_val,
             brand_or_restaurant=str(
                 row.get("brandName")
                 or row.get("brand")
@@ -796,12 +982,24 @@ class BaseSwiggyMCPClient:
             pack_or_portion=pack,
             price_inr=max(1.0, price_val),
             diet_classification=diet_cls,  # type: ignore[arg-type]
-            allergens=row.get("allergens", base.get("allergens", [])),
-            prep_time_min=int(row.get("prep_time_min", 0)),
-            appliance_options=row.get("appliance_options", []),
-            requires_fridge=bool(row.get("requires_fridge", False)),
+            allergens=explicit_allergens if explicit_allergens is not None else inferred["allergens"],
+            prep_time_min=int(explicit_prep) if explicit_prep is not None else inferred["prep_time_min"],
+            appliance_options=(
+                explicit_appliances
+                if explicit_appliances is not None
+                else inferred["appliance_options"]
+            ),
+            requires_fridge=(
+                bool(explicit_fridge)
+                if explicit_fridge is not None
+                else inferred["requires_fridge"]
+            ),
             servings_per_unit=int(row.get("servings_per_unit", 1)),
-            max_weekly_units=int(row.get("max_weekly_units", 7)),
+            max_weekly_units=(
+                int(explicit_max_units)
+                if explicit_max_units is not None
+                else inferred["max_weekly_units"]
+            ),
             nutrition=nutrition,
             description=desc,
             restaurant_id=str(rest_id) if rest_id else None,
@@ -834,7 +1032,17 @@ class BaseSwiggyMCPClient:
             if not isinstance(row, dict):
                 continue
             variations = row.get("variations")
-            if isinstance(variations, list) and variations:
+            looks_like_instamart_skus = (
+                self.channel == "instamart"
+                or (
+                    isinstance(variations, list)
+                    and any(
+                        isinstance(v, dict) and ("skuId" in v or "spinId" in v)
+                        for v in variations
+                    )
+                )
+            )
+            if isinstance(variations, list) and variations and looks_like_instamart_skus:
                 for var in variations:
                     if isinstance(var, dict):
                         if var.get("isInStockAndAvailable") is False:
@@ -1161,7 +1369,9 @@ class SwiggyMCPGateway:
             )
         candidates: list[CandidateItem] = []
         if self.mode == "live":
-            for coro in tasks:
+            for idx, coro in enumerate(tasks):
+                if idx > 0:
+                    await asyncio.sleep(0.5)
                 candidates.extend(await coro)
             return candidates
         batches = await asyncio.gather(*tasks)

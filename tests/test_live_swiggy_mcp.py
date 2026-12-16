@@ -1053,6 +1053,144 @@ def test_food_variants_extraction_status_error_and_cart_sync(
     asyncio.run(_run())
 
 
+def test_live_diet_allergen_fridge_and_food_variations_integrity(
+    seeded_db: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """Live Food integer isVeg=0 never classifies as veg, Food customization variations stay intact,
+    and Instamart/Food allergen/appliance/fridge inference filters strict constraints accurately."""
+    oauth = OAuth2PKCEClient(token_path=tmp_path / "tok.json")
+    oauth.save_tokens("default", {"access_token": "tok_live"})
+    gw = SwiggyMCPGateway(db_path=seeded_db, use_mock=False, oauth_manager=oauth)
+
+    async def fake_food(tool_name: str, arguments: dict):
+        if tool_name == "get_addresses":
+            return {"ok": True, "data": {"addresses": []}, "isError": False}
+        return {
+            "ok": True,
+            "data": {
+                "items": [
+                    {
+                        "menu_item_id": "f_chicken",
+                        "name": "Peri Peri Chicken Rice Bowl [38g Protein]",
+                        "price": 249,
+                        "restaurant_id": "r1",
+                        "restaurant_name": "FitKitchen",
+                        "isVeg": 0,  # integer zero!
+                        "inStock": 1,
+                        "variations": [
+                            {
+                                "group_id": "sz",
+                                "variations": [
+                                    {"id": "v_reg", "name": "Regular", "default": 1, "inStock": 1}
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "menu_item_id": "f_paneer",
+                        "name": "Malai Paneer Tikka Salad",
+                        "price": 219,
+                        "restaurant_id": "r1",
+                        "restaurant_name": "FitKitchen",
+                        "isVeg": 1,
+                        "inStock": 1,
+                    },
+                    {
+                        "menu_item_id": "f_wrap",
+                        "name": "Grilled Soya Wheat Wrap",
+                        "price": 179,
+                        "restaurant_id": "r2",
+                        "restaurant_name": "WrapBox",
+                        "isVeg": 1,
+                        "inStock": 1,
+                    },
+                ]
+            },
+            "isError": False,
+        }
+
+    async def fake_im(tool_name: str, arguments: dict):
+        if tool_name == "get_addresses":
+            return {"ok": True, "data": {"addresses": []}, "isError": False}
+        return {
+            "ok": True,
+            "data": {
+                "products": [
+                    {
+                        "skuId": "im_chana",
+                        "spinId": "sp_chana",
+                        "displayName": "Roasted Sattu Chana Flour",
+                        "price": {"mrp": 110, "offerPrice": 99},
+                        "quantityDescription": "500 g",
+                        "vegClassifier": "VEG",
+                        "inStock": True,
+                    },
+                    {
+                        "skuId": "im_paneer",
+                        "spinId": "sp_paneer",
+                        "displayName": "Fresh Malai Paneer",
+                        "price": {"mrp": 95, "offerPrice": 90},
+                        "quantityDescription": "200 g",
+                        "vegClassifier": "VEG",
+                        "inStock": True,
+                    },
+                    {
+                        "skuId": "im_pb",
+                        "spinId": "sp_pb",
+                        "displayName": "Natural Peanut Butter",
+                        "price": {"mrp": 180, "offerPrice": 165},
+                        "quantityDescription": "350 g",
+                        "vegClassifier": "VEG",
+                        "inStock": True,
+                    },
+                ]
+            },
+            "isError": False,
+        }
+
+    monkeypatch.setattr(gw.food, "_call_live_mcp", fake_food)
+    monkeypatch.setattr(gw.instamart, "_call_live_mcp", fake_im)
+
+    async def _run():
+        candidates = await gw.fetch_candidates(
+            channel_mode="hybrid",
+            dietary_preference="veg",
+            latitude=12.9716,
+            longitude=77.5946,
+        )
+        by_id = {c.item_id: c for c in candidates}
+        # Food item with isVeg=0 + legacy customization variations was NOT dropped and is non_veg
+        assert "f_chicken" in by_id
+        assert by_id["f_chicken"].diet_classification == "non_veg"
+        assert by_id["f_chicken"].food_variants == [{"group_id": "sz", "variation_id": "v_reg"}]
+        assert by_id["f_chicken"].nutrition.protein_g == pytest.approx(38.0, abs=0.5)
+
+        # Inferred allergens: paneer has dairy, peanut butter has peanut (NOT dairy!), wrap has gluten+soy
+        assert "dairy" in by_id["im_paneer"].allergens
+        assert "peanut" in by_id["im_pb"].allergens and "dairy" not in by_id["im_pb"].allergens
+        assert "gluten" in by_id["f_wrap"].allergens and "soy" in by_id["f_wrap"].allergens
+        assert by_id["im_paneer"].requires_fridge is True
+        assert by_id["im_chana"].diet_classification == "jain"
+
+        # Strict hostel user: jain + dairy/peanut allergy + kettle only + no fridge -> ONLY Sattu Chana survives
+        intake = StudentIntake(
+            height_cm=170,
+            weight_kg=65,
+            age=20,
+            dietary_preference="jain",
+            allergies=["dairy", "peanut", "gluten", "soy"],
+            appliances=["kettle"],
+            max_cook_time_min=10,
+            weekly_budget_inr=600,
+            channel_mode="hybrid",
+        )
+        targets = compute_macro_targets(intake)
+        plan = optimize_cart(intake=intake, candidates=candidates, targets=targets, mcp_mode="live")
+        assert [row.item.item_id for row in plan.items] == ["im_chana"]
+
+    asyncio.run(_run())
+
+
 def _live_tests_enabled() -> bool:
     if os.getenv("RUN_LIVE_SWIGGY_MCP_TESTS", "0").strip() != "1":
         return False
