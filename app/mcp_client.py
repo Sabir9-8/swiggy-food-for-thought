@@ -180,10 +180,18 @@ def _extract_cart_total_and_id(cart_res: dict[str, Any]) -> tuple[float | None, 
     return None, str(cart_id) if cart_id else None
 
 
+def _unwrap_exception_message(exc: BaseException) -> str:
+    """Recursively unwrap anyio/asyncio ExceptionGroup to surface the real root error."""
+    if isinstance(exc, BaseExceptionGroup):
+        parts = [_unwrap_exception_message(sub) for sub in exc.exceptions]
+        return "; ".join(dict.fromkeys(parts))
+    return str(exc) or type(exc).__name__
+
+
 def _is_unauthorized_error(exc: Exception) -> bool:
     if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 401:
         return True
-    msg = str(exc).lower()
+    msg = _unwrap_exception_message(exc).lower()
     return "401" in msg or "unauthorized" in msg
 
 
@@ -556,12 +564,17 @@ class BaseSwiggyMCPClient:
             except OAuthError:
                 raise
             except Exception as exc:
-                if "429" in str(exc):
+                detail = _unwrap_exception_message(exc)
+                if "429" in detail:
                     raise LiveMCPError(
-                        f"Swiggy {self.channel} MCP rate-limited (HTTP 429). Please wait 30–60s and retry."
+                        f"Swiggy {self.channel} MCP rate-limited (HTTP 429). Please wait 1–2 minutes and retry."
+                    ) from exc
+                if "server returned an error response" in detail.lower():
+                    raise LiveMCPError(
+                        f"Swiggy {self.channel} MCP rejected the request (likely temporary HTTP 429 rate limit). Wait 1–2 minutes and retry."
                     ) from exc
                 if not isinstance(exc, LiveMCPError):
-                    raise LiveMCPError(f"Live Swiggy {self.channel} MCP error: {exc}") from exc
+                    raise LiveMCPError(f"Live Swiggy {self.channel} MCP error: {detail}") from exc
                 raise
 
         items = self._load_mock_items()
