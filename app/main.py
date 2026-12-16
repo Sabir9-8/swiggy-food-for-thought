@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 from typing import Any, Literal
@@ -23,7 +24,7 @@ from app.models import (
     RecipeAllocationResponse,
     StudentIntake,
 )
-from app.nutrition import compute_macro_targets
+from app.nutrition import NutritionExtractor, compute_macro_targets
 from app.oauth import OAuth2PKCEClient, OAuthError
 from app.optimizer import optimize_cart
 from app.recipes import allocate_recipes
@@ -60,10 +61,33 @@ def _get_gateway() -> SwiggyMCPGateway:
     return SwiggyMCPGateway(db_path=db_path, oauth_manager=oauth)
 
 
+async def _cache_reaper_loop(interval_seconds: float) -> None:
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            for gw in list(_GATEWAY_CACHE.values()):
+                gw.purge_expired_caches()
+            NutritionExtractor(_get_db_path()).purge_expired_cache()
+        except Exception:
+            # Never crash background lifespan reaper on transient SQLite/lock errors
+            pass
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     seed_database(_get_db_path())
-    yield
+    try:
+        interval = float(os.getenv("CACHE_SWEEP_INTERVAL_SECONDS", "30"))
+    except ValueError:
+        interval = 30.0
+    interval = max(1.0, min(interval, 300.0))
+    reaper_task = asyncio.create_task(_cache_reaper_loop(interval))
+    try:
+        yield
+    finally:
+        reaper_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await reaper_task
 
 
 app = FastAPI(
@@ -292,6 +316,7 @@ async def create_nutrition_plan(intake: StudentIntake):
             latitude=intake.latitude,
             longitude=intake.longitude,
             dietary_preference=intake.dietary_preference,
+            force_refresh=intake.force_refresh,
         )
     except OAuthError as exc:
         return JSONResponse(

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 
@@ -155,24 +156,54 @@ class NutritionExtractor:
         db_path: Path | str | None = None,
         fuzzy_threshold: float = 72.0,
         enable_gemini_fallback: bool = False,
+        cache_ttl_seconds: float | None = None,
     ) -> None:
         self.db_path = Path(db_path) if db_path else DEFAULT_DB_PATH
         self.fuzzy_threshold = fuzzy_threshold
         self.enable_gemini_fallback = enable_gemini_fallback
+        self.cache_ttl_seconds = cache_ttl_seconds
         if not self.db_path.exists():
             seed_database(self.db_path)
         self._ensure_seeded()
+
+    def _get_cache_ttl(self) -> float:
+        if self.cache_ttl_seconds is not None:
+            return max(0.0, float(self.cache_ttl_seconds))
+        raw = os.getenv("NUTRITION_CACHE_TTL_SECONDS", "3600").strip()
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            return 3600.0
 
     def _connect(self) -> sqlite3.Connection:
         return get_connection(self.db_path)
 
     def _ensure_seeded(self) -> None:
         with self._connect() as conn:
+            cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(nutrition_cache)").fetchall()
+            }
+            if cols and "cached_at" not in cols:
+                conn.execute("ALTER TABLE nutrition_cache ADD COLUMN cached_at REAL")
+                conn.commit()
             row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM nutrition_reference"
             ).fetchone()
             if row is None or row["cnt"] == 0:
                 seed_database(self.db_path)
+
+    def purge_expired_cache(self) -> int:
+        """Delete expired rows from SQLite nutrition_cache and return deleted count."""
+        ttl = self._get_cache_ttl()
+        cutoff = time.time() - ttl
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM nutrition_cache WHERE cached_at IS NULL OR cached_at <= ?",
+                (cutoff,),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
 
     def _load_reference_entries(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -197,6 +228,7 @@ class NutritionExtractor:
         return entries
 
     def _lookup_cache(self, cache_key: str) -> NutritionBreakdown | None:
+        self.purge_expired_cache()
         with self._connect() as conn:
             row = conn.execute(
                 "SELECT * FROM nutrition_cache WHERE cache_key = ?",
@@ -224,6 +256,7 @@ class NutritionExtractor:
         pack_or_portion: str,
         breakdown: NutritionBreakdown,
     ) -> None:
+        now_ts = time.time()
         with self._connect() as conn:
             conn.execute(
                 """
@@ -231,8 +264,8 @@ class NutritionExtractor:
                     cache_key, item_name, pack_or_portion,
                     calories_kcal, protein_g, carbs_g, fat_g, fiber_g,
                     source, confidence, matched_reference_name,
-                    parsed_weight_g, parsed_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    parsed_weight_g, parsed_count, cached_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     cache_key,
@@ -248,6 +281,7 @@ class NutritionExtractor:
                     breakdown.matched_reference_name,
                     breakdown.parsed_weight_g,
                     breakdown.parsed_count,
+                    now_ts,
                 ),
             )
             conn.commit()

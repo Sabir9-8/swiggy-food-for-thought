@@ -9,6 +9,7 @@ import {
   LogIn,
   LogOut,
   MapPin,
+  RefreshCw,
   ShoppingBag,
   Sparkles,
   Utensils,
@@ -264,6 +265,8 @@ export default function App() {
             spin_id: p.item.spin_id ?? null,
             restaurant_id: p.item.restaurant_id ?? null,
             restaurant_name: p.item.brand_or_restaurant || null,
+            food_variants: p.item.food_variants ?? [],
+            food_variants_v2: p.item.food_variants_v2 ?? [],
           })),
           verify_checkout: true,
           weekly_budget_inr: plan.targets?.weekly_budget_inr ?? null,
@@ -685,7 +688,7 @@ export default function App() {
                     }
                     className="rounded border-stone-300 accent-orange-500"
                   />
-                  Single-restaurant Food cart
+                  Single-restaurant Food cart (recommended for Swiggy Food checkout)
                 </label>
               </div>
             </div>
@@ -847,7 +850,17 @@ export default function App() {
                       Optimized Weekly Cart ({plan.items.length} items)
                     </h3>
                   </div>
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => runPlanner({ ...intake, force_refresh: true })}
+                      disabled={loading}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-50 disabled:opacity-60"
+                      title="Bypass cached Swiggy MCP catalog and fetch fresh live data"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                      Refresh Catalog
+                    </button>
                     <button
                       type="button"
                       onClick={handleAllocateRecipes}

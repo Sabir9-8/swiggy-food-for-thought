@@ -31,7 +31,17 @@ PKCEOAuthManager = OAuth2PKCEClient
 
 T = TypeVar("T")
 
-LIVE_CATALOG_TTL_SECONDS = 300.0
+LIVE_CATALOG_TTL_SECONDS = 120.0
+
+
+def _get_live_catalog_ttl(override: float | None = None) -> float:
+    if override is not None:
+        return max(0.0, float(override))
+    raw = os.getenv("LIVE_CATALOG_TTL_SECONDS", str(int(LIVE_CATALOG_TTL_SECONDS))).strip()
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return LIVE_CATALOG_TTL_SECONDS
 
 CITY_COORDS: dict[str, tuple[float, float]] = {
     "bengaluru": (12.9716, 77.5946),
@@ -95,15 +105,27 @@ def unwrap_mcp_result(result: Any) -> dict[str, Any]:
             envelope = None
 
     is_err = bool(getattr(result, "is_error", getattr(result, "isError", False)))
-    if isinstance(structured, dict) and structured.get("success") is False:
-        is_err = True
+    if isinstance(structured, dict):
+        if structured.get("success") is False or structured.get("successful") is False:
+            is_err = True
+        status_code = structured.get("statusCode")
+        if isinstance(status_code, int) and status_code != 0:
+            is_err = True
+        inner_data = structured.get("data")
+        if isinstance(inner_data, dict) and inner_data.get("result") == "error":
+            is_err = True
     if isinstance(envelope, dict) and envelope.get("success") is False:
         is_err = True
 
     if is_err:
         failed = (
             structured
-            if isinstance(structured, dict) and structured.get("success") is False
+            if isinstance(structured, dict)
+            and (
+                structured.get("success") is False
+                or structured.get("successful") is False
+                or (isinstance(structured.get("statusCode"), int) and structured.get("statusCode") != 0)
+            )
             else envelope
         )
         err_obj = (failed or {}).get("error")
@@ -112,7 +134,7 @@ def unwrap_mcp_result(result: Any) -> dict[str, Any]:
             if isinstance(err_obj, str)
             else (err_obj or {}).get("message")
             if isinstance(err_obj, dict)
-            else None
+            else (failed or {}).get("statusMessage")
         ) or first_text or "MCP tool call failed."
         return {"ok": False, "error": msg, "content": texts, "isError": True}
 
@@ -206,6 +228,7 @@ class BaseSwiggyMCPClient:
         use_mock: bool | None = None,
         oauth_manager: OAuth2PKCEClient | None = None,
         nutrition_extractor: NutritionExtractor | None = None,
+        catalog_ttl_seconds: float | None = None,
     ) -> None:
         self.channel = channel
         self.endpoint_url = endpoint_url
@@ -213,11 +236,30 @@ class BaseSwiggyMCPClient:
         self.use_mock = _env_bool("USE_MOCK_MCP", True) if use_mock is None else use_mock
         self.oauth = oauth_manager or OAuth2PKCEClient()
         self.nutrition = nutrition_extractor or NutritionExtractor(db_path=self.db_path)
+        self.catalog_ttl_seconds = catalog_ttl_seconds
         self._catalog_cache: dict[tuple[str, str], tuple[float, list[CandidateItem]]] = {}
         self._cached_default_address: tuple[float, str] | None = None
 
         if not self.db_path.exists():
             seed_database(self.db_path)
+
+    def purge_expired_cache(self) -> int:
+        """Automatically delete expired catalog and default-address entries from memory."""
+        ttl = _get_live_catalog_ttl(self.catalog_ttl_seconds)
+        now = time.time()
+        expired_keys = [
+            key
+            for key, (ts, _) in self._catalog_cache.items()
+            if (now - ts) >= ttl
+        ]
+        for key in expired_keys:
+            del self._catalog_cache[key]
+        if (
+            self._cached_default_address is not None
+            and (now - self._cached_default_address[0]) >= ttl
+        ):
+            self._cached_default_address = None
+        return len(expired_keys)
 
     def _is_live_ready(self) -> bool:
         if self.use_mock:
@@ -367,10 +409,10 @@ class BaseSwiggyMCPClient:
         )
         if env_addr:
             return env_addr
+        self.purge_expired_cache()
         if (
             self._is_live_ready()
             and self._cached_default_address is not None
-            and (time.time() - self._cached_default_address[0]) < LIVE_CATALOG_TTL_SECONDS
         ):
             return self._cached_default_address[1]
         payload = await self.get_addresses_payload()
@@ -503,9 +545,11 @@ class BaseSwiggyMCPClient:
         latitude: float | None = None,
         longitude: float | None = None,
         dietary_preference: str = "veg",
+        force_refresh: bool = False,
     ) -> list[CandidateItem]:
         if self._is_live_ready():
             try:
+                self.purge_expired_cache()
                 loc_args = await self._resolve_location_args(
                     address_id=address_id,
                     latitude=latitude,
@@ -524,9 +568,12 @@ class BaseSwiggyMCPClient:
 
                 loc_key = json.dumps(loc_args, sort_keys=True)
                 cache_key = (loc_key, dietary_preference)
-                cached = self._catalog_cache.get(cache_key)
-                if cached and (time.time() - cached[0]) < LIVE_CATALOG_TTL_SECONDS:
-                    return cached[1]
+                if force_refresh:
+                    self._catalog_cache.pop(cache_key, None)
+                else:
+                    cached = self._catalog_cache.get(cache_key)
+                    if cached is not None:
+                        return cached[1]
 
                 calls: list[tuple[str, dict[str, Any]]] = []
                 for q in self._default_live_queries(dietary_preference):
@@ -605,6 +652,8 @@ class BaseSwiggyMCPClient:
     @staticmethod
     def _default_variant_price(row: dict[str, Any]) -> float | None:
         variants_v2 = row.get("variantsV2")
+        if isinstance(variants_v2, dict):
+            variants_v2 = variants_v2.get("variantGroups")
         if not isinstance(variants_v2, list):
             return None
         for group in variants_v2:
@@ -618,6 +667,60 @@ class BaseSwiggyMCPClient:
                 if isinstance(v, dict) and v.get("inStock", 1) != 0:
                     return _extract_numeric_price(v.get("price"))
         return None
+
+    @staticmethod
+    def _extract_default_food_variants(
+        row: dict[str, Any],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Extract default Swiggy Food `variations` (legacy) or `variantsV2` selections."""
+        legacy_vars: list[dict[str, Any]] = []
+        v2_vars: list[dict[str, Any]] = []
+
+        raw_v2 = row.get("variantsV2")
+        if isinstance(raw_v2, dict):
+            raw_v2 = raw_v2.get("variantGroups")
+        if isinstance(raw_v2, list) and raw_v2:
+            for group in raw_v2:
+                if not isinstance(group, dict):
+                    continue
+                gid = group.get("groupId") or group.get("group_id")
+                choices = [
+                    v for v in (group.get("variations") or [])
+                    if isinstance(v, dict) and v.get("inStock", 1) != 0
+                ]
+                if not choices or gid is None:
+                    continue
+                picked = next((v for v in choices if v.get("default") == 1), choices[0])
+                vid = picked.get("id") or picked.get("variation_id") or picked.get("variationId")
+                if vid is not None:
+                    v2_vars.append({"group_id": gid, "variation_id": vid})
+            return legacy_vars, v2_vars
+
+        raw_legacy = row.get("variations")
+        if isinstance(raw_legacy, list) and raw_legacy:
+            # Food legacy format: list of variant groups or flat variant objects
+            for entry in raw_legacy:
+                if not isinstance(entry, dict):
+                    continue
+                if "variations" in entry and isinstance(entry["variations"], list):
+                    gid = entry.get("group_id") or entry.get("groupId")
+                    choices = [
+                        v for v in entry["variations"]
+                        if isinstance(v, dict) and v.get("inStock", 1) != 0
+                    ]
+                    if not choices or gid is None:
+                        continue
+                    picked = next((v for v in choices if v.get("default") == 1), choices[0])
+                    vid = picked.get("id") or picked.get("variation_id") or picked.get("variationId")
+                    if vid is not None:
+                        legacy_vars.append({"group_id": gid, "variation_id": vid})
+                else:
+                    gid = entry.get("group_id") or entry.get("groupId")
+                    vid = entry.get("variation_id") or entry.get("variationId") or entry.get("id")
+                    if gid is not None and vid is not None and entry.get("inStock", 1) != 0:
+                        legacy_vars.append({"group_id": gid, "variation_id": vid})
+                        break
+        return legacy_vars, v2_vars
 
     def _build_candidate_from_row(
         self,
@@ -665,6 +768,10 @@ class BaseSwiggyMCPClient:
         diet_cls = self._diet_from_row({**base, **row})
         rest_id = row.get("restaurant_id") or row.get("restaurantId") or base.get("restaurant_id")
         spin_id = row.get("spinId")
+        food_variants: list[dict[str, Any]] = []
+        food_variants_v2: list[dict[str, Any]] = []
+        if self.channel == "food":
+            food_variants, food_variants_v2 = self._extract_default_food_variants(row)
         return CandidateItem(
             item_id=str(
                 row.get("skuId")
@@ -699,6 +806,8 @@ class BaseSwiggyMCPClient:
             description=desc,
             restaurant_id=str(rest_id) if rest_id else None,
             spin_id=str(spin_id) if spin_id else None,
+            food_variants=food_variants,
+            food_variants_v2=food_variants_v2,
         )
 
     def _parse_live_payload(self, raw: dict[str, Any]) -> list[CandidateItem]:
@@ -783,6 +892,8 @@ class BaseSwiggyMCPClient:
             cart_id = f"live_{self.channel}_{uuid.uuid4().hex[:8]}"
 
             if enable_mutation:
+                skipped_other_restaurants = 0
+                synced_rest_name: str | None = None
                 if self.channel == "instamart":
                     tool = "update_cart"
                     payload: dict[str, Any] = {
@@ -808,19 +919,30 @@ class BaseSwiggyMCPClient:
                     tool = "update_food_cart"
                     rest_id = next((it.restaurant_id for it in channel_items if it.restaurant_id), None)
                     rest_name = next((it.restaurant_name for it in channel_items if it.restaurant_name), None)
+                    synced_rest_name = rest_name or rest_id
                     scoped = [
                         it for it in channel_items if not rest_id or it.restaurant_id == rest_id
                     ]
+                    skipped_other_restaurants = len(channel_items) - len(scoped)
                     if not rest_id:
                         raise LiveMCPError(
                             "Swiggy Food update_food_cart requires a restaurantId on planned Food items."
                         )
+                    cart_items_payload: list[dict[str, Any]] = []
+                    for it in scoped:
+                        entry: dict[str, Any] = {
+                            "menu_item_id": it.item_id,
+                            "quantity": it.quantity,
+                        }
+                        if it.food_variants:
+                            entry["variants"] = it.food_variants
+                        elif it.food_variants_v2:
+                            entry["variantsV2"] = it.food_variants_v2
+                        cart_items_payload.append(entry)
+
                     payload = {
                         "restaurantId": rest_id,
-                        "cartItems": [
-                            {"menu_item_id": it.item_id, "quantity": it.quantity}
-                            for it in scoped
-                        ],
+                        "cartItems": cart_items_payload,
                         **({"restaurantName": rest_name} if rest_name else {}),
                     }
                     if addr_id:
@@ -834,10 +956,10 @@ class BaseSwiggyMCPClient:
                         payload["longitude"] = lng
 
                 calls: list[tuple[str, dict[str, Any]]] = [(tool, payload)]
-                if verify_checkout and (self.channel == "instamart" or addr_id):
-                    get_tool = "get_cart" if self.channel == "instamart" else "get_food_cart"
-                    get_args = {} if self.channel == "instamart" else {"addressId": addr_id}
-                    calls.append((get_tool, get_args))
+                # Instamart verifies via get_cart; Swiggy Food update_food_cart already returns cart pricing
+                # and explicitly instructs not to follow up with get_food_cart unless needed.
+                if verify_checkout and self.channel == "instamart":
+                    calls.append(("get_cart", {}))
 
                 try:
                     batch = await self._invoke_calls_batch(calls)
@@ -860,18 +982,34 @@ class BaseSwiggyMCPClient:
                         extracted_total = t2
                     if id2:
                         extracted_id = id2
+                elif self.channel == "food" and verify_checkout and extracted_total is None and addr_id:
+                    cart_res = await self.get_live_cart(address_id=addr_id)
+                    if cart_res.get("ok"):
+                        t2, id2 = _extract_cart_total_and_id(cart_res)
+                        if t2 is not None:
+                            extracted_total = t2
+                        if id2:
+                            extracted_id = id2
+
                 if extracted_total is not None:
                     verified_total = extracted_total
                 if extracted_id:
                     cart_id = extracted_id
 
+                synced_count = len(channel_items) - skipped_other_restaurants
+                extra = (
+                    f" ({skipped_other_restaurants} item(s) from other restaurants skipped; Swiggy Food cart supports 1 restaurant at a time)"
+                    if skipped_other_restaurants > 0
+                    else ""
+                )
+                rest_label = f" ({synced_rest_name})" if synced_rest_name else ""
                 return {
                     "cart_id": cart_id,
                     "verified_total_inr": verified_total,
                     "checkout_ready": verify_checkout,
                     "live_mutation_executed": True,
                     "mode": "live",
-                    "detail": f"Filled live Swiggy {self.channel} cart with {len(channel_items)} item(s) via {self.endpoint_url} (INR {verified_total:.2f}).",
+                    "detail": f"Filled live Swiggy {self.channel} cart{rest_label} with {synced_count} item(s) via {self.endpoint_url} (INR {verified_total:.2f}).{extra}",
                 }
 
             # Read-only safe verification mode (matches swiggy-mcp-explorer safety guard)
@@ -985,6 +1123,9 @@ class SwiggyMCPGateway:
             page=page,
         )
 
+    def purge_expired_caches(self) -> int:
+        return self.instamart.purge_expired_cache() + self.food.purge_expired_cache()
+
     async def fetch_candidates(
         self,
         channel_mode: ChannelMode,
@@ -993,6 +1134,7 @@ class SwiggyMCPGateway:
         latitude: float | None = None,
         longitude: float | None = None,
         dietary_preference: str = "veg",
+        force_refresh: bool = False,
     ) -> list[CandidateItem]:
         tasks: list[Awaitable[list[CandidateItem]]] = []
         if channel_mode in {"instamart_only", "hybrid"}:
@@ -1003,6 +1145,7 @@ class SwiggyMCPGateway:
                     latitude=latitude,
                     longitude=longitude,
                     dietary_preference=dietary_preference,
+                    force_refresh=force_refresh,
                 )
             )
         if channel_mode in {"food_only", "hybrid"}:
@@ -1013,6 +1156,7 @@ class SwiggyMCPGateway:
                     latitude=latitude,
                     longitude=longitude,
                     dietary_preference=dietary_preference,
+                    force_refresh=force_refresh,
                 )
             )
         candidates: list[CandidateItem] = []

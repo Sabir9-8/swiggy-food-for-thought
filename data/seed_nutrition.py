@@ -929,7 +929,8 @@ def init_schema(conn: sqlite3.Connection) -> None:
             matched_reference_name TEXT,
             parsed_weight_g REAL,
             parsed_count INTEGER,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            cached_at REAL
         );
 
         CREATE TABLE IF NOT EXISTS mock_catalog_items (
@@ -966,6 +967,12 @@ def init_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    cols = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(nutrition_cache)").fetchall()
+    }
+    if "cached_at" not in cols:
+        conn.execute("ALTER TABLE nutrition_cache ADD COLUMN cached_at REAL")
     conn.commit()
 
 

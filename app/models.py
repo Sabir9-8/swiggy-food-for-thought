@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
 
@@ -58,6 +58,7 @@ class StudentIntake(BaseModel):
     latitude: float | None = Field(default=None, ge=-90, le=90)
     longitude: float | None = Field(default=None, ge=-180, le=180)
     single_restaurant_food: bool = False
+    force_refresh: bool = False
 
     @field_validator("allergies", mode="before")
     @classmethod
@@ -139,6 +140,8 @@ class CandidateItem(BaseModel):
     description: str = ""
     restaurant_id: str | None = None
     spin_id: str | None = None
+    food_variants: list[dict[str, Any]] = Field(default_factory=list)
+    food_variants_v2: list[dict[str, Any]] = Field(default_factory=list)
 
     @field_validator("allergens", mode="before")
     @classmethod
@@ -197,6 +200,8 @@ class CartSyncItem(BaseModel):
     spin_id: str | None = None
     restaurant_id: str | None = None
     restaurant_name: str | None = None
+    food_variants: list[dict[str, Any]] = Field(default_factory=list)
+    food_variants_v2: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class CartSyncRequest(BaseModel):

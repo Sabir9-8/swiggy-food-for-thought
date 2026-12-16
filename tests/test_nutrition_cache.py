@@ -98,3 +98,46 @@ def test_three_tier_extraction_and_sqlite_cache(seeded_db: Path) -> None:
     )
     assert biryani_cached.source == "cache"
     assert biryani_cached.protein_g == biryani.protein_g
+
+
+def test_nutrition_cache_ttl_auto_expiry_and_deletion(tmp_path: Path) -> None:
+    """Expired nutrition_cache rows are automatically deleted after TTL elapses."""
+    import sqlite3
+    import time
+
+    db_file = tmp_path / "nutrition_ttl.db"
+    seed_database(db_file, force=True)
+    extractor = NutritionExtractor(db_file, cache_ttl_seconds=0.05)
+
+    first = extractor.extract(
+        "Midnight Berry Crunch Energy Bar",
+        "2 x 45 g",
+        description="Crunchy roasted snack bar",
+    )
+    assert first.source == "structured_fallback"
+
+    second = extractor.extract(
+        "Midnight Berry Crunch Energy Bar",
+        "2 x 45 g",
+        description="Crunchy roasted snack bar",
+    )
+    assert second.source == "cache"
+
+    time.sleep(0.08)
+
+    # Explicit purge deletes expired rows from SQLite automatically
+    purged = extractor.purge_expired_cache()
+    assert purged >= 1
+
+    with sqlite3.connect(db_file) as conn:
+        remaining = conn.execute("SELECT COUNT(*) FROM nutrition_cache").fetchone()[0]
+    assert remaining == 0
+
+    # Re-extracting produces fresh calculation rather than stale cache
+    third = extractor.extract(
+        "Midnight Berry Crunch Energy Bar",
+        "2 x 45 g",
+        description="Crunchy roasted snack bar",
+    )
+    assert third.source == "structured_fallback"
+

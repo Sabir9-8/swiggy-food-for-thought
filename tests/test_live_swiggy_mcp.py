@@ -859,6 +859,200 @@ def test_snake_case_calltoolresult_city_coords_and_no_silent_mock_fallback(
     assert seen_args and seen_args[0]["latitude"] == 12.9716 and seen_args[0]["longitude"] == 77.5946
 
 
+def test_live_catalog_cache_ttl_expiry_and_force_refresh(
+    seeded_db: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """Live MCP catalog entries expire after TTL, are deleted from memory, and support force_refresh."""
+    import time
+
+    oauth = OAuth2PKCEClient(token_path=tmp_path / "tok.json")
+    oauth.save_tokens("default", {"access_token": "tok_live"})
+    gw = SwiggyMCPGateway(db_path=seeded_db, use_mock=False, oauth_manager=oauth)
+    gw.instamart.catalog_ttl_seconds = 0.05
+
+    search_calls = 0
+
+    async def fake_im(tool_name: str, arguments: dict):
+        nonlocal search_calls
+        if tool_name == "get_addresses":
+            return {"ok": True, "data": {"addresses": [{"id": "addr-1", "city": "Bengaluru"}]}, "isError": False}
+        if tool_name in {"search_products", "your_go_to_items"}:
+            search_calls += 1
+            return {
+                "ok": True,
+                "data": {
+                    "products": [
+                        {
+                            "spinId": f"spin-{search_calls}",
+                            "displayName": "Rolled Oats",
+                            "price": 180,
+                            "quantity": "1 kg",
+                            "inStock": True,
+                        }
+                    ]
+                },
+                "isError": False,
+            }
+        raise AssertionError(f"Unexpected tool: {tool_name}")
+
+    monkeypatch.setattr(gw.instamart, "_call_live_mcp", fake_im)
+
+    async def _run():
+        first = await gw.instamart.search_catalog(address_id="addr-1")
+        assert len(first) >= 1
+        calls_after_first = search_calls
+        assert calls_after_first >= 1
+        assert len(gw.instamart._catalog_cache) == 1
+
+        # Cache hit while fresh
+        second = await gw.instamart.search_catalog(address_id="addr-1")
+        assert len(second) == len(first)
+        assert search_calls == calls_after_first
+
+        # Explicit force_refresh bypasses unexpired cache
+        refreshed = await gw.instamart.search_catalog(
+            address_id="addr-1", force_refresh=True
+        )
+        assert len(refreshed) >= 1
+        calls_after_refresh = search_calls
+        assert calls_after_refresh > calls_after_first
+
+        # Wait for TTL expiration -> purge removes entry and next search hits MCP again
+        time.sleep(0.08)
+        purged = gw.purge_expired_caches()
+        assert purged >= 1
+        assert len(gw.instamart._catalog_cache) == 0
+
+        third = await gw.instamart.search_catalog(address_id="addr-1")
+        assert len(third) >= 1
+        assert search_calls > calls_after_refresh
+
+    asyncio.run(_run())
+
+
+def test_food_variants_extraction_status_error_and_cart_sync(
+    seeded_db: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """Food MCP extracts default variants/variantsV2, catches statusCode != 0 errors,
+    forwards variants in update_food_cart, skips calling get_food_cart when pricing exists,
+    and reports items skipped from other restaurants."""
+    # 1. unwrap_mcp_result catches business errors embedded in structured_content
+    biz_err = SimpleNamespace(
+        content=[SimpleNamespace(text="Error")],
+        structured_content={"statusCode": 1, "statusMessage": "CUSTOMIZATION_REQUIRED", "data": None},
+        is_error=False,
+    )
+    parsed_err = unwrap_mcp_result(biz_err)
+    assert parsed_err["ok"] is False
+    assert "CUSTOMIZATION_REQUIRED" in parsed_err["error"]
+
+    oauth = OAuth2PKCEClient(token_path=tmp_path / "tok.json")
+    oauth.save_tokens("default", {"access_token": "tok_live"})
+    gw = SwiggyMCPGateway(db_path=seeded_db, use_mock=False, oauth_manager=oauth)
+    monkeypatch.setenv("ENABLE_LIVE_CART_MUTATION", "true")
+
+    food_calls: list[tuple[str, dict]] = []
+
+    async def fake_food(tool_name: str, arguments: dict):
+        food_calls.append((tool_name, arguments))
+        if tool_name == "get_addresses":
+            return {"ok": True, "data": {"addresses": []}, "isError": False}
+        if tool_name == "search_menu":
+            return {
+                "ok": True,
+                "data": {
+                    "items": [
+                        {
+                            "menu_item_id": "m_var_1",
+                            "name": "Grilled Chicken Rice Bowl",
+                            "price": 249,
+                            "restaurant_id": "rest_a",
+                            "restaurant_name": "Protein Bistro",
+                            "inStock": 1,
+                            "isVeg": 0,
+                            "variantsV2": {
+                                "variantGroups": [
+                                    {
+                                        "groupId": "grp_1",
+                                        "variations": [
+                                            {"id": "var_reg", "name": "Regular", "default": 1, "inStock": 1},
+                                            {"id": "var_lg", "name": "Large", "default": 0, "inStock": 1},
+                                        ],
+                                    }
+                                ]
+                            },
+                        }
+                    ]
+                },
+                "isError": False,
+            }
+        if tool_name == "update_food_cart":
+            return {
+                "ok": True,
+                "data": {
+                    "statusCode": 0,
+                    "statusMessage": "CART_UPDATED_SUCCESSFULLY",
+                    "cart_id": 998877,
+                    "pricing": {"to_pay": 269.0},
+                },
+                "isError": False,
+            }
+        if tool_name == "get_food_cart":
+            raise AssertionError("get_food_cart should not be called when update_food_cart already returned pricing")
+        raise AssertionError(f"Unexpected tool: {tool_name}")
+
+    monkeypatch.setattr(gw.food, "_call_live_mcp", fake_food)
+
+    async def _run():
+        candidates = await gw.food.search_catalog(
+            query="chicken bowl", latitude=13.05, longitude=77.76
+        )
+        assert len(candidates) == 1
+        cand = candidates[0]
+        assert cand.food_variants_v2 == [{"group_id": "grp_1", "variation_id": "var_reg"}]
+
+        resp = await gw.sync_and_verify(
+            items=[
+                CartSyncItem(
+                    item_id=cand.item_id,
+                    name=cand.name,
+                    channel="food",
+                    quantity=1,
+                    unit_price_inr=cand.price_inr,
+                    restaurant_id="rest_a",
+                    restaurant_name="Protein Bistro",
+                    food_variants=cand.food_variants,
+                    food_variants_v2=cand.food_variants_v2,
+                ),
+                CartSyncItem(
+                    item_id="m_other",
+                    name="Secondary Restaurant Wrap",
+                    channel="food",
+                    quantity=1,
+                    unit_price_inr=199.0,
+                    restaurant_id="rest_b",
+                    restaurant_name="Other Kitchen",
+                ),
+            ],
+            verify_checkout=True,
+            latitude=13.05,
+            longitude=77.76,
+        )
+        assert resp.synced is True
+        assert resp.food_verified_total_inr == pytest.approx(269.0)
+        assert any("other restaurants skipped" in d for d in resp.details)
+        assert any("supports 1 restaurant at a time" in d for d in resp.details)
+
+        update_payloads = [args for name, args in food_calls if name == "update_food_cart"]
+        assert len(update_payloads) == 1
+        assert update_payloads[0]["restaurantId"] == "rest_a"
+        assert update_payloads[0]["cartItems"][0]["variantsV2"] == [
+            {"group_id": "grp_1", "variation_id": "var_reg"}
+        ]
+
+    asyncio.run(_run())
+
+
 def _live_tests_enabled() -> bool:
     if os.getenv("RUN_LIVE_SWIGGY_MCP_TESTS", "0").strip() != "1":
         return False
