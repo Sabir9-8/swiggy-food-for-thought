@@ -497,6 +497,7 @@ export default function App() {
                   <button
                     key={opt.id}
                     type="button"
+                    aria-pressed={intake.dietary_preference === opt.id}
                     onClick={() =>
                       setIntake({ ...intake, dietary_preference: opt.id })
                     }
@@ -523,6 +524,7 @@ export default function App() {
                     <button
                       key={allergy}
                       type="button"
+                      aria-pressed={active}
                       onClick={() => toggleListValue('allergies', allergy)}
                       className={`rounded-full border px-3 py-1 text-xs capitalize transition ${active
                         ? 'border-red-500 bg-red-50 font-medium text-red-700'
@@ -566,6 +568,7 @@ export default function App() {
                     <button
                       key={appOpt.id}
                       type="button"
+                      aria-pressed={active}
                       onClick={() => toggleListValue('appliances', appOpt.id)}
                       className={`rounded-lg border px-2.5 py-1 text-xs transition ${active
                         ? 'border-emerald-600 bg-emerald-50 font-medium text-emerald-700'
@@ -683,7 +686,9 @@ export default function App() {
                     ? `addressId: ${intake.address_id}`
                     : intake.latitude != null
                       ? `GPS: ${intake.latitude}, ${intake.longitude}`
-                      : 'Using default / mock location'}
+                      : oauthStatus?.mcp_mode === 'live'
+                        ? `Using city default (${intake.city})`
+                        : 'Using default / mock location'}
                 </span>
                 <label htmlFor="single_restaurant_food" className="inline-flex items-center gap-1.5 text-stone-600">
                   <input
@@ -714,6 +719,7 @@ export default function App() {
                   <button
                     key={m.id}
                     type="button"
+                    aria-pressed={intake.channel_mode === m.id}
                     onClick={() => setIntake({ ...intake, channel_mode: m.id })}
                     className={`rounded-xl border p-2 text-left transition ${intake.channel_mode === m.id
                       ? 'border-orange-500 bg-orange-50 text-orange-800'
@@ -778,6 +784,7 @@ export default function App() {
                     <button
                       key={m.id}
                       type="button"
+                      aria-pressed={plan.intake.channel_mode === m.id}
                       onClick={() => handleModeSwitch(m.id)}
                       className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${plan.intake.channel_mode === m.id
                         ? 'bg-stone-900 text-white'
