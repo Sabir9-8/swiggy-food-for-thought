@@ -462,20 +462,17 @@ class BaseSwiggyMCPClient:
         return items
 
     def _default_live_queries(self, dietary_preference: str) -> list[str]:
+        # Keep query count lean (<=2 per channel) to respect Swiggy agentgateway 429 rate limits
         if self.channel == "instamart":
-            queries = ["oats", "paneer", "soya"]
-            if dietary_preference in {"eggetarian", "non_veg"}:
-                queries.append("eggs")
             if dietary_preference == "non_veg":
-                queries.append("chicken")
-            return queries
+                return ["oats", "chicken"]
+            if dietary_preference == "eggetarian":
+                return ["oats", "eggs"]
+            return ["oats", "paneer"]
 
-        queries = ["protein", "paneer"]
-        if dietary_preference in {"eggetarian", "non_veg"}:
-            queries.append("egg")
         if dietary_preference == "non_veg":
-            queries.append("chicken")
-        return queries
+            return ["protein", "chicken"]
+        return ["protein"]
 
     async def _invoke_calls_batch(
         self, calls: list[tuple[str, dict[str, Any]]]
@@ -491,7 +488,7 @@ class BaseSwiggyMCPClient:
             out: list[dict[str, Any]] = []
             for idx, (tool, args) in enumerate(calls):
                 if idx > 0:
-                    await asyncio.sleep(0.15)
+                    await asyncio.sleep(0.4)
                 res = await session.call_tool(tool, args)
                 out.append(unwrap_mcp_result(res))
             return out
