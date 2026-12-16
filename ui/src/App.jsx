@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import {
   Activity,
   AlertCircle,
@@ -6,12 +6,16 @@ import {
   ChefHat,
   Flame,
   IndianRupee,
+  LogIn,
+  LogOut,
+  MapPin,
   ShoppingBag,
   Sparkles,
   Utensils,
 } from 'lucide-react'
 
 const API_BASE = import.meta.env.VITE_API_URL || '/api'
+const AUTH_BASE = import.meta.env.VITE_AUTH_BASE_URL || 'http://localhost:8000'
 
 const DIET_OPTIONS = [
   { id: 'veg', label: 'Veg' },
@@ -52,11 +56,20 @@ const INITIAL_INTAKE = {
   weekly_budget_inr: 1800,
   channel_mode: 'hybrid',
   city: 'Bengaluru',
+  address_id: null,
+  latitude: null,
+  longitude: null,
+  single_restaurant_food: false,
 }
 
 export default function App() {
   const [intake, setIntake] = useState(INITIAL_INTAKE)
   const [customAllergy, setCustomAllergy] = useState('')
+  const [oauthStatus, setOauthStatus] = useState(null)
+  const [addresses, setAddresses] = useState([])
+  const [addressPage, setAddressPage] = useState(1)
+  const [hasMoreAddresses, setHasMoreAddresses] = useState(false)
+  const [loadingAddresses, setLoadingAddresses] = useState(false)
   const [targets, setTargets] = useState(null)
   const [plan, setPlan] = useState(null)
   const [syncResult, setSyncResult] = useState(null)
@@ -65,6 +78,91 @@ export default function App() {
   const [loading, setLoading] = useState(false)
   const [syncing, setSyncing] = useState(false)
   const [error, setError] = useState('')
+  const [needsAuth, setNeedsAuth] = useState(false)
+
+  const refreshOAuthStatus = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/oauth/status`)
+      if (res.ok) {
+        const data = await res.json()
+        setOauthStatus(data)
+        if (data.authenticated) setNeedsAuth(false)
+      }
+    } catch {
+      // ignore initial status error if backend is starting
+    }
+  }
+
+  useEffect(() => {
+    refreshOAuthStatus()
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('auth') === 'error') {
+      setError(params.get('reason') || 'Swiggy sign-in failed.')
+    }
+    if (params.has('auth') || params.has('reason')) {
+      window.history.replaceState({}, '', window.location.pathname)
+    }
+  }, [])
+
+  const handleLoadAddresses = async (page = 1, append = false) => {
+    setLoadingAddresses(true)
+    setError('')
+    try {
+      const qs = new URLSearchParams({ page: String(page), page_size: '10' })
+      if (intake.latitude != null && intake.longitude != null) {
+        qs.set('latitude', String(intake.latitude))
+        qs.set('longitude', String(intake.longitude))
+      }
+      const res = await fetch(`${API_BASE}/locations/addresses?${qs.toString()}`)
+      const data = await res.json()
+      if (res.status === 401 || data.needs_auth) {
+        setNeedsAuth(true)
+        throw new Error(
+          'Sign in with Swiggy first to load your saved delivery addresses (and close the Swiggy mobile app to avoid session conflicts).'
+        )
+      }
+      if (!res.ok) {
+        throw new Error(data.detail || 'Could not load saved addresses.')
+      }
+      const list = data.addresses || []
+      setAddresses((prev) => (append ? [...prev, ...list] : list))
+      setAddressPage(page)
+      setHasMoreAddresses(Boolean(data.has_more))
+      if (!append && data.default_address_id && !intake.address_id) {
+        setIntake((prev) => ({ ...prev, address_id: data.default_address_id }))
+      }
+    } catch (err) {
+      setError(err.message || 'Failed to fetch addresses.')
+    } finally {
+      setLoadingAddresses(false)
+    }
+  }
+
+  const handleUseGps = () => {
+    if (!navigator.geolocation) {
+      setError('Browser geolocation is unavailable.')
+      return
+    }
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setIntake((prev) => ({
+          ...prev,
+          address_id: null,
+          latitude: Number(pos.coords.latitude.toFixed(5)),
+          longitude: Number(pos.coords.longitude.toFixed(5)),
+        }))
+        setError('')
+      },
+      (err) => setError(`Could not read location: ${err.message}`),
+      { timeout: 10000 }
+    )
+  }
+
+  const handleLogout = async () => {
+    await fetch(`${API_BASE}/oauth/logout`, { method: 'POST' })
+    setAddresses([])
+    await refreshOAuthStatus()
+  }
 
   const toggleListValue = (field, value) => {
     setIntake((prev) => {
@@ -109,13 +207,21 @@ export default function App() {
           body: JSON.stringify(overrideIntake),
         }),
       ])
-      if (!targetsRes.ok || !planRes.ok) {
-        throw new Error('Failed to compute nutrition plan from backend API.')
-      }
       const [targetsJson, planJson] = await Promise.all([
         targetsRes.json(),
         planRes.json(),
       ])
+      if (planRes.status === 401 || planJson.needs_auth) {
+        setNeedsAuth(true)
+        throw new Error(
+          planJson.detail ||
+            'Swiggy sign-in required for live MCP mode. Click "Sign in with Swiggy" in the header.'
+        )
+      }
+      if (!targetsRes.ok || !planRes.ok) {
+        throw new Error(planJson.detail || 'Failed to compute nutrition plan from backend API.')
+      }
+      setNeedsAuth(false)
       setTargets(targetsJson)
       setPlan(planJson)
     } catch (err) {
@@ -158,10 +264,18 @@ export default function App() {
           })),
           verify_checkout: true,
           weekly_budget_inr: plan.targets?.weekly_budget_inr ?? null,
+          address_id: intake.address_id,
+          latitude: intake.latitude,
+          longitude: intake.longitude,
         }),
       })
-      if (!res.ok) throw new Error('Cart sync failed.')
-      setSyncResult(await res.json())
+      const syncData = await res.json()
+      if (res.status === 401 || syncData.needs_auth) {
+        setNeedsAuth(true)
+        throw new Error(syncData.detail || 'Swiggy sign-in required to verify cart.')
+      }
+      if (!res.ok) throw new Error(syncData.detail || 'Cart sync failed.')
+      setSyncResult(syncData)
     } catch (err) {
       setError(err.message || 'Cart sync error.')
     } finally {
@@ -210,11 +324,42 @@ export default function App() {
               </p>
             </div>
           </div>
-          {plan && (
-            <span className="rounded-full bg-stone-100 px-3 py-1 text-xs font-medium text-stone-700">
-              MCP Mode: <strong className="uppercase">{plan.mcp_mode}</strong>
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`rounded-full px-3 py-1 text-xs font-medium ${
+                oauthStatus?.mcp_mode === 'live' || plan?.mcp_mode === 'live'
+                  ? oauthStatus?.authenticated
+                    ? 'bg-emerald-50 text-emerald-700'
+                    : 'bg-amber-50 text-amber-700'
+                  : 'bg-stone-100 text-stone-700'
+              }`}
+            >
+              MCP Mode:{' '}
+              <strong className="uppercase">
+                {plan?.mcp_mode || oauthStatus?.mcp_mode || 'mock'}
+              </strong>
+              {oauthStatus?.authenticated ? ' · Signed In' : ''}
             </span>
-          )}
+            {oauthStatus && !oauthStatus.authenticated && (
+              <a
+                href={`${AUTH_BASE}/oauth/login?redirect=true`}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-orange-500 bg-orange-50 px-3 py-1.5 text-xs font-semibold text-orange-700 transition hover:bg-orange-100"
+              >
+                <LogIn className="h-3.5 w-3.5" />
+                Sign in with Swiggy
+              </a>
+            )}
+            {oauthStatus?.authenticated && (
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 px-3 py-1.5 text-xs font-medium text-stone-700 transition hover:bg-stone-100"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                Sign out
+              </button>
+            )}
+          </div>
         </div>
       </header>
 
@@ -236,9 +381,11 @@ export default function App() {
 
             {/* Body Metrics */}
             <div className="grid grid-cols-3 gap-3">
-              <label className="text-xs font-medium text-stone-600">
+              <label htmlFor="height_cm" className="text-xs font-medium text-stone-600">
                 Height (cm)
                 <input
+                  id="height_cm"
+                  name="height_cm"
                   type="number"
                   value={intake.height_cm}
                   onChange={(e) =>
@@ -247,9 +394,11 @@ export default function App() {
                   className="mt-1 w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm"
                 />
               </label>
-              <label className="text-xs font-medium text-stone-600">
+              <label htmlFor="weight_kg" className="text-xs font-medium text-stone-600">
                 Weight (kg)
                 <input
+                  id="weight_kg"
+                  name="weight_kg"
                   type="number"
                   value={intake.weight_kg}
                   onChange={(e) =>
@@ -258,9 +407,11 @@ export default function App() {
                   className="mt-1 w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm"
                 />
               </label>
-              <label className="text-xs font-medium text-stone-600">
+              <label htmlFor="age" className="text-xs font-medium text-stone-600">
                 Age
                 <input
+                  id="age"
+                  name="age"
                   type="number"
                   value={intake.age}
                   onChange={(e) =>
@@ -272,9 +423,11 @@ export default function App() {
             </div>
 
             <div className="grid grid-cols-3 gap-3">
-              <label className="text-xs font-medium text-stone-600">
+              <label htmlFor="sex" className="text-xs font-medium text-stone-600">
                 Sex
                 <select
+                  id="sex"
+                  name="sex"
                   value={intake.sex}
                   onChange={(e) => setIntake({ ...intake, sex: e.target.value })}
                   className="mt-1 w-full rounded-lg border border-stone-300 px-2 py-1.5 text-sm"
@@ -284,9 +437,11 @@ export default function App() {
                   <option value="other">Other</option>
                 </select>
               </label>
-              <label className="text-xs font-medium text-stone-600">
+              <label htmlFor="activity_level" className="text-xs font-medium text-stone-600">
                 Activity
                 <select
+                  id="activity_level"
+                  name="activity_level"
                   value={intake.activity_level}
                   onChange={(e) =>
                     setIntake({ ...intake, activity_level: e.target.value })
@@ -300,9 +455,11 @@ export default function App() {
                   <option value="very_active">Very Active</option>
                 </select>
               </label>
-              <label className="text-xs font-medium text-stone-600">
+              <label htmlFor="goal" className="text-xs font-medium text-stone-600">
                 Goal
                 <select
+                  id="goal"
+                  name="goal"
                   value={intake.goal}
                   onChange={(e) => setIntake({ ...intake, goal: e.target.value })}
                   className="mt-1 w-full rounded-lg border border-stone-300 px-2 py-1.5 text-sm"
@@ -365,6 +522,8 @@ export default function App() {
               </div>
               <div className="mt-2 flex gap-2">
                 <input
+                  id="custom_allergy"
+                  name="custom_allergy"
                   type="text"
                   placeholder="Add custom allergy..."
                   value={customAllergy}
@@ -409,9 +568,11 @@ export default function App() {
 
             {/* Cooking time & Budget */}
             <div className="grid grid-cols-2 gap-3">
-              <label className="text-xs font-medium text-stone-600">
+              <label htmlFor="max_cook_time_min" className="text-xs font-medium text-stone-600">
                 Max Cook Time ({intake.max_cook_time_min} min/day)
                 <input
+                  id="max_cook_time_min"
+                  name="max_cook_time_min"
                   type="range"
                   min={0}
                   max={60}
@@ -426,9 +587,11 @@ export default function App() {
                   className="mt-2 w-full accent-orange-500"
                 />
               </label>
-              <label className="text-xs font-medium text-stone-600">
+              <label htmlFor="weekly_budget_inr" className="text-xs font-medium text-stone-600">
                 Weekly Budget (INR)
                 <input
+                  id="weekly_budget_inr"
+                  name="weekly_budget_inr"
                   type="number"
                   min={200}
                   step={50}
@@ -442,6 +605,90 @@ export default function App() {
                   className="mt-1 w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm font-semibold"
                 />
               </label>
+            </div>
+
+            {/* Delivery Location Picker */}
+            <div className="rounded-xl border border-stone-200 bg-stone-50 p-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-stone-700">
+                  <MapPin className="h-3.5 w-3.5 text-orange-500" />
+                  Delivery Location (Swiggy Store / Restaurants)
+                </span>
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleLoadAddresses(1, false)}
+                    disabled={loadingAddresses}
+                    className="rounded-md border border-stone-300 bg-white px-2 py-1 text-[11px] font-medium text-stone-700 hover:bg-stone-100 disabled:opacity-60"
+                  >
+                    {loadingAddresses ? 'Loading...' : 'Load Saved Addresses'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleUseGps}
+                    className="rounded-md border border-stone-300 bg-white px-2 py-1 text-[11px] font-medium text-stone-700 hover:bg-stone-100"
+                  >
+                    Use GPS
+                  </button>
+                </div>
+              </div>
+              {addresses.length > 0 && (
+                <div className="space-y-1.5">
+                  <select
+                    id="address_id"
+                    name="address_id"
+                    value={intake.address_id || ''}
+                    onChange={(e) =>
+                      setIntake({
+                        ...intake,
+                        address_id: e.target.value || null,
+                      })
+                    }
+                    className="w-full rounded-lg border border-stone-300 bg-white px-2 py-1.5 text-xs"
+                  >
+                    <option value="">Auto-select default address</option>
+                    {addresses.map((addr) => (
+                      <option key={addr.id} value={addr.id}>
+                        {addr.label} — {addr.address_line || addr.id}
+                      </option>
+                    ))}
+                  </select>
+                  {hasMoreAddresses && (
+                    <button
+                      type="button"
+                      onClick={() => handleLoadAddresses(addressPage + 1, true)}
+                      className="text-[11px] font-medium text-orange-600 hover:underline"
+                    >
+                      Load more addresses
+                    </button>
+                  )}
+                </div>
+              )}
+              <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-stone-500">
+                <span>
+                  {intake.address_id
+                    ? `addressId: ${intake.address_id}`
+                    : intake.latitude != null
+                      ? `GPS: ${intake.latitude}, ${intake.longitude}`
+                      : 'Using default / mock location'}
+                </span>
+                <label htmlFor="single_restaurant_food" className="inline-flex items-center gap-1.5 text-stone-600">
+                  <input
+                    id="single_restaurant_food"
+                    name="single_restaurant_food"
+                    type="checkbox"
+                    checked={intake.single_restaurant_food}
+                    onChange={(e) =>
+                      setIntake({
+                        ...intake,
+                        single_restaurant_food: e.target.checked,
+                      })
+                    }
+                    className="rounded border-stone-300 accent-orange-500"
+                  />
+                  Single-restaurant Food cart
+                </label>
+              </div>
             </div>
 
             {/* Channel Mode */}
@@ -481,9 +728,19 @@ export default function App() {
         {/* Right Column: Dashboard + Cart */}
         <section className="space-y-5 lg:col-span-7">
           {error && (
-            <div className="flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
-              <AlertCircle className="h-4 w-4 shrink-0" />
-              <span>{error}</span>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span>{error}</span>
+              </div>
+              {needsAuth && (
+                <a
+                  href={`${AUTH_BASE}/oauth/login?redirect=true`}
+                  className="rounded-lg bg-orange-500 px-3 py-1 text-xs font-semibold text-white hover:bg-orange-600"
+                >
+                  Sign in with Swiggy
+                </a>
+              )}
             </div>
           )}
 
