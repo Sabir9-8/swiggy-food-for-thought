@@ -389,6 +389,7 @@ def test_swiggy_nested_variations_resolution_and_verified_cart_totals(
                             "variations": [
                                 {
                                     "skuId": "sku_milk_1l",
+                                    "spinId": "spin_milk_1l",
                                     "displayName": "Amul Taaza Toned Milk (1 L)",
                                     "quantityDescription": "1 L",
                                     "price": {"mrp": 74, "offerPrice": 72},
@@ -412,6 +413,9 @@ def test_swiggy_nested_variations_resolution_and_verified_cart_totals(
         if tool_name == "your_go_to_items":
             return {"ok": True, "data": {"products": []}, "isError": False}
         if tool_name == "update_cart":
+            assert arguments["selectedAddressId"] == "env_addr_override"
+            assert arguments["items"][0]["spinId"] == "spin_milk_1l"
+            assert arguments["items"][0]["skuId"] == "sku_milk_1l"
             return {"ok": True, "data": {}, "isError": False}
         if tool_name == "get_cart":
             return {
@@ -446,6 +450,7 @@ def test_swiggy_nested_variations_resolution_and_verified_cart_totals(
                                 "name": "Grilled Chicken Protein Bowl",
                                 "price": 239,
                                 "isVeg": False,
+                                "restaurant_id": "rest_eatfit",
                                 "restaurant_name": "EatFit",
                             }
                         ]
@@ -454,6 +459,8 @@ def test_swiggy_nested_variations_resolution_and_verified_cart_totals(
                 "isError": False,
             }
         if tool_name == "update_food_cart":
+            assert arguments["restaurantId"] == "rest_eatfit"
+            assert arguments["cartItems"] == [{"menu_item_id": "m_202", "quantity": 1}]
             return {"ok": True, "data": {}, "isError": False}
         if tool_name == "get_food_cart":
             return {
@@ -495,6 +502,7 @@ def test_swiggy_nested_variations_resolution_and_verified_cart_totals(
                     channel="instamart",
                     quantity=2,
                     unit_price_inr=72.0,
+                    spin_id=milk.spin_id,
                 ),
                 CartSyncItem(
                     item_id="m_202",
@@ -502,6 +510,8 @@ def test_swiggy_nested_variations_resolution_and_verified_cart_totals(
                     channel="food",
                     quantity=1,
                     unit_price_inr=239.0,
+                    restaurant_id=bowl.restaurant_id,
+                    restaurant_name=bowl.brand_or_restaurant,
                 ),
             ],
             verify_checkout=True,

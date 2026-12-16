@@ -128,11 +128,6 @@ export default function App() {
       setAddresses((prev) => (append ? [...prev, ...list] : list))
       setAddressPage(page)
       setHasMoreAddresses(Boolean(data.has_more))
-      if (!append && list.length === 0) {
-        setError(
-          'No saved Swiggy addresses returned on your account. Click "Use GPS" or generate a plan using Bengaluru default coordinates.'
-        )
-      }
       if (!append && data.default_address_id && !intake.address_id) {
         setIntake((prev) => ({ ...prev, address_id: data.default_address_id }))
       }
@@ -220,7 +215,7 @@ export default function App() {
         setNeedsAuth(true)
         throw new Error(
           planJson.detail ||
-            'Swiggy sign-in required for live MCP mode. Click "Sign in with Swiggy" in the header.'
+          'Swiggy sign-in required for live MCP mode. Click "Sign in with Swiggy" in the header.'
         )
       }
       if (!targetsRes.ok || !planRes.ok) {
@@ -266,6 +261,9 @@ export default function App() {
             quantity: p.quantity,
             unit_price_inr: p.item.price_inr,
             protein_g: p.item.nutrition?.protein_g ?? null,
+            spin_id: p.item.spin_id ?? null,
+            restaurant_id: p.item.restaurant_id ?? null,
+            restaurant_name: p.item.brand_or_restaurant || null,
           })),
           verify_checkout: true,
           weekly_budget_inr: plan.targets?.weekly_budget_inr ?? null,
@@ -331,13 +329,12 @@ export default function App() {
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <span
-              className={`rounded-full px-3 py-1 text-xs font-medium ${
-                oauthStatus?.mcp_mode === 'live' || plan?.mcp_mode === 'live'
-                  ? oauthStatus?.authenticated
-                    ? 'bg-emerald-50 text-emerald-700'
-                    : 'bg-amber-50 text-amber-700'
-                  : 'bg-stone-100 text-stone-700'
-              }`}
+              className={`rounded-full px-3 py-1 text-xs font-medium ${oauthStatus?.mcp_mode === 'live' || plan?.mcp_mode === 'live'
+                ? oauthStatus?.authenticated
+                  ? 'bg-emerald-50 text-emerald-700'
+                  : 'bg-amber-50 text-amber-700'
+                : 'bg-stone-100 text-stone-700'
+                }`}
             >
               MCP Mode:{' '}
               <strong className="uppercase">
@@ -489,11 +486,10 @@ export default function App() {
                     onClick={() =>
                       setIntake({ ...intake, dietary_preference: opt.id })
                     }
-                    className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
-                      intake.dietary_preference === opt.id
-                        ? 'border-orange-500 bg-orange-50 text-orange-700'
-                        : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
-                    }`}
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${intake.dietary_preference === opt.id
+                      ? 'border-orange-500 bg-orange-50 text-orange-700'
+                      : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
+                      }`}
                   >
                     {opt.label}
                   </button>
@@ -514,11 +510,10 @@ export default function App() {
                       key={allergy}
                       type="button"
                       onClick={() => toggleListValue('allergies', allergy)}
-                      className={`rounded-full border px-3 py-1 text-xs capitalize transition ${
-                        active
-                          ? 'border-red-500 bg-red-50 font-medium text-red-700'
-                          : 'border-stone-200 bg-stone-50 text-stone-600'
-                      }`}
+                      className={`rounded-full border px-3 py-1 text-xs capitalize transition ${active
+                        ? 'border-red-500 bg-red-50 font-medium text-red-700'
+                        : 'border-stone-200 bg-stone-50 text-stone-600'
+                        }`}
                     >
                       {allergy}
                     </button>
@@ -558,11 +553,10 @@ export default function App() {
                       key={appOpt.id}
                       type="button"
                       onClick={() => toggleListValue('appliances', appOpt.id)}
-                      className={`rounded-lg border px-2.5 py-1 text-xs transition ${
-                        active
-                          ? 'border-emerald-600 bg-emerald-50 font-medium text-emerald-700'
-                          : 'border-stone-200 bg-white text-stone-600'
-                      }`}
+                      className={`rounded-lg border px-2.5 py-1 text-xs transition ${active
+                        ? 'border-emerald-600 bg-emerald-50 font-medium text-emerald-700'
+                        : 'border-stone-200 bg-white text-stone-600'
+                        }`}
                     >
                       {appOpt.label}
                     </button>
@@ -707,11 +701,10 @@ export default function App() {
                     key={m.id}
                     type="button"
                     onClick={() => setIntake({ ...intake, channel_mode: m.id })}
-                    className={`rounded-xl border p-2 text-left transition ${
-                      intake.channel_mode === m.id
-                        ? 'border-orange-500 bg-orange-50 text-orange-800'
-                        : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
-                    }`}
+                    className={`rounded-xl border p-2 text-left transition ${intake.channel_mode === m.id
+                      ? 'border-orange-500 bg-orange-50 text-orange-800'
+                      : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
+                      }`}
                   >
                     <div className="text-xs font-semibold">{m.label}</div>
                     <div className="text-[10px] text-stone-500">{m.desc}</div>
@@ -772,11 +765,10 @@ export default function App() {
                       key={m.id}
                       type="button"
                       onClick={() => handleModeSwitch(m.id)}
-                      className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                        plan.intake.channel_mode === m.id
-                          ? 'bg-stone-900 text-white'
-                          : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
-                      }`}
+                      className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${plan.intake.channel_mode === m.id
+                        ? 'bg-stone-900 text-white'
+                        : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
+                        }`}
                     >
                       {m.label}
                     </button>
@@ -796,11 +788,10 @@ export default function App() {
                   </div>
                   <div className="mt-1 flex items-center gap-1.5 text-xs">
                     <span
-                      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium ${
-                        plan.within_budget_tolerance
-                          ? 'bg-emerald-50 text-emerald-700'
-                          : 'bg-amber-50 text-amber-700'
-                      }`}
+                      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium ${plan.within_budget_tolerance
+                        ? 'bg-emerald-50 text-emerald-700'
+                        : 'bg-amber-50 text-amber-700'
+                        }`}
                     >
                       <CheckCircle2 className="h-3 w-3" />
                       {plan.budget_delta_pct >= 0 ? '+' : ''}
@@ -871,7 +862,11 @@ export default function App() {
                       disabled={syncing}
                       className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
                     >
-                      {syncing ? 'Syncing...' : 'Sync & Verify Cart'}
+                      {syncing
+                        ? 'Syncing...'
+                        : plan.mcp_mode === 'live'
+                          ? 'Fill Swiggy Cart'
+                          : 'Sync & Verify Cart'}
                     </button>
                   </div>
                 </div>
@@ -899,11 +894,10 @@ export default function App() {
                       <div>
                         <div className="flex items-center gap-2">
                           <span
-                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
-                              row.item.channel === 'instamart'
-                                ? 'bg-blue-50 text-blue-700'
-                                : 'bg-orange-50 text-orange-700'
-                            }`}
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${row.item.channel === 'instamart'
+                              ? 'bg-blue-50 text-blue-700'
+                              : 'bg-orange-50 text-orange-700'
+                              }`}
                           >
                             {row.item.channel}
                           </span>

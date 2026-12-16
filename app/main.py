@@ -320,6 +320,8 @@ async def sync_cart(request: CartSyncRequest):
             verify_checkout=request.verify_checkout,
             fees_and_taxes_inr=request.fees_and_taxes_inr,
             address_id=request.address_id,
+            latitude=request.latitude,
+            longitude=request.longitude,
         )
     except OAuthError as exc:
         return JSONResponse(
@@ -359,6 +361,8 @@ async def sync_cart(request: CartSyncRequest):
             verify_checkout=request.verify_checkout,
             fees_and_taxes_inr=request.fees_and_taxes_inr,
             address_id=request.address_id,
+            latitude=request.latitude,
+            longitude=request.longitude,
         )
 
     if trimmed_items:

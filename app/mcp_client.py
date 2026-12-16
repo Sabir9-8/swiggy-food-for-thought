@@ -761,6 +761,8 @@ class BaseSwiggyMCPClient:
         items: list[CartSyncItem],
         verify_checkout: bool = True,
         address_id: str | None = None,
+        latitude: float | None = None,
+        longitude: float | None = None,
     ) -> dict[str, Any]:
         channel_items = [it for it in items if it.channel == self.channel]
         subtotal = round(sum(it.unit_price_inr * it.quantity for it in channel_items), 2)
@@ -781,33 +783,95 @@ class BaseSwiggyMCPClient:
             cart_id = f"live_{self.channel}_{uuid.uuid4().hex[:8]}"
 
             if enable_mutation:
-                tool = "update_cart" if self.channel == "instamart" else "update_food_cart"
-                payload: dict[str, Any] = {
-                    "items": [
-                        {
-                            "itemId": it.item_id,
-                            "quantity": it.quantity,
-                        }
-                        for it in channel_items
+                if self.channel == "instamart":
+                    tool = "update_cart"
+                    payload: dict[str, Any] = {
+                        "items": [
+                            {
+                                "spinId": it.spin_id or it.item_id,
+                                **({"skuId": it.item_id} if it.item_id else {}),
+                                "quantity": it.quantity,
+                            }
+                            for it in channel_items
+                        ]
+                    }
+                    if addr_id:
+                        payload["selectedAddressId"] = addr_id
+                    elif latitude is not None and longitude is not None:
+                        payload["latitude"] = latitude
+                        payload["longitude"] = longitude
+                    else:
+                        lat, lng = CITY_COORDS["bengaluru"]
+                        payload["latitude"] = lat
+                        payload["longitude"] = lng
+                else:
+                    tool = "update_food_cart"
+                    rest_id = next((it.restaurant_id for it in channel_items if it.restaurant_id), None)
+                    rest_name = next((it.restaurant_name for it in channel_items if it.restaurant_name), None)
+                    scoped = [
+                        it for it in channel_items if not rest_id or it.restaurant_id == rest_id
                     ]
-                }
-                if addr_id:
-                    payload["addressId"] = addr_id
-                await self._call_live_mcp(tool, payload)
-                if verify_checkout:
-                    cart_res = await self.get_live_cart(address_id=addr_id)
-                    extracted_total, extracted_id = _extract_cart_total_and_id(cart_res)
-                    if extracted_total is not None:
-                        verified_total = extracted_total
-                    if extracted_id:
-                        cart_id = extracted_id
+                    if not rest_id:
+                        raise LiveMCPError(
+                            "Swiggy Food update_food_cart requires a restaurantId on planned Food items."
+                        )
+                    payload = {
+                        "restaurantId": rest_id,
+                        "cartItems": [
+                            {"menu_item_id": it.item_id, "quantity": it.quantity}
+                            for it in scoped
+                        ],
+                        **({"restaurantName": rest_name} if rest_name else {}),
+                    }
+                    if addr_id:
+                        payload["addressId"] = addr_id
+                    elif latitude is not None and longitude is not None:
+                        payload["latitude"] = latitude
+                        payload["longitude"] = longitude
+                    else:
+                        lat, lng = CITY_COORDS["bengaluru"]
+                        payload["latitude"] = lat
+                        payload["longitude"] = lng
+
+                calls: list[tuple[str, dict[str, Any]]] = [(tool, payload)]
+                if verify_checkout and (self.channel == "instamart" or addr_id):
+                    get_tool = "get_cart" if self.channel == "instamart" else "get_food_cart"
+                    get_args = {} if self.channel == "instamart" else {"addressId": addr_id}
+                    calls.append((get_tool, get_args))
+
+                try:
+                    batch = await self._invoke_calls_batch(calls)
+                except OAuthError:
+                    raise
+                except Exception as exc:
+                    detail = _unwrap_exception_message(exc)
+                    raise LiveMCPError(f"Swiggy {self.channel} cart sync error: {detail}") from exc
+
+                upd_res = batch[0]
+                if not upd_res.get("ok") or upd_res.get("isError"):
+                    raise LiveMCPError(
+                        str(upd_res.get("error") or f"Swiggy {self.channel} {tool} failed.")
+                    )
+
+                extracted_total, extracted_id = _extract_cart_total_and_id(upd_res)
+                if len(batch) > 1 and batch[1].get("ok"):
+                    t2, id2 = _extract_cart_total_and_id(batch[1])
+                    if t2 is not None:
+                        extracted_total = t2
+                    if id2:
+                        extracted_id = id2
+                if extracted_total is not None:
+                    verified_total = extracted_total
+                if extracted_id:
+                    cart_id = extracted_id
+
                 return {
                     "cart_id": cart_id,
                     "verified_total_inr": verified_total,
                     "checkout_ready": verify_checkout,
                     "live_mutation_executed": True,
                     "mode": "live",
-                    "detail": f"Synced {len(channel_items)} line items via live {self.endpoint_url} (INR {verified_total:.2f}).",
+                    "detail": f"Filled live Swiggy {self.channel} cart with {len(channel_items)} item(s) via {self.endpoint_url} (INR {verified_total:.2f}).",
                 }
 
             # Read-only safe verification mode (matches swiggy-mcp-explorer safety guard)
@@ -967,12 +1031,22 @@ class SwiggyMCPGateway:
         verify_checkout: bool = True,
         fees_and_taxes_inr: float = 0.0,
         address_id: str | None = None,
+        latitude: float | None = None,
+        longitude: float | None = None,
     ) -> CartSyncResponse:
         im_res = await self.instamart.sync_cart(
-            items, verify_checkout=verify_checkout, address_id=address_id
+            items,
+            verify_checkout=verify_checkout,
+            address_id=address_id,
+            latitude=latitude,
+            longitude=longitude,
         )
         fd_res = await self.food.sync_cart(
-            items, verify_checkout=verify_checkout, address_id=address_id
+            items,
+            verify_checkout=verify_checkout,
+            address_id=address_id,
+            latitude=latitude,
+            longitude=longitude,
         )
         fees = round(max(0.0, fees_and_taxes_inr), 2)
         grand_total = round(

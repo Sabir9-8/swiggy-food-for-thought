@@ -194,6 +194,9 @@ class CartSyncItem(BaseModel):
     quantity: int = Field(..., ge=1)
     unit_price_inr: float = Field(..., gt=0)
     protein_g: float | None = Field(default=None, ge=0)
+    spin_id: str | None = None
+    restaurant_id: str | None = None
+    restaurant_name: str | None = None
 
 
 class CartSyncRequest(BaseModel):
