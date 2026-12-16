@@ -334,15 +334,185 @@ def test_live_swiggy_im_and_food_payload_parsing_and_sync(
     assert sync_res.mcp_mode == "live"
     assert sync_res.synced is True
 
-    # Verify unwrap_mcp_result handles Swiggy structuredContent envelopes cleanly
+    # Verify unwrap_mcp_result handles Swiggy structuredContent envelopes & siblings cleanly
     fake_result = SimpleNamespace(
         content=[SimpleNamespace(text='{"success": true, "data": {"ok": 1}}')],
-        structuredContent={"success": True, "data": {"products": [{"skuId": "1"}]}},
+        structuredContent={
+            "success": True,
+            "nextOffset": "page2",
+            "data": {"products": [{"skuId": "1"}]},
+        },
         isError=False,
     )
     unwrapped = unwrap_mcp_result(fake_result)
     assert unwrapped["ok"] is True
-    assert unwrapped["data"] == {"products": [{"skuId": "1"}]}
+    assert unwrapped["data"] == {"nextOffset": "page2", "products": [{"skuId": "1"}]}
+
+
+def test_swiggy_nested_variations_resolution_and_verified_cart_totals(
+    seeded_db: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """Regression test for real Swiggy /im variations, dict prices, resolution.defaultAddressId, and cart toPay extraction."""
+    monkeypatch.delenv("SWIGGY_DEFAULT_ADDRESS_ID", raising=False)
+    monkeypatch.delenv("SWIGGY_ADDRESS_ID", raising=False)
+
+    oauth = OAuth2PKCEClient(token_path=tmp_path / "tokens.json")
+    oauth.save_tokens("default", {"access_token": "valid_live_token"})
+    gateway = SwiggyMCPGateway(db_path=seeded_db, use_mock=False, oauth_manager=oauth)
+
+    seen_tools_im: list[str] = []
+    seen_tools_food: list[str] = []
+
+    async def fake_im_call(tool_name: str, arguments: dict):
+        seen_tools_im.append(tool_name)
+        if tool_name == "get_addresses":
+            return {
+                "ok": True,
+                "data": {
+                    "addresses": [{"id": "addr_1"}, {"id": "addr_2"}],
+                    "resolution": {"defaultAddressId": "addr_2"},
+                },
+                "isError": False,
+            }
+        if tool_name == "search_products":
+            assert arguments["addressId"] == "addr_2"
+            return {
+                "ok": True,
+                "data": {
+                    "products": [
+                        {
+                            "displayName": "Amul Taaza Toned Milk",
+                            "brand": "Amul",
+                            "variations": [
+                                {
+                                    "skuId": "sku_milk_1l",
+                                    "displayName": "Amul Taaza Toned Milk (1 L)",
+                                    "quantityDescription": "1 L",
+                                    "price": {"mrp": 74, "offerPrice": 72},
+                                    "isInStockAndAvailable": True,
+                                    "vegClassifier": "VEG",
+                                },
+                                {
+                                    "skuId": "sku_milk_oos",
+                                    "displayName": "Amul Milk Out of Stock",
+                                    "quantityDescription": "500 ml",
+                                    "price": {"mrp": 38, "offerPrice": 37},
+                                    "isInStockAndAvailable": False,
+                                    "vegClassifier": "VEG",
+                                },
+                            ],
+                        }
+                    ]
+                },
+                "isError": False,
+            }
+        if tool_name == "update_cart":
+            return {"ok": True, "data": {}, "isError": False}
+        if tool_name == "get_cart":
+            return {
+                "ok": True,
+                "data": {
+                    "cartId": "im_live_cart_77",
+                    "billBreakdown": {"toPay": {"label": "To Pay", "value": "₹149"}},
+                },
+                "isError": False,
+            }
+        return {"ok": False, "error": f"unexpected {tool_name}", "isError": True}
+
+    async def fake_food_call(tool_name: str, arguments: dict):
+        seen_tools_food.append(tool_name)
+        if tool_name == "get_addresses":
+            return {
+                "ok": True,
+                "data": {
+                    "addresses": [{"id": "addr_1"}],
+                    "resolution": {"defaultAddressId": "addr_1"},
+                },
+                "isError": False,
+            }
+        if tool_name == "search_menu":
+            return {
+                "ok": True,
+                "data": {
+                    "menuSearch": {
+                        "items": [
+                            {
+                                "menu_item_id": "m_202",
+                                "name": "Grilled Chicken Protein Bowl",
+                                "price": 239,
+                                "isVeg": False,
+                                "restaurant_name": "EatFit",
+                            }
+                        ]
+                    }
+                },
+                "isError": False,
+            }
+        if tool_name == "update_food_cart":
+            return {"ok": True, "data": {}, "isError": False}
+        if tool_name == "get_food_cart":
+            return {
+                "ok": True,
+                "data": {
+                    "data": {
+                        "cart_id": "fd_live_cart_88",
+                        "pricing": {"to_pay": 267.5},
+                    }
+                },
+                "isError": False,
+            }
+        return {"ok": False, "error": f"unexpected {tool_name}", "isError": True}
+
+    monkeypatch.setattr(gateway.instamart, "_call_live_mcp", fake_im_call)
+    monkeypatch.setattr(gateway.food, "_call_live_mcp", fake_food_call)
+
+    candidates = asyncio.run(gateway.fetch_candidates("hybrid"))
+    ids = {c.item_id for c in candidates}
+    assert ids == {"sku_milk_1l", "m_202"}  # out-of-stock variation skipped
+    milk = next(c for c in candidates if c.item_id == "sku_milk_1l")
+    assert milk.price_inr == 72.0
+    assert milk.diet_classification == "veg"
+    bowl = next(c for c in candidates if c.item_id == "m_202")
+    assert bowl.brand_or_restaurant == "EatFit"
+    assert bowl.diet_classification == "non_veg"
+
+    # Check SWIGGY_DEFAULT_ADDRESS_ID precedence
+    monkeypatch.setenv("SWIGGY_DEFAULT_ADDRESS_ID", "env_addr_override")
+    assert asyncio.run(gateway.instamart.resolve_address_id()) == "env_addr_override"
+
+    # Verify sync_and_verify captures live verified totals & cart IDs from get_cart / get_food_cart
+    sync_res = asyncio.run(
+        gateway.sync_and_verify(
+            [
+                CartSyncItem(
+                    item_id="sku_milk_1l",
+                    name="Amul Taaza Toned Milk (1 L)",
+                    channel="instamart",
+                    quantity=2,
+                    unit_price_inr=72.0,
+                ),
+                CartSyncItem(
+                    item_id="m_202",
+                    name="Grilled Chicken Protein Bowl",
+                    channel="food",
+                    quantity=1,
+                    unit_price_inr=239.0,
+                ),
+            ],
+            verify_checkout=True,
+        )
+    )
+    assert sync_res.instamart_cart_id == "im_live_cart_77"
+    assert sync_res.food_cart_id == "fd_live_cart_88"
+    assert sync_res.instamart_verified_total_inr == 149.0
+    assert sync_res.food_verified_total_inr == 267.5
+    assert sync_res.grand_verified_total_inr == 416.5
+
+    # Ensure zero cross-server tool confusion
+    assert "search_menu" not in seen_tools_im
+    assert "get_food_cart" not in seen_tools_im
+    assert "search_products" not in seen_tools_food
+    assert "get_cart" not in seen_tools_food
 
 
 def test_mock_fallback_when_live_tokens_absent(seeded_db: Path, tmp_path: Path, monkeypatch) -> None:
@@ -380,9 +550,7 @@ def test_real_live_swiggy_im_and_food_mcp(tmp_path: Path) -> None:
         assert isinstance(im_addresses, list)
         assert isinstance(food_addresses, list)
 
-        addr_id = os.getenv("SWIGGY_ADDRESS_ID", "").strip() or (
-            str(im_addresses[0]["id"]) if im_addresses and "id" in im_addresses[0] else None
-        )
+        addr_id = await gateway.instamart.resolve_address_id()
         im_items = await gateway.instamart.search_catalog(query="oats", address_id=addr_id)
         food_items = await gateway.food.search_catalog(query="paneer bowl", address_id=addr_id)
         assert len(im_items) > 0
