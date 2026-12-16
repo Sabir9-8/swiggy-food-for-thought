@@ -219,7 +219,12 @@ def test_live_mcp_two_tuple_unpack(seeded_db: Path, tmp_path: Path, monkeypatch)
 
     client = mcp_mod.SwiggyInstamartClient(db_path=seeded_db, use_mock=False, oauth_manager=oauth)
     result = asyncio.run(client._call_live_mcp("search_instamart_products", {"query": "oats"}))
-    assert result == {"content": ['{"items": []}'], "isError": False}
+    assert result == {
+        "ok": True,
+        "data": {"items": []},
+        "content": ['{"items": []}'],
+        "isError": False,
+    }
 
 
 def test_combined_diet_and_multi_allergen_exclusions(seeded_db: Path) -> None:
