@@ -175,3 +175,48 @@ def test_three_channel_modes_and_api_end_to_end(seeded_db: Path, monkeypatch) ->
     rec_data = rec_resp.json()
     assert len(rec_data["recipes"]) >= 1
     assert rec_data["recipes"][0]["resource_allocation_score"] > 0
+
+
+def test_live_mcp_two_tuple_unpack(seeded_db: Path, tmp_path: Path, monkeypatch) -> None:
+    """Verify _call_live_mcp unpacks the 2-tuple (read_stream, write_stream) from mcp>=2 streamable_http_client."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    import app.mcp_client as mcp_mod
+
+    token_file = tmp_path / "tokens.json"
+    oauth = mcp_mod.PKCEOAuthManager(token_path=token_file)
+    oauth.save_tokens("instamart", {"access_token": "test_token_123"})
+
+    @asynccontextmanager
+    async def fake_streamable_http_client(url: str, *, http_client=None):
+        assert url == "https://mcp.swiggy.com/im"
+        assert http_client is not None
+        yield ("read_stream_stub", "write_stream_stub")
+
+    class FakeClientSession:
+        def __init__(self, read_stream, write_stream):
+            assert read_stream == "read_stream_stub"
+            assert write_stream == "write_stream_stub"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def initialize(self):
+            return None
+
+        async def call_tool(self, tool_name, arguments):
+            assert tool_name == "search_instamart_products"
+            return SimpleNamespace(
+                content=[SimpleNamespace(text='{"items": []}')],
+                isError=False,
+            )
+
+    monkeypatch.setattr(mcp_mod, "streamable_http_client", fake_streamable_http_client)
+    monkeypatch.setattr(mcp_mod, "ClientSession", FakeClientSession)
+
+    client = mcp_mod.SwiggyInstamartClient(db_path=seeded_db, use_mock=False, oauth_manager=oauth)
+    result = asyncio.run(client._call_live_mcp("search_instamart_products", {"query": "oats"}))
+    assert result == {"content": ['{"items": []}'], "isError": False}

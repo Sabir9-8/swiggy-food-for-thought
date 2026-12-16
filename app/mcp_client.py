@@ -10,9 +10,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
-import httpx
 from mcp import ClientSession
-from mcp.client.streamable_http import streamable_http_client
+from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
 from app.models import (
     CandidateItem,
@@ -133,10 +132,10 @@ class BaseSwiggyMCPClient:
         if not token:
             raise RuntimeError(f"Missing OAuth token for live Swiggy {self.channel} MCP")
         headers = {"Authorization": f"Bearer {token}"}
-        async with httpx.AsyncClient(headers=headers, timeout=20.0) as http_client:
+        async with create_mcp_http_client(headers=headers) as http_client:
             async with streamable_http_client(
                 self.endpoint_url, http_client=http_client
-            ) as (read_stream, write_stream, _):
+            ) as (read_stream, write_stream):
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     result = await session.call_tool(tool_name, arguments)
