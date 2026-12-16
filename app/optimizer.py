@@ -424,6 +424,12 @@ def optimize_cart(
         (total_calories / max(1.0, targets.weekly_calories_kcal)) * 100.0, 1
     )
 
+    if planned_items and (protein_pct < 60.0 or cal_pct < 50.0):
+        warnings.append(
+            f"Macro attainment is partial ({protein_pct}% protein, {cal_pct}% calories) "
+            f"under this budget/channel — consider increasing weekly budget or mixing Instamart groceries."
+        )
+
     return CartPlan(
         plan_id=f"plan_{uuid.uuid4().hex[:10]}",
         intake=intake,

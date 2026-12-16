@@ -1378,7 +1378,10 @@ class SwiggyMCPGateway:
         resolved_lat = latitude
         resolved_lng = longitude
         if self.mode == "live" and resolved_addr is None and (resolved_lat is None or resolved_lng is None):
-            resolver = self.instamart if self.instamart._is_live_ready() else self.food
+            if channel_mode == "food_only":
+                resolver = self.food
+            else:
+                resolver = self.instamart if self.instamart._is_live_ready() else self.food
             resolved_addr = await resolver.resolve_address_id(None)
             if not resolved_addr:
                 resolved_lat, resolved_lng = CITY_COORDS.get(city.strip().lower(), (12.9716, 77.5946))

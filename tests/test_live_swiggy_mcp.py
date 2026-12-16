@@ -1257,6 +1257,26 @@ def test_addresses_and_tools_map_429_without_500_and_cache_empty_addresses(
     asyncio.run(gw2.fetch_candidates(channel_mode="hybrid", dietary_preference="non_veg"))
     assert get_addr_calls == 1
 
+    # 3. Verify food_only never calls Instamart (even if Instamart fails with 429)
+    gw3 = SwiggyMCPGateway(db_path=seeded_db, use_mock=False, oauth_manager=oauth)
+
+    async def fail_im_call(*args, **kwargs):
+        raise AssertionError("food_only should never invoke Instamart MCP")
+
+    async def ok_food_only_call(tool_name: str, arguments: dict):
+        if tool_name == "get_addresses":
+            return {"ok": True, "data": {"addresses": []}, "isError": False}
+        return {
+            "ok": True,
+            "data": {"items": [{"menu_item_id": "m_fo", "name": "Chicken Salad", "price": 220, "restaurant_id": "r1", "restaurant_name": "FitBowl", "isVeg": 0, "inStock": 1}]},
+            "isError": False,
+        }
+
+    monkeypatch.setattr(gw3.instamart, "_call_live_mcp", fail_im_call)
+    monkeypatch.setattr(gw3.food, "_call_live_mcp", ok_food_only_call)
+    fo_items = asyncio.run(gw3.fetch_candidates(channel_mode="food_only", dietary_preference="non_veg"))
+    assert len(fo_items) == 1 and fo_items[0].item_id == "m_fo"
+
 
 def _live_tests_enabled() -> bool:
     if os.getenv("RUN_LIVE_SWIGGY_MCP_TESTS", "0").strip() != "1":

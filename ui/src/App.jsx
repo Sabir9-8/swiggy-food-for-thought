@@ -653,6 +653,7 @@ export default function App() {
                   <select
                     id="address_id"
                     name="address_id"
+                    aria-label="Select saved delivery address"
                     value={intake.address_id || ''}
                     onChange={(e) =>
                       setIntake({
@@ -1028,6 +1029,11 @@ export default function App() {
                           <span>{rec.estimated_protein_g}g protein</span>
                           <span>{rec.cart_overlap_pct}% cart overlap</span>
                           <span>{rec.protein_per_rupee}g/₹</span>
+                          {rec.missing_ingredients?.length > 0 && (
+                            <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[11px] text-amber-800">
+                              Missing: {rec.missing_ingredients.join(', ')}
+                            </span>
+                          )}
                         </div>
                         <p className="mt-1.5 text-xs text-stone-600">
                           {rec.instructions_summary}
