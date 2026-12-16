@@ -1,0 +1,451 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import httpx
+from rapidfuzz import fuzz
+
+from app.models import (
+    MacroTargets,
+    NutritionBreakdown,
+    ParsedPackInfo,
+    StudentIntake,
+)
+from data.seed_nutrition import DEFAULT_DB_PATH, get_connection, seed_database
+
+
+ACTIVITY_MULTIPLIERS = {
+    "sedentary": 1.2,
+    "light": 1.375,
+    "moderate": 1.55,
+    "active": 1.725,
+    "very_active": 1.9,
+}
+
+
+def compute_macro_targets(intake: StudentIntake) -> MacroTargets:
+    """Compute daily and 7-day macro targets plus +/-10% weekly budget bounds."""
+    base_bmr = (10.0 * intake.weight_kg) + (6.25 * intake.height_cm) - (5.0 * intake.age)
+    if intake.sex == "male":
+        bmr = base_bmr + 5.0
+    elif intake.sex == "female":
+        bmr = base_bmr - 161.0
+    else:
+        bmr = base_bmr - 78.0
+
+    tdee = bmr * ACTIVITY_MULTIPLIERS[intake.activity_level]
+
+    if intake.goal == "fat_loss":
+        daily_cal = max(1200.0, tdee - 450.0)
+        protein_per_kg = 1.8
+    elif intake.goal == "muscle_gain":
+        daily_cal = tdee + 300.0
+        protein_per_kg = 1.8
+    else:
+        daily_cal = tdee
+        protein_per_kg = 1.4
+
+    daily_protein = round(intake.weight_kg * protein_per_kg, 1)
+    daily_fat = round((daily_cal * 0.25) / 9.0, 1)
+    remaining_cal = max(200.0, daily_cal - (daily_protein * 4.0) - (daily_fat * 9.0))
+    daily_carbs = round(remaining_cal / 4.0, 1)
+
+    budget_min = round(intake.weekly_budget_inr * 0.90, 2)
+    budget_max = round(intake.weekly_budget_inr * 1.10, 2)
+
+    return MacroTargets(
+        bmr_kcal=round(bmr, 1),
+        tdee_kcal=round(tdee, 1),
+        daily_calories_kcal=round(daily_cal, 1),
+        daily_protein_g=daily_protein,
+        daily_carbs_g=daily_carbs,
+        daily_fat_g=daily_fat,
+        weekly_calories_kcal=round(daily_cal * 7.0, 1),
+        weekly_protein_g=round(daily_protein * 7.0, 1),
+        weekly_carbs_g=round(daily_carbs * 7.0, 1),
+        weekly_fat_g=round(daily_fat * 7.0, 1),
+        weekly_budget_inr=round(intake.weekly_budget_inr, 2),
+        budget_min_inr=budget_min,
+        budget_max_inr=budget_max,
+    )
+
+
+def parse_pack_or_portion(text: str, description: str = "") -> ParsedPackInfo:
+    """Extract total grams/ml and unit count from pack or dish portion strings."""
+    combined = f"{text} {description}".strip()
+    lower = combined.lower()
+
+    # Check multi-pack pattern like "2 x 200 g" or "4x250ml"
+    multipack = re.search(
+        r"(\d+)\s*[x×]\s*(\d+(?:\.\d+)?)\s*(kg|g|gm|gms|grams|l|litre|liter|ml)\b",
+        lower,
+    )
+    if multipack:
+        count = int(multipack.group(1))
+        val = float(multipack.group(2))
+        unit = multipack.group(3)
+        unit_g = val * 1000.0 if unit in {"kg", "l", "litre", "liter"} else val
+        return ParsedPackInfo(
+            raw_text=text,
+            total_grams=round(count * unit_g, 2),
+            unit_count=count,
+            unit_grams=round(unit_g, 2),
+            is_liquid=unit in {"l", "litre", "liter", "ml"},
+        )
+
+    # Extract explicit count like "6 pcs", "12 eggs", "5 sachets", "1 bowl"
+    count_match = re.search(
+        r"\b(\d+)\s*(pcs|pc|pieces|eggs|egg|sachets|sachet|packs|pack|bowls|bowl|thali|wraps|wrap|portion|servings)\b",
+        lower,
+    )
+    unit_count = int(count_match.group(1)) if count_match else None
+
+    # Extract explicit weight/volume like "(330 g)", "500g", "1.5 kg", "1 L", "200 ml"
+    weight_match = re.search(
+        r"(\d+(?:\.\d+)?)\s*(kg|kgs|g|gm|gms|grams|l|litre|liter|ml)\b",
+        lower,
+    )
+    total_grams: float | None = None
+    is_liquid = False
+    if weight_match:
+        val = float(weight_match.group(1))
+        unit = weight_match.group(2)
+        is_liquid = unit in {"l", "litre", "liter", "ml"}
+        if unit in {"kg", "kgs", "l", "litre", "liter"}:
+            total_grams = val * 1000.0
+        else:
+            total_grams = val
+
+    unit_grams = (
+        round(total_grams / unit_count, 2)
+        if total_grams is not None and unit_count and unit_count > 0
+        else total_grams
+    )
+
+    return ParsedPackInfo(
+        raw_text=text,
+        total_grams=round(total_grams, 2) if total_grams is not None else None,
+        unit_count=unit_count,
+        unit_grams=unit_grams,
+        is_liquid=is_liquid,
+    )
+
+
+def _normalize_text(value: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", value.lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _make_cache_key(name: str, pack_or_portion: str) -> str:
+    canonical = f"{_normalize_text(name)}|{_normalize_text(pack_or_portion)}"
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+class NutritionExtractor:
+    """3-tier nutrition extraction: IFCT/INDB RapidFuzz -> structured fallback -> SQLite cache."""
+
+    def __init__(
+        self,
+        db_path: Path | str | None = None,
+        fuzzy_threshold: float = 72.0,
+        enable_gemini_fallback: bool = False,
+    ) -> None:
+        self.db_path = Path(db_path) if db_path else DEFAULT_DB_PATH
+        self.fuzzy_threshold = fuzzy_threshold
+        self.enable_gemini_fallback = enable_gemini_fallback
+        if not self.db_path.exists():
+            seed_database(self.db_path)
+        self._ensure_seeded()
+
+    def _connect(self) -> sqlite3.Connection:
+        return get_connection(self.db_path)
+
+    def _ensure_seeded(self) -> None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM nutrition_reference"
+            ).fetchone()
+            if row is None or row["cnt"] == 0:
+                seed_database(self.db_path)
+
+    def _load_reference_entries(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM nutrition_reference").fetchall()
+        entries: list[dict[str, Any]] = []
+        for r in rows:
+            aliases = json.loads(r["aliases"])
+            entries.append(
+                {
+                    "food_code": r["food_code"],
+                    "name": r["name"],
+                    "aliases": aliases,
+                    "category": r["category"],
+                    "per_100g_calories": float(r["per_100g_calories"]),
+                    "per_100g_protein": float(r["per_100g_protein"]),
+                    "per_100g_carbs": float(r["per_100g_carbs"]),
+                    "per_100g_fat": float(r["per_100g_fat"]),
+                    "per_100g_fiber": float(r["per_100g_fiber"]),
+                    "default_serving_g": float(r["default_serving_g"]),
+                }
+            )
+        return entries
+
+    def _lookup_cache(self, cache_key: str) -> NutritionBreakdown | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM nutrition_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        return NutritionBreakdown(
+            calories_kcal=float(row["calories_kcal"]),
+            protein_g=float(row["protein_g"]),
+            carbs_g=float(row["carbs_g"]),
+            fat_g=float(row["fat_g"]),
+            fiber_g=float(row["fiber_g"]),
+            source="cache",
+            confidence=float(row["confidence"]),
+            matched_reference_name=row["matched_reference_name"],
+            parsed_weight_g=row["parsed_weight_g"],
+            parsed_count=row["parsed_count"],
+        )
+
+    def _save_cache(
+        self,
+        cache_key: str,
+        item_name: str,
+        pack_or_portion: str,
+        breakdown: NutritionBreakdown,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO nutrition_cache (
+                    cache_key, item_name, pack_or_portion,
+                    calories_kcal, protein_g, carbs_g, fat_g, fiber_g,
+                    source, confidence, matched_reference_name,
+                    parsed_weight_g, parsed_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cache_key,
+                    item_name,
+                    pack_or_portion,
+                    breakdown.calories_kcal,
+                    breakdown.protein_g,
+                    breakdown.carbs_g,
+                    breakdown.fat_g,
+                    breakdown.fiber_g,
+                    breakdown.source,
+                    breakdown.confidence,
+                    breakdown.matched_reference_name,
+                    breakdown.parsed_weight_g,
+                    breakdown.parsed_count,
+                ),
+            )
+            conn.commit()
+
+    def _match_ifct_indb(
+        self, name: str
+    ) -> tuple[dict[str, Any] | None, str, float]:
+        entries = self._load_reference_entries()
+        norm_query = _normalize_text(name)
+
+        # Tier 1a: Exact match on canonical name or alias
+        search_index: list[tuple[str, dict[str, Any]]] = []
+        for entry in entries:
+            candidates = [entry["name"], *entry["aliases"]]
+            for cand in candidates:
+                norm_cand = _normalize_text(cand)
+                if norm_cand == norm_query:
+                    return entry, "ifct_indb_exact", 0.96
+                search_index.append((norm_cand, entry))
+
+        # Tier 1b: RapidFuzz matching across reference names and aliases
+        best_entry: dict[str, Any] | None = None
+        best_score = 0.0
+        query_tokens = set(norm_query.split())
+
+        for norm_cand, entry in search_index:
+            cand_tokens = set(norm_cand.split())
+            w_score = fuzz.WRatio(norm_query, norm_cand)
+            sort_score = fuzz.token_sort_ratio(norm_query, norm_cand)
+            # Full multi-word or exact token containment (e.g. "malai paneer" inside "amul fresh malai paneer block")
+            # should rank highly, while partial 1-word overlap ("chicken biryani" vs "chicken breast") stays low.
+            if cand_tokens and cand_tokens.issubset(query_tokens):
+                containment_bonus = 92.0 if len(cand_tokens) >= 2 else 82.0
+                score = max(containment_bonus, 0.70 * w_score + 0.30 * sort_score)
+            else:
+                score = 0.60 * w_score + 0.40 * sort_score
+
+            if score > best_score:
+                best_score = score
+                best_entry = entry
+
+        if best_entry is not None and best_score >= self.fuzzy_threshold:
+            conf = round(min(0.93, max(0.70, best_score / 100.0)), 2)
+            return best_entry, "ifct_indb_fuzzy", conf
+
+        return None, "structured_fallback", 0.60
+
+    def _structured_json_fallback(
+        self,
+        name: str,
+        pack_or_portion: str,
+        description: str,
+        parsed: ParsedPackInfo,
+    ) -> NutritionBreakdown:
+        """Structured JSON fallback (optional Gemini API -> deterministic local profile)."""
+        api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        if self.enable_gemini_fallback and api_key:
+            try:
+                gemini_result = self._call_gemini_structured(
+                    api_key=api_key,
+                    name=name,
+                    pack_or_portion=pack_or_portion,
+                    description=description,
+                    parsed=parsed,
+                )
+                if gemini_result is not None:
+                    return gemini_result
+            except Exception:
+                # Fall back silently to offline heuristic estimator
+                pass
+
+        # Deterministic structured profile estimator based on Indian food keywords
+        text = _normalize_text(f"{name} {description}")
+        weight_g = parsed.total_grams
+        if weight_g is None:
+            if parsed.unit_count and "egg" in text:
+                weight_g = parsed.unit_count * 55.0
+            elif parsed.unit_count:
+                weight_g = parsed.unit_count * 150.0
+            elif any(k in text for k in ["bowl", "thali", "biryani", "meal"]):
+                weight_g = 350.0
+            else:
+                weight_g = 200.0
+
+        # Per-100g macro priors
+        if any(k in text for k in ["protein bar", "whey", "isolate", "protein shake"]):
+            cal_100, pro_100, carb_100, fat_100, fib_100 = 360.0, 35.0, 32.0, 9.0, 5.0
+        elif any(k in text for k in ["chicken", "fish", "mutton", "kebab", "tikka"]):
+            cal_100, pro_100, carb_100, fat_100, fib_100 = 170.0, 22.0, 4.0, 7.0, 0.5
+        elif any(k in text for k in ["paneer", "tofu", "soya"]):
+            cal_100, pro_100, carb_100, fat_100, fib_100 = 210.0, 16.0, 8.0, 12.0, 1.5
+        elif any(k in text for k in ["dal", "chana", "rajma", "sprout", "khichdi", "lentil"]):
+            cal_100, pro_100, carb_100, fat_100, fib_100 = 140.0, 7.0, 20.0, 3.2, 3.5
+        elif any(k in text for k in ["idli", "dosa", "poha", "upma", "rice", "biryani", "paratha"]):
+            cal_100, pro_100, carb_100, fat_100, fib_100 = 165.0, 4.5, 27.0, 4.2, 2.0
+        else:
+            cal_100, pro_100, carb_100, fat_100, fib_100 = 180.0, 6.5, 22.0, 6.5, 2.5
+
+        factor = weight_g / 100.0
+        return NutritionBreakdown(
+            calories_kcal=round(cal_100 * factor, 1),
+            protein_g=round(pro_100 * factor, 1),
+            carbs_g=round(carb_100 * factor, 1),
+            fat_g=round(fat_100 * factor, 1),
+            fiber_g=round(fib_100 * factor, 1),
+            source="structured_fallback",
+            confidence=0.62,
+            matched_reference_name=None,
+            parsed_weight_g=round(weight_g, 2),
+            parsed_count=parsed.unit_count,
+        )
+
+    def _call_gemini_structured(
+        self,
+        api_key: str,
+        name: str,
+        pack_or_portion: str,
+        description: str,
+        parsed: ParsedPackInfo,
+    ) -> NutritionBreakdown | None:
+        model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        prompt = (
+            "Estimate total nutrition for the FULL pack or dish portion described below. "
+            "Return JSON with numeric keys: calories_kcal, protein_g, carbs_g, fat_g, fiber_g.\n"
+            f"Item: {name}\nPack/Portion: {pack_or_portion}\nDescription: {description}\n"
+            f"Parsed weight (g): {parsed.total_grams}"
+        )
+        payload = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "temperature": 0.1,
+            },
+        }
+        with httpx.Client(timeout=10.0) as client:
+            resp = client.post(url, params={"key": api_key}, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        raw_text = data["candidates"][0]["content"]["parts"][0]["text"]
+        obj = json.loads(raw_text)
+        return NutritionBreakdown(
+            calories_kcal=round(float(obj["calories_kcal"]), 1),
+            protein_g=round(float(obj["protein_g"]), 1),
+            carbs_g=round(float(obj["carbs_g"]), 1),
+            fat_g=round(float(obj["fat_g"]), 1),
+            fiber_g=round(float(obj.get("fiber_g", 0.0)), 1),
+            source="structured_fallback",
+            confidence=0.72,
+            matched_reference_name=None,
+            parsed_weight_g=parsed.total_grams,
+            parsed_count=parsed.unit_count,
+        )
+
+    def extract(
+        self,
+        name: str,
+        pack_or_portion: str,
+        description: str = "",
+        use_cache: bool = True,
+    ) -> NutritionBreakdown:
+        """Extract pack/portion macros via Cache -> IFCT/INDB RapidFuzz -> Structured Fallback."""
+        cache_key = _make_cache_key(name, pack_or_portion)
+        if use_cache:
+            cached = self._lookup_cache(cache_key)
+            if cached is not None:
+                return cached
+
+        parsed = parse_pack_or_portion(pack_or_portion, description)
+        ref_entry, tier_source, confidence = self._match_ifct_indb(name)
+
+        if ref_entry is not None:
+            effective_grams = parsed.total_grams
+            if effective_grams is None:
+                if parsed.unit_count is not None:
+                    effective_grams = parsed.unit_count * ref_entry["default_serving_g"]
+                else:
+                    effective_grams = ref_entry["default_serving_g"]
+            factor = effective_grams / 100.0
+            breakdown = NutritionBreakdown(
+                calories_kcal=round(ref_entry["per_100g_calories"] * factor, 1),
+                protein_g=round(ref_entry["per_100g_protein"] * factor, 1),
+                carbs_g=round(ref_entry["per_100g_carbs"] * factor, 1),
+                fat_g=round(ref_entry["per_100g_fat"] * factor, 1),
+                fiber_g=round(ref_entry["per_100g_fiber"] * factor, 1),
+                source=tier_source,  # type: ignore[arg-type]
+                confidence=confidence,
+                matched_reference_name=ref_entry["name"],
+                parsed_weight_g=round(effective_grams, 2),
+                parsed_count=parsed.unit_count,
+            )
+        else:
+            breakdown = self._structured_json_fallback(
+                name=name,
+                pack_or_portion=pack_or_portion,
+                description=description,
+                parsed=parsed,
+            )
+
+        self._save_cache(cache_key, name, pack_or_portion, breakdown)
+        return breakdown
