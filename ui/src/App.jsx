@@ -154,8 +154,10 @@ export default function App() {
             channel: p.item.channel,
             quantity: p.quantity,
             unit_price_inr: p.item.price_inr,
+            protein_g: p.item.nutrition?.protein_g ?? null,
           })),
           verify_checkout: true,
+          weekly_budget_inr: plan.targets?.weekly_budget_inr ?? null,
         }),
       })
       if (!res.ok) throw new Error('Cart sync failed.')
