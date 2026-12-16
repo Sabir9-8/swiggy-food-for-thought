@@ -1,0 +1,723 @@
+import React, { useState } from 'react'
+import {
+  Activity,
+  AlertCircle,
+  CheckCircle2,
+  ChefHat,
+  Flame,
+  IndianRupee,
+  ShoppingBag,
+  Sparkles,
+  Utensils,
+} from 'lucide-react'
+
+const API_BASE = import.meta.env.VITE_API_URL || '/api'
+
+const DIET_OPTIONS = [
+  { id: 'veg', label: 'Veg' },
+  { id: 'eggetarian', label: 'Eggetarian' },
+  { id: 'non_veg', label: 'Non-Veg' },
+  { id: 'jain', label: 'Jain (No Onion/Garlic)' },
+]
+
+const ALLERGY_CHIPS = ['gluten', 'dairy', 'peanut', 'soy', 'egg']
+
+const APPLIANCE_OPTIONS = [
+  { id: 'kettle', label: 'Electric Kettle' },
+  { id: 'induction', label: 'Induction' },
+  { id: 'gas_stove', label: 'Gas Stove' },
+  { id: 'pan', label: 'Pan / Tawa' },
+  { id: 'pot', label: 'Boiling Pot' },
+  { id: 'microwave', label: 'Microwave' },
+  { id: 'fridge', label: 'Fridge' },
+]
+
+const CHANNEL_MODES = [
+  { id: 'instamart_only', label: 'Instamart Only', desc: '100% Hostel Groceries' },
+  { id: 'food_only', label: 'Swiggy Food Only', desc: '100% Ready Meals' },
+  { id: 'hybrid', label: 'Hybrid Mix', desc: 'Groceries + Cooked Meals' },
+]
+
+const INITIAL_INTAKE = {
+  height_cm: 175,
+  weight_kg: 70,
+  age: 21,
+  sex: 'male',
+  activity_level: 'moderate',
+  goal: 'muscle_gain',
+  dietary_preference: 'veg',
+  allergies: [],
+  appliances: ['kettle', 'fridge'],
+  max_cook_time_min: 15,
+  weekly_budget_inr: 1800,
+  channel_mode: 'hybrid',
+  city: 'Bengaluru',
+}
+
+export default function App() {
+  const [intake, setIntake] = useState(INITIAL_INTAKE)
+  const [customAllergy, setCustomAllergy] = useState('')
+  const [targets, setTargets] = useState(null)
+  const [plan, setPlan] = useState(null)
+  const [syncResult, setSyncResult] = useState(null)
+  const [recipeResult, setRecipeResult] = useState(null)
+  const [showRecipes, setShowRecipes] = useState(false)
+  const [loading, setLoading] = useState(false)
+  const [syncing, setSyncing] = useState(false)
+  const [error, setError] = useState('')
+
+  const toggleListValue = (field, value) => {
+    setIntake((prev) => {
+      const exists = prev[field].includes(value)
+      return {
+        ...prev,
+        [field]: exists
+          ? prev[field].filter((item) => item !== value)
+          : [...prev[field], value],
+      }
+    })
+  }
+
+  const addCustomAllergy = (e) => {
+    e.preventDefault()
+    const normalized = customAllergy.trim().toLowerCase()
+    if (!normalized) return
+    if (!intake.allergies.includes(normalized)) {
+      setIntake((prev) => ({
+        ...prev,
+        allergies: [...prev.allergies, normalized],
+      }))
+    }
+    setCustomAllergy('')
+  }
+
+  const runPlanner = async (overrideIntake = intake) => {
+    setLoading(true)
+    setError('')
+    setSyncResult(null)
+    setRecipeResult(null)
+    try {
+      const [targetsRes, planRes] = await Promise.all([
+        fetch(`${API_BASE}/intake/targets`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(overrideIntake),
+        }),
+        fetch(`${API_BASE}/plan`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(overrideIntake),
+        }),
+      ])
+      if (!targetsRes.ok || !planRes.ok) {
+        throw new Error('Failed to compute nutrition plan from backend API.')
+      }
+      const [targetsJson, planJson] = await Promise.all([
+        targetsRes.json(),
+        planRes.json(),
+      ])
+      setTargets(targetsJson)
+      setPlan(planJson)
+    } catch (err) {
+      setError(err.message || 'Unable to reach planner API.')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const handleSubmit = (e) => {
+    e.preventDefault()
+    runPlanner(intake)
+  }
+
+  const handleModeSwitch = (mode) => {
+    const updated = { ...intake, channel_mode: mode }
+    setIntake(updated)
+    if (plan) {
+      runPlanner(updated)
+    }
+  }
+
+  const handleSyncCart = async () => {
+    if (!plan) return
+    setSyncing(true)
+    setError('')
+    try {
+      const res = await fetch(`${API_BASE}/cart/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          plan_id: plan.plan_id,
+          items: plan.items.map((p) => ({
+            item_id: p.item.item_id,
+            name: p.item.name,
+            channel: p.item.channel,
+            quantity: p.quantity,
+            unit_price_inr: p.item.price_inr,
+          })),
+          verify_checkout: true,
+        }),
+      })
+      if (!res.ok) throw new Error('Cart sync failed.')
+      setSyncResult(await res.json())
+    } catch (err) {
+      setError(err.message || 'Cart sync error.')
+    } finally {
+      setSyncing(false)
+    }
+  }
+
+  const handleAllocateRecipes = async () => {
+    if (!plan) return
+    setShowRecipes(true)
+    setError('')
+    try {
+      const res = await fetch(`${API_BASE}/recipes/allocate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cart_items: plan.items,
+          appliances: intake.appliances,
+          max_cook_time_min: intake.max_cook_time_min,
+          dietary_preference: intake.dietary_preference,
+          allergies: intake.allergies,
+          top_k: 4,
+        }),
+      })
+      if (!res.ok) throw new Error('Recipe allocation request failed.')
+      setRecipeResult(await res.json())
+    } catch (err) {
+      setError(err.message || 'Failed to load recipe allocation.')
+    }
+  }
+
+  return (
+    <div className="min-h-screen bg-stone-50 text-stone-900">
+      <header className="border-b border-stone-200 bg-white">
+        <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-orange-500 text-white shadow-sm">
+              <Utensils className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-lg font-bold tracking-tight text-stone-900">
+                Swiggy Food for Thought 2.0
+              </h1>
+              <p className="text-xs text-stone-500">
+                AI Student Nutrition & ±10% Weekly Budget Planner · MCP (/im + /food)
+              </p>
+            </div>
+          </div>
+          {plan && (
+            <span className="rounded-full bg-stone-100 px-3 py-1 text-xs font-medium text-stone-700">
+              MCP Mode: <strong className="uppercase">{plan.mcp_mode}</strong>
+            </span>
+          )}
+        </div>
+      </header>
+
+      <main className="mx-auto grid max-w-6xl gap-6 px-4 py-6 lg:grid-cols-12">
+        {/* Step 1 Student Intake Panel */}
+        <section className="lg:col-span-5">
+          <form
+            onSubmit={handleSubmit}
+            className="space-y-5 rounded-2xl border border-stone-200 bg-white p-5 shadow-sm"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold text-stone-900">
+                Step 1 · Student Profile & Constraints
+              </h2>
+              <span className="rounded-md bg-orange-50 px-2 py-0.5 text-xs font-medium text-orange-700">
+                7-Day Plan
+              </span>
+            </div>
+
+            {/* Body Metrics */}
+            <div className="grid grid-cols-3 gap-3">
+              <label className="text-xs font-medium text-stone-600">
+                Height (cm)
+                <input
+                  type="number"
+                  value={intake.height_cm}
+                  onChange={(e) =>
+                    setIntake({ ...intake, height_cm: Number(e.target.value) })
+                  }
+                  className="mt-1 w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm"
+                />
+              </label>
+              <label className="text-xs font-medium text-stone-600">
+                Weight (kg)
+                <input
+                  type="number"
+                  value={intake.weight_kg}
+                  onChange={(e) =>
+                    setIntake({ ...intake, weight_kg: Number(e.target.value) })
+                  }
+                  className="mt-1 w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm"
+                />
+              </label>
+              <label className="text-xs font-medium text-stone-600">
+                Age
+                <input
+                  type="number"
+                  value={intake.age}
+                  onChange={(e) =>
+                    setIntake({ ...intake, age: Number(e.target.value) })
+                  }
+                  className="mt-1 w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm"
+                />
+              </label>
+            </div>
+
+            <div className="grid grid-cols-3 gap-3">
+              <label className="text-xs font-medium text-stone-600">
+                Sex
+                <select
+                  value={intake.sex}
+                  onChange={(e) => setIntake({ ...intake, sex: e.target.value })}
+                  className="mt-1 w-full rounded-lg border border-stone-300 px-2 py-1.5 text-sm"
+                >
+                  <option value="male">Male</option>
+                  <option value="female">Female</option>
+                  <option value="other">Other</option>
+                </select>
+              </label>
+              <label className="text-xs font-medium text-stone-600">
+                Activity
+                <select
+                  value={intake.activity_level}
+                  onChange={(e) =>
+                    setIntake({ ...intake, activity_level: e.target.value })
+                  }
+                  className="mt-1 w-full rounded-lg border border-stone-300 px-2 py-1.5 text-sm"
+                >
+                  <option value="sedentary">Sedentary</option>
+                  <option value="light">Light</option>
+                  <option value="moderate">Moderate</option>
+                  <option value="active">Active</option>
+                  <option value="very_active">Very Active</option>
+                </select>
+              </label>
+              <label className="text-xs font-medium text-stone-600">
+                Goal
+                <select
+                  value={intake.goal}
+                  onChange={(e) => setIntake({ ...intake, goal: e.target.value })}
+                  className="mt-1 w-full rounded-lg border border-stone-300 px-2 py-1.5 text-sm"
+                >
+                  <option value="fat_loss">Fat Loss</option>
+                  <option value="maintenance">Maintenance</option>
+                  <option value="muscle_gain">Muscle Gain</option>
+                </select>
+              </label>
+            </div>
+
+            {/* Diet */}
+            <div>
+              <p className="mb-1.5 text-xs font-medium text-stone-600">
+                Dietary Preference
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                {DIET_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() =>
+                      setIntake({ ...intake, dietary_preference: opt.id })
+                    }
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                      intake.dietary_preference === opt.id
+                        ? 'border-orange-500 bg-orange-50 text-orange-700'
+                        : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Allergies */}
+            <div>
+              <p className="mb-1.5 text-xs font-medium text-stone-600">
+                Allergies & Exclusions
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {ALLERGY_CHIPS.map((allergy) => {
+                  const active = intake.allergies.includes(allergy)
+                  return (
+                    <button
+                      key={allergy}
+                      type="button"
+                      onClick={() => toggleListValue('allergies', allergy)}
+                      className={`rounded-full border px-3 py-1 text-xs capitalize transition ${
+                        active
+                          ? 'border-red-500 bg-red-50 font-medium text-red-700'
+                          : 'border-stone-200 bg-stone-50 text-stone-600'
+                      }`}
+                    >
+                      {allergy}
+                    </button>
+                  )
+                })}
+              </div>
+              <div className="mt-2 flex gap-2">
+                <input
+                  type="text"
+                  placeholder="Add custom allergy..."
+                  value={customAllergy}
+                  onChange={(e) => setCustomAllergy(e.target.value)}
+                  className="flex-1 rounded-lg border border-stone-300 px-2.5 py-1 text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={addCustomAllergy}
+                  className="rounded-lg border border-stone-300 px-2.5 py-1 text-xs font-medium hover:bg-stone-100"
+                >
+                  Add
+                </button>
+              </div>
+            </div>
+
+            {/* Appliances */}
+            <div>
+              <p className="mb-1.5 text-xs font-medium text-stone-600">
+                Available Appliances & Utensils
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {APPLIANCE_OPTIONS.map((appOpt) => {
+                  const active = intake.appliances.includes(appOpt.id)
+                  return (
+                    <button
+                      key={appOpt.id}
+                      type="button"
+                      onClick={() => toggleListValue('appliances', appOpt.id)}
+                      className={`rounded-lg border px-2.5 py-1 text-xs transition ${
+                        active
+                          ? 'border-emerald-600 bg-emerald-50 font-medium text-emerald-700'
+                          : 'border-stone-200 bg-white text-stone-600'
+                      }`}
+                    >
+                      {appOpt.label}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+
+            {/* Cooking time & Budget */}
+            <div className="grid grid-cols-2 gap-3">
+              <label className="text-xs font-medium text-stone-600">
+                Max Cook Time ({intake.max_cook_time_min} min/day)
+                <input
+                  type="range"
+                  min={0}
+                  max={60}
+                  step={5}
+                  value={intake.max_cook_time_min}
+                  onChange={(e) =>
+                    setIntake({
+                      ...intake,
+                      max_cook_time_min: Number(e.target.value),
+                    })
+                  }
+                  className="mt-2 w-full accent-orange-500"
+                />
+              </label>
+              <label className="text-xs font-medium text-stone-600">
+                Weekly Budget (INR)
+                <input
+                  type="number"
+                  min={200}
+                  step={50}
+                  value={intake.weekly_budget_inr}
+                  onChange={(e) =>
+                    setIntake({
+                      ...intake,
+                      weekly_budget_inr: Number(e.target.value),
+                    })
+                  }
+                  className="mt-1 w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm font-semibold"
+                />
+              </label>
+            </div>
+
+            {/* Channel Mode */}
+            <div>
+              <p className="mb-1.5 text-xs font-medium text-stone-600">
+                Channel Mode
+              </p>
+              <div className="grid grid-cols-3 gap-2">
+                {CHANNEL_MODES.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setIntake({ ...intake, channel_mode: m.id })}
+                    className={`rounded-xl border p-2 text-left transition ${
+                      intake.channel_mode === m.id
+                        ? 'border-orange-500 bg-orange-50 text-orange-800'
+                        : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">{m.label}</div>
+                    <div className="text-[10px] text-stone-500">{m.desc}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={loading}
+              className="w-full rounded-xl bg-orange-500 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-orange-600 disabled:opacity-60"
+            >
+              {loading ? 'Optimizing 7-Day Cart...' : 'Generate ±10% Budget & Macro Plan'}
+            </button>
+          </form>
+        </section>
+
+        {/* Right Column: Dashboard + Cart */}
+        <section className="space-y-5 lg:col-span-7">
+          {error && (
+            <div className="flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              <span>{error}</span>
+            </div>
+          )}
+
+          {!plan ? (
+            <div className="flex h-full min-h-[360px] flex-col items-center justify-center rounded-2xl border border-dashed border-stone-300 bg-white p-8 text-center">
+              <Activity className="mb-3 h-10 w-10 text-orange-400" />
+              <h3 className="text-base font-semibold text-stone-800">
+                Complete Step 1 Intake to Build Your Weekly Cart
+              </h3>
+              <p className="mt-1 max-w-md text-xs text-stone-500">
+                We compute your 7-day protein & calorie targets, filter Swiggy Instamart & Food items by diet, allergies, appliances, and prep time, and optimize within ±10% of your weekly budget.
+              </p>
+            </div>
+          ) : (
+            <>
+              {/* Live 3-Mode Switcher */}
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-stone-200 bg-white p-3 shadow-sm">
+                <span className="px-2 text-xs font-semibold uppercase tracking-wide text-stone-500">
+                  Switch Mode
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  {CHANNEL_MODES.map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => handleModeSwitch(m.id)}
+                      className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                        plan.intake.channel_mode === m.id
+                          ? 'bg-stone-900 text-white'
+                          : 'bg-stone-100 text-stone-700 hover:bg-stone-200'
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* ±10% Budget & Macro Summary Cards */}
+              <div className="grid gap-3 sm:grid-cols-3">
+                <div className="rounded-2xl border border-stone-200 bg-white p-4 shadow-sm">
+                  <div className="flex items-center justify-between text-xs text-stone-500">
+                    <span>Weekly Spend</span>
+                    <IndianRupee className="h-4 w-4 text-orange-500" />
+                  </div>
+                  <div className="mt-1 text-2xl font-bold">
+                    ₹{plan.total_cost_inr.toFixed(0)}
+                  </div>
+                  <div className="mt-1 flex items-center gap-1.5 text-xs">
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium ${
+                        plan.within_budget_tolerance
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : 'bg-amber-50 text-amber-700'
+                      }`}
+                    >
+                      <CheckCircle2 className="h-3 w-3" />
+                      {plan.budget_delta_pct >= 0 ? '+' : ''}
+                      {plan.budget_delta_pct}%
+                    </span>
+                    <span className="text-stone-400">
+                      [₹{plan.budget_min_inr.toFixed(0)}–₹{plan.budget_max_inr.toFixed(0)}]
+                    </span>
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-stone-200 bg-white p-4 shadow-sm">
+                  <div className="flex items-center justify-between text-xs text-stone-500">
+                    <span>7-Day Protein</span>
+                    <Sparkles className="h-4 w-4 text-emerald-600" />
+                  </div>
+                  <div className="mt-1 text-2xl font-bold">
+                    {plan.total_protein_g.toFixed(0)}g
+                  </div>
+                  <div className="mt-1 text-xs text-stone-500">
+                    Target {targets?.weekly_protein_g.toFixed(0)}g ({plan.protein_attainment_pct}%)
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-stone-200 bg-white p-4 shadow-sm">
+                  <div className="flex items-center justify-between text-xs text-stone-500">
+                    <span>7-Day Calories</span>
+                    <Flame className="h-4 w-4 text-orange-500" />
+                  </div>
+                  <div className="mt-1 text-2xl font-bold">
+                    {plan.total_calories_kcal.toFixed(0)}
+                  </div>
+                  <div className="mt-1 text-xs text-stone-500">
+                    Target {targets?.weekly_calories_kcal.toFixed(0)} kcal ({plan.calorie_attainment_pct}%)
+                  </div>
+                </div>
+              </div>
+
+              {plan.warnings.length > 0 && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
+                  {plan.warnings.map((w, i) => (
+                    <div key={i}>• {w}</div>
+                  ))}
+                </div>
+              )}
+
+              {/* Cart Items */}
+              <div className="rounded-2xl border border-stone-200 bg-white p-5 shadow-sm">
+                <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <ShoppingBag className="h-4 w-4 text-orange-500" />
+                    <h3 className="text-sm font-semibold">
+                      Optimized Weekly Cart ({plan.items.length} items)
+                    </h3>
+                  </div>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={handleAllocateRecipes}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-50"
+                    >
+                      <ChefHat className="h-3.5 w-3.5" />
+                      Recipe Allocation (Preview)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSyncCart}
+                      disabled={syncing}
+                      className="rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
+                    >
+                      {syncing ? 'Syncing...' : 'Sync & Verify Cart'}
+                    </button>
+                  </div>
+                </div>
+
+                {syncResult && (
+                  <div className="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-800">
+                    <div className="font-semibold">
+                      Cart Synced ({syncResult.mcp_mode.toUpperCase()}) · Verified Total: ₹
+                      {syncResult.grand_verified_total_inr.toFixed(2)}
+                    </div>
+                    {syncResult.details.map((d, i) => (
+                      <div key={i} className="mt-0.5 text-emerald-700">
+                        {d}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="divide-y divide-stone-100">
+                  {plan.items.map((row) => (
+                    <div
+                      key={row.item.item_id}
+                      className="flex flex-wrap items-center justify-between gap-3 py-3"
+                    >
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                              row.item.channel === 'instamart'
+                                ? 'bg-blue-50 text-blue-700'
+                                : 'bg-orange-50 text-orange-700'
+                            }`}
+                          >
+                            {row.item.channel}
+                          </span>
+                          <span className="text-sm font-medium text-stone-900">
+                            {row.item.name}
+                          </span>
+                          <span className="text-xs text-stone-400">
+                            × {row.quantity}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap gap-3 text-[11px] text-stone-500">
+                          <span>{row.item.pack_or_portion}</span>
+                          <span>{row.total_protein_g.toFixed(1)}g protein</span>
+                          <span>{row.total_calories_kcal.toFixed(0)} kcal</span>
+                          <span>{row.protein_per_rupee.toFixed(2)}g/₹</span>
+                          {row.item.nutrition?.source && (
+                            <span className="rounded bg-stone-100 px-1.5 text-[10px]">
+                              {row.item.nutrition.source}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="text-right">
+                        <div className="text-sm font-semibold">
+                          ₹{row.line_total_inr.toFixed(0)}
+                        </div>
+                        <div className="text-[11px] text-stone-400">
+                          ₹{row.item.price_inr.toFixed(0)} / unit
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Future Scope Recipe Allocation Preview */}
+              {showRecipes && recipeResult && (
+                <div className="rounded-2xl border border-stone-200 bg-white p-5 shadow-sm">
+                  <div className="mb-3 flex items-center justify-between">
+                    <h3 className="text-sm font-semibold text-stone-900">
+                      Future Scope · Cart-to-Recipe Allocation
+                    </h3>
+                    <span className="rounded-full bg-purple-50 px-2.5 py-0.5 text-xs font-medium text-purple-700">
+                      Burn-down Coverage: {recipeResult.weekly_burn_down_coverage_pct}%
+                    </span>
+                  </div>
+                  <div className="space-y-3">
+                    {recipeResult.recipes.map((rec) => (
+                      <div
+                        key={rec.recipe_id}
+                        className="rounded-xl border border-stone-100 bg-stone-50 p-3"
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="text-sm font-semibold text-stone-800">
+                            {rec.name}
+                          </span>
+                          <span className="text-xs font-semibold text-emerald-700">
+                            Score {rec.resource_allocation_score}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex flex-wrap gap-3 text-xs text-stone-500">
+                          <span>{rec.prep_time_min} min</span>
+                          <span>{rec.estimated_protein_g}g protein</span>
+                          <span>{rec.cart_overlap_pct}% cart overlap</span>
+                          <span>{rec.protein_per_rupee}g/₹</span>
+                        </div>
+                        <p className="mt-1.5 text-xs text-stone-600">
+                          {rec.instructions_summary}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </section>
+      </main>
+    </div>
+  )
+}
