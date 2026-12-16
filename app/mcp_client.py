@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Callable, TypeVar
@@ -12,6 +14,8 @@ from mcp import ClientSession
 from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
 from app.models import (
+    AddressListResponse,
+    AddressOption,
     CandidateItem,
     CartSyncItem,
     CartSyncResponse,
@@ -26,6 +30,8 @@ from data.seed_nutrition import DEFAULT_DB_PATH, get_connection, seed_database
 PKCEOAuthManager = OAuth2PKCEClient
 
 T = TypeVar("T")
+
+LIVE_CATALOG_TTL_SECONDS = 300.0
 
 
 def _env_bool(name: str, default: bool = True) -> bool:
@@ -131,7 +137,6 @@ def _extract_cart_total_and_id(cart_res: dict[str, Any]) -> tuple[float | None, 
     if not isinstance(data, dict):
         return None, None
 
-    # Food cart sometimes nests payload inside an inner `data` object alongside `addressId`
     inner = data.get("data") if isinstance(data.get("data"), dict) else data
     cart_id = inner.get("cart_id") or inner.get("cartId") or data.get("cart_id") or data.get("cartId")
 
@@ -146,6 +151,7 @@ def _extract_cart_total_and_id(cart_res: dict[str, Any]) -> tuple[float | None, 
         if isinstance(inner.get("billDetails"), dict)
         else None,
         inner.get("cartTotal"),
+        inner.get("cartTotalAmount"),
         inner.get("totalAmount"),
         data.get("cartTotal"),
     ]
@@ -181,6 +187,8 @@ class BaseSwiggyMCPClient:
         self.use_mock = _env_bool("USE_MOCK_MCP", True) if use_mock is None else use_mock
         self.oauth = oauth_manager or OAuth2PKCEClient()
         self.nutrition = nutrition_extractor or NutritionExtractor(db_path=self.db_path)
+        self._catalog_cache: dict[tuple[str, str], tuple[float, list[CandidateItem]]] = {}
+        self._cached_default_address: tuple[float, str] | None = None
 
         if not self.db_path.exists():
             seed_database(self.db_path)
@@ -221,7 +229,8 @@ class BaseSwiggyMCPClient:
                 if refreshed:
                     return await self._run_with_token(refreshed, fn)
                 raise OAuthError(
-                    f"Swiggy {self.channel} MCP returned 401 Unauthorized and refresh failed."
+                    f"Swiggy {self.channel} MCP returned 401 Unauthorized and refresh failed. "
+                    "Re-authenticate via /oauth/login (and close the Swiggy mobile app to prevent session conflicts)."
                 ) from exc
             raise
 
@@ -259,14 +268,27 @@ class BaseSwiggyMCPClient:
                 ) from exc
             raise
 
-    async def list_live_tools(self) -> list[str]:
-        async def _list(session: ClientSession) -> list[str]:
+    async def list_live_tools(self) -> list[dict[str, Any]]:
+        async def _list(session: ClientSession) -> list[dict[str, Any]]:
             listed = await session.list_tools()
-            return [t.name for t in getattr(listed, "tools", [])]
+            return [
+                {
+                    "name": t.name,
+                    "description": getattr(t, "description", "") or "",
+                    "inputSchema": getattr(t, "inputSchema", None),
+                }
+                for t in getattr(listed, "tools", [])
+            ]
 
         return await self._with_live_session(_list)
 
-    async def get_addresses_payload(self) -> dict[str, Any]:
+    async def get_addresses_payload(
+        self,
+        page: int = 1,
+        page_size: int = 10,
+        latitude: float | None = None,
+        longitude: float | None = None,
+    ) -> dict[str, Any]:
         if not self._is_live_ready():
             default_id = (
                 os.getenv("SWIGGY_DEFAULT_ADDRESS_ID", "").strip()
@@ -277,18 +299,36 @@ class BaseSwiggyMCPClient:
                 "addresses": [
                     {
                         "id": default_id,
-                        "label": "Hostel",
-                        "addressLine": "Mock Student Hostel, Bengaluru",
+                        "addressTag": "Hostel",
+                        "addressCategory": "Home",
+                        "addressLine": "Mock Student Hostel, Koramangala, Bengaluru",
                     }
                 ],
                 "resolution": {"defaultAddressId": default_id},
+                "pagination": {"page": 1, "pageSize": page_size, "hasMore": False},
             }
-        res = await self._call_live_mcp("get_addresses", {})
+
+        args: dict[str, Any] = {"page": page, "pageSize": page_size}
+        if latitude is not None and longitude is not None:
+            args["latitude"] = latitude
+            args["longitude"] = longitude
+        res = await self._call_live_mcp("get_addresses", args)
         data = res.get("data")
         return data if isinstance(data, dict) else {}
 
-    async def get_addresses(self) -> list[dict[str, Any]]:
-        payload = await self.get_addresses_payload()
+    async def get_addresses(
+        self,
+        page: int = 1,
+        page_size: int = 10,
+        latitude: float | None = None,
+        longitude: float | None = None,
+    ) -> list[dict[str, Any]]:
+        payload = await self.get_addresses_payload(
+            page=page,
+            page_size=page_size,
+            latitude=latitude,
+            longitude=longitude,
+        )
         addresses = payload.get("addresses")
         return addresses if isinstance(addresses, list) else []
 
@@ -301,21 +341,55 @@ class BaseSwiggyMCPClient:
         )
         if env_addr:
             return env_addr
+        if (
+            self._is_live_ready()
+            and self._cached_default_address is not None
+            and (time.time() - self._cached_default_address[0]) < LIVE_CATALOG_TTL_SECONDS
+        ):
+            return self._cached_default_address[1]
         payload = await self.get_addresses_payload()
         resolution = payload.get("resolution")
         if isinstance(resolution, dict) and resolution.get("defaultAddressId"):
-            return str(resolution["defaultAddressId"])
+            resolved = str(resolution["defaultAddressId"])
+            if self._is_live_ready():
+                self._cached_default_address = (time.time(), resolved)
+            return resolved
         addresses = payload.get("addresses") or []
         for addr in addresses:
             if isinstance(addr, dict) and addr.get("id"):
-                return str(addr["id"])
+                resolved = str(addr["id"])
+                if self._is_live_ready():
+                    self._cached_default_address = (time.time(), resolved)
+                return resolved
         return None
 
+    async def _resolve_location_args(
+        self,
+        address_id: str | None = None,
+        latitude: float | None = None,
+        longitude: float | None = None,
+    ) -> dict[str, Any]:
+        if address_id:
+            return {"addressId": address_id}
+        if latitude is not None and longitude is not None:
+            return {"latitude": latitude, "longitude": longitude}
+        resolved = await self.resolve_address_id(None)
+        if resolved:
+            return {"addressId": resolved}
+        return {}
+
     async def get_live_cart(self, address_id: str | None = None) -> dict[str, Any]:
+        if self.channel == "instamart":
+            return await self._call_live_mcp("get_cart", {})
         addr_id = await self.resolve_address_id(address_id)
-        tool = "get_cart" if self.channel == "instamart" else "get_food_cart"
-        args = {"addressId": addr_id} if addr_id else {}
-        return await self._call_live_mcp(tool, args)
+        if not addr_id:
+            return {
+                "ok": False,
+                "error": "get_food_cart requires a saved addressId.",
+                "content": [],
+                "isError": True,
+            }
+        return await self._call_live_mcp("get_food_cart", {"addressId": addr_id})
 
     def _load_mock_items(self) -> list[CandidateItem]:
         with get_connection(self.db_path) as conn:
@@ -359,27 +433,112 @@ class BaseSwiggyMCPClient:
             )
         return items
 
+    def _default_live_queries(self, dietary_preference: str) -> list[str]:
+        if self.channel == "instamart":
+            queries = ["rolled oats", "paneer", "soya chunks", "moong dal", "curd"]
+            if dietary_preference in {"eggetarian", "non_veg"}:
+                queries.append("eggs")
+            if dietary_preference == "non_veg":
+                queries.append("chicken breast")
+            return queries
+
+        queries = ["protein bowl", "paneer tikka", "dal khichdi"]
+        if dietary_preference in {"eggetarian", "non_veg"}:
+            queries.append("egg")
+        if dietary_preference == "non_veg":
+            queries.append("grilled chicken")
+        return queries
+
+    async def _search_single_live_query(
+        self,
+        query: str,
+        loc_args: dict[str, Any],
+        dietary_preference: str,
+    ) -> list[CandidateItem]:
+        tool = "search_products" if self.channel == "instamart" else "search_menu"
+        args: dict[str, Any] = {"query": query, **loc_args}
+        if self.channel == "food" and dietary_preference in {"veg", "jain"}:
+            args["vegFilter"] = 1
+        raw = await self._call_live_mcp(tool, args)
+        if raw.get("ok") and not raw.get("isError"):
+            return self._parse_live_payload(raw)
+        return []
+
     async def search_catalog(
         self,
         query: str = "",
         city: str = "Bengaluru",
         address_id: str | None = None,
+        latitude: float | None = None,
+        longitude: float | None = None,
+        dietary_preference: str = "veg",
     ) -> list[CandidateItem]:
         if self._is_live_ready():
             try:
-                addr_id = await self.resolve_address_id(address_id)
-                tool = "search_products" if self.channel == "instamart" else "search_menu"
-                args: dict[str, Any] = {"query": query or "high protein"}
-                if addr_id:
-                    args["addressId"] = addr_id
-                raw = await self._call_live_mcp(tool, args)
-                if raw.get("ok") and not raw.get("isError"):
-                    parsed = self._parse_live_payload(raw)
+                loc_args = await self._resolve_location_args(
+                    address_id=address_id,
+                    latitude=latitude,
+                    longitude=longitude,
+                )
+                if query:
+                    parsed = await self._search_single_live_query(
+                        query=query,
+                        loc_args=loc_args,
+                        dietary_preference=dietary_preference,
+                    )
                     if parsed:
                         return parsed
+                else:
+                    loc_key = json.dumps(loc_args, sort_keys=True)
+                    cache_key = (loc_key, dietary_preference)
+                    cached = self._catalog_cache.get(cache_key)
+                    if cached and (time.time() - cached[0]) < LIVE_CATALOG_TTL_SECONDS:
+                        return cached[1]
+
+                    queries = self._default_live_queries(dietary_preference)
+                    tasks = [
+                        self._search_single_live_query(
+                            query=q,
+                            loc_args=loc_args,
+                            dietary_preference=dietary_preference,
+                        )
+                        for q in queries
+                    ]
+                    # On Instamart with a saved addressId, also pull your_go_to_items
+                    if self.channel == "instamart" and "addressId" in loc_args:
+                        async def _fetch_goto() -> list[CandidateItem]:
+                            raw_goto = await self._call_live_mcp(
+                                "your_go_to_items",
+                                {"addressId": loc_args["addressId"]},
+                            )
+                            if raw_goto.get("ok") and not raw_goto.get("isError"):
+                                return self._parse_live_payload(raw_goto)
+                            return []
+
+                        tasks.append(_fetch_goto())
+
+                    results = await asyncio.gather(*tasks, return_exceptions=True)
+                    deduped: dict[str, CandidateItem] = {}
+                    first_exc: Exception | None = None
+                    for res in results:
+                        if isinstance(res, Exception):
+                            if first_exc is None:
+                                first_exc = res
+                            continue
+                        for item in res:
+                            if item.item_id not in deduped:
+                                deduped[item.item_id] = item
+
+                    if deduped:
+                        items_list = list(deduped.values())
+                        self._catalog_cache[cache_key] = (time.time(), items_list)
+                        return items_list
+                    if first_exc is not None and not self.use_mock:
+                        raise first_exc
             except Exception:
                 if not self.use_mock:
                     raise
+
         items = self._load_mock_items()
         if query:
             q = query.strip().lower()
@@ -408,12 +567,34 @@ class BaseSwiggyMCPClient:
             return "non_veg"
         return "veg"
 
+    @staticmethod
+    def _default_variant_price(row: dict[str, Any]) -> float | None:
+        variants_v2 = row.get("variantsV2")
+        if not isinstance(variants_v2, list):
+            return None
+        for group in variants_v2:
+            if not isinstance(group, dict):
+                continue
+            vars_list = group.get("variations") or []
+            for v in vars_list:
+                if isinstance(v, dict) and v.get("default") == 1 and v.get("inStock", 1) != 0:
+                    return _extract_numeric_price(v.get("price"))
+            for v in vars_list:
+                if isinstance(v, dict) and v.get("inStock", 1) != 0:
+                    return _extract_numeric_price(v.get("price"))
+        return None
+
     def _build_candidate_from_row(
         self,
         row: dict[str, Any],
         parent: dict[str, Any] | None = None,
     ) -> CandidateItem | None:
         base = parent or {}
+        if row.get("inStock") == 0 or row.get("inStock") is False:
+            return None
+        if base.get("inStock") is False or base.get("isAvail") is False:
+            return None
+
         name = row.get("displayName") or row.get("name") or base.get("displayName") or base.get("name")
         raw_price = (
             row.get("offerPrice")
@@ -425,6 +606,8 @@ class BaseSwiggyMCPClient:
             else row.get("mrp")
         )
         price_val = _extract_numeric_price(raw_price)
+        if price_val is None:
+            price_val = self._default_variant_price(row)
         if not name or price_val is None:
             return None
 
@@ -445,6 +628,8 @@ class BaseSwiggyMCPClient:
             description=desc,
         )
         diet_cls = self._diet_from_row({**base, **row})
+        rest_id = row.get("restaurant_id") or row.get("restaurantId") or base.get("restaurant_id")
+        spin_id = row.get("spinId")
         return CandidateItem(
             item_id=str(
                 row.get("skuId")
@@ -477,6 +662,8 @@ class BaseSwiggyMCPClient:
             max_weekly_units=int(row.get("max_weekly_units", 7)),
             nutrition=nutrition,
             description=desc,
+            restaurant_id=str(rest_id) if rest_id else None,
+            spin_id=str(spin_id) if spin_id else None,
         )
 
     def _parse_live_payload(self, raw: dict[str, Any]) -> list[CandidateItem]:
@@ -547,48 +734,75 @@ class BaseSwiggyMCPClient:
                 "cart_id": None,
                 "verified_total_inr": 0.0,
                 "checkout_ready": True,
+                "live_mutation_executed": False,
                 "mode": "live" if self._is_live_ready() else "mock",
                 "detail": f"No {self.channel} items to sync.",
             }
 
         if self._is_live_ready():
             addr_id = await self.resolve_address_id(address_id)
-            tool = "update_cart" if self.channel == "instamart" else "update_food_cart"
-            payload: dict[str, Any] = {
-                "items": [
-                    {
-                        "itemId": it.item_id,
-                        "quantity": it.quantity,
-                    }
-                    for it in channel_items
-                ]
-            }
-            if addr_id:
-                payload["addressId"] = addr_id
-            await self._call_live_mcp(tool, payload)
-
+            enable_mutation = _env_bool("ENABLE_LIVE_CART_MUTATION", False)
             verified_total = subtotal
             cart_id = f"live_{self.channel}_{uuid.uuid4().hex[:8]}"
+
+            if enable_mutation:
+                tool = "update_cart" if self.channel == "instamart" else "update_food_cart"
+                payload: dict[str, Any] = {
+                    "items": [
+                        {
+                            "itemId": it.item_id,
+                            "quantity": it.quantity,
+                        }
+                        for it in channel_items
+                    ]
+                }
+                if addr_id:
+                    payload["addressId"] = addr_id
+                await self._call_live_mcp(tool, payload)
+                if verify_checkout:
+                    cart_res = await self.get_live_cart(address_id=addr_id)
+                    extracted_total, extracted_id = _extract_cart_total_and_id(cart_res)
+                    if extracted_total is not None:
+                        verified_total = extracted_total
+                    if extracted_id:
+                        cart_id = extracted_id
+                return {
+                    "cart_id": cart_id,
+                    "verified_total_inr": verified_total,
+                    "checkout_ready": verify_checkout,
+                    "live_mutation_executed": True,
+                    "mode": "live",
+                    "detail": f"Synced {len(channel_items)} line items via live {self.endpoint_url} (INR {verified_total:.2f}).",
+                }
+
+            # Read-only safe verification mode (matches swiggy-mcp-explorer safety guard)
+            live_cart_note = ""
             if verify_checkout:
                 cart_res = await self.get_live_cart(address_id=addr_id)
-                extracted_total, extracted_id = _extract_cart_total_and_id(cart_res)
-                if extracted_total is not None:
-                    verified_total = extracted_total
-                if extracted_id:
-                    cart_id = extracted_id
-
+                if cart_res.get("ok"):
+                    extracted_total, extracted_id = _extract_cart_total_and_id(cart_res)
+                    if extracted_id:
+                        cart_id = extracted_id
+                    if extracted_total is not None:
+                        live_cart_note = f" Existing Swiggy {self.channel} cart total: INR {extracted_total:.2f}."
             return {
                 "cart_id": cart_id,
-                "verified_total_inr": verified_total,
-                "checkout_ready": verify_checkout,
+                "verified_total_inr": subtotal,
+                "checkout_ready": True,
+                "live_mutation_executed": False,
                 "mode": "live",
-                "detail": f"Synced {len(channel_items)} line items via live {self.endpoint_url} (INR {verified_total:.2f}).",
+                "detail": (
+                    f"Read-only checkout verification (ENABLE_LIVE_CART_MUTATION=false): "
+                    f"{len(channel_items)} planned {self.channel} line items (INR {subtotal:.2f}); "
+                    f"live Swiggy cart not mutated.{live_cart_note}"
+                ),
             }
 
         return {
             "cart_id": f"mock_{self.channel}_{uuid.uuid4().hex[:8]}",
             "verified_total_inr": subtotal,
             "checkout_ready": verify_checkout,
+            "live_mutation_executed": False,
             "mode": "mock",
             "detail": f"Mock synced {len(channel_items)} {self.channel} line items (INR {subtotal:.2f}).",
         }
@@ -633,21 +847,79 @@ class SwiggyMCPGateway:
             return "live"
         return "mock"
 
+    async def list_addresses(
+        self,
+        page: int = 1,
+        page_size: int = 10,
+        latitude: float | None = None,
+        longitude: float | None = None,
+    ) -> AddressListResponse:
+        client = self.instamart if self.instamart._is_live_ready() or not self.food._is_live_ready() else self.food
+        payload = await client.get_addresses_payload(
+            page=page,
+            page_size=page_size,
+            latitude=latitude,
+            longitude=longitude,
+        )
+        raw_list = payload.get("addresses") or []
+        options: list[AddressOption] = []
+        for a in raw_list:
+            if not isinstance(a, dict) or not a.get("id"):
+                continue
+            options.append(
+                AddressOption(
+                    id=str(a["id"]),
+                    label=str(a.get("addressTag") or a.get("addressCategory") or a.get("label") or "Saved"),
+                    address_line=str(a.get("addressLine") or ""),
+                    category=str(a.get("addressCategory") or ""),
+                )
+            )
+        resolution = payload.get("resolution") or {}
+        default_id = resolution.get("defaultAddressId") if isinstance(resolution, dict) else None
+        pagination = payload.get("pagination") or {}
+        has_more = bool(pagination.get("hasMore")) if isinstance(pagination, dict) else False
+        return AddressListResponse(
+            mcp_mode=self.mode,  # type: ignore[arg-type]
+            addresses=options,
+            default_address_id=str(default_id) if default_id else (options[0].id if options else None),
+            has_more=has_more,
+            page=page,
+        )
+
     async def fetch_candidates(
         self,
         channel_mode: ChannelMode,
         city: str = "Bengaluru",
         address_id: str | None = None,
+        latitude: float | None = None,
+        longitude: float | None = None,
+        dietary_preference: str = "veg",
     ) -> list[CandidateItem]:
-        candidates: list[CandidateItem] = []
+        tasks: list[Awaitable[list[CandidateItem]]] = []
         if channel_mode in {"instamart_only", "hybrid"}:
-            candidates.extend(
-                await self.instamart.search_catalog(city=city, address_id=address_id)
+            tasks.append(
+                self.instamart.search_catalog(
+                    city=city,
+                    address_id=address_id,
+                    latitude=latitude,
+                    longitude=longitude,
+                    dietary_preference=dietary_preference,
+                )
             )
         if channel_mode in {"food_only", "hybrid"}:
-            candidates.extend(
-                await self.food.search_catalog(city=city, address_id=address_id)
+            tasks.append(
+                self.food.search_catalog(
+                    city=city,
+                    address_id=address_id,
+                    latitude=latitude,
+                    longitude=longitude,
+                    dietary_preference=dietary_preference,
+                )
             )
+        batches = await asyncio.gather(*tasks)
+        candidates: list[CandidateItem] = []
+        for batch in batches:
+            candidates.extend(batch)
         return candidates
 
     async def sync_and_verify(
@@ -680,6 +952,9 @@ class SwiggyMCPGateway:
             food_verified_total_inr=fd_res["verified_total_inr"],
             grand_verified_total_inr=grand_total,
             checkout_ready=bool(im_res["checkout_ready"] and fd_res["checkout_ready"]),
+            live_mutation_executed=bool(
+                im_res.get("live_mutation_executed") or fd_res.get("live_mutation_executed")
+            ),
             details=details,
         )
 

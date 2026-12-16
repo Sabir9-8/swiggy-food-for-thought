@@ -8,12 +8,13 @@ from typing import Any, Literal
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from app.mcp_client import SwiggyMCPGateway
 from app.models import (
+    AddressListResponse,
     CartPlan,
     CartSyncRequest,
     CartSyncResponse,
@@ -126,38 +127,44 @@ async def oauth_login(
 
 @app.get("/oauth/callback")
 async def oauth_callback(
+    request: Request,
     code: str | None = Query(default=None),
     state: str | None = Query(default=None),
     error: str | None = Query(default=None),
     error_description: str | None = Query(default=None),
-) -> JSONResponse:
+    redirect_to_ui: bool = Query(default=False),
+):
     """Handle OAuth 2.1 callback, validate CSRF state, and exchange code + PKCE verifier."""
+    ui_url = os.getenv("UI_REDIRECT_URL", "http://localhost:5173").rstrip("/")
+    wants_html = redirect_to_ui or ("text/html" in request.headers.get("accept", "").lower())
+
     if error:
-        return JSONResponse(
-            status_code=400,
-            content={
-                "authenticated": False,
-                "error": error_description or error,
-            },
-        )
+        msg = error_description or error
+        if wants_html:
+            from urllib.parse import urlencode
+            return RedirectResponse(url=f"{ui_url}/?{urlencode({'auth': 'error', 'reason': msg})}", status_code=302)
+        return JSONResponse(status_code=400, content={"authenticated": False, "error": msg})
     if not code or not state:
-        return JSONResponse(
-            status_code=400,
-            content={
-                "authenticated": False,
-                "error": "Missing authorization code or state parameter.",
-            },
-        )
+        msg = "Missing authorization code or state parameter."
+        if wants_html:
+            from urllib.parse import urlencode
+            return RedirectResponse(url=f"{ui_url}/?{urlencode({'auth': 'error', 'reason': msg})}", status_code=302)
+        return JSONResponse(status_code=400, content={"authenticated": False, "error": msg})
 
     oauth = _get_oauth_client()
     try:
         result = await oauth.exchange_code(code=code, state=state)
     except OAuthError as exc:
         status = 400 if "state" in str(exc).lower() or "pending" in str(exc).lower() else 502
+        if wants_html:
+            from urllib.parse import urlencode
+            return RedirectResponse(url=f"{ui_url}/?{urlencode({'auth': 'error', 'reason': str(exc)})}", status_code=302)
         return JSONResponse(
             status_code=status,
             content={"authenticated": False, "error": str(exc)},
         )
+    if wants_html:
+        return RedirectResponse(url=f"{ui_url}/?auth=ok", status_code=302)
     return JSONResponse(status_code=200, content=result)
 
 
@@ -179,6 +186,69 @@ async def oauth_logout() -> dict[str, Any]:
     return {"ok": True, "authenticated": False}
 
 
+@app.get("/locations/addresses", response_model=AddressListResponse)
+async def list_saved_addresses(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=50),
+    latitude: float | None = Query(default=None, ge=-90, le=90),
+    longitude: float | None = Query(default=None, ge=-180, le=180),
+):
+    """Fetch saved Swiggy delivery addresses (or mock hostel address when USE_MOCK_MCP=true)."""
+    gateway = _get_gateway()
+    try:
+        return await gateway.list_addresses(
+            page=page,
+            page_size=page_size,
+            latitude=latitude,
+            longitude=longitude,
+        )
+    except OAuthError as exc:
+        return JSONResponse(
+            status_code=401,
+            content={"needs_auth": True, "detail": str(exc)},
+        )
+
+
+@app.get("/mcp/tools")
+async def list_mcp_tools(
+    server: Literal["im", "food"] = Query(default="im"),
+) -> JSONResponse:
+    """Inspect available MCP tools on /im or /food for live schema verification."""
+    gateway = _get_gateway()
+    client = gateway.instamart if server == "im" else gateway.food
+    if not client._is_live_ready():
+        mock_tools = (
+            [
+                {"name": "get_addresses", "description": "Mock saved addresses"},
+                {"name": "search_products", "description": "Mock Instamart product search"},
+                {"name": "your_go_to_items", "description": "Mock frequent grocery staples"},
+                {"name": "get_cart", "description": "Mock Instamart cart"},
+            ]
+            if server == "im"
+            else [
+                {"name": "get_addresses", "description": "Mock saved addresses"},
+                {"name": "search_restaurants", "description": "Mock restaurant search"},
+                {"name": "search_menu", "description": "Mock dish search"},
+                {"name": "get_food_cart", "description": "Mock Food cart"},
+            ]
+        )
+        return JSONResponse(
+            status_code=200,
+            content={"server": server, "mode": "mock", "tools": mock_tools},
+        )
+    try:
+        tools = await client.list_live_tools()
+        return JSONResponse(
+            status_code=200,
+            content={"server": server, "mode": "live", "tools": tools},
+        )
+    except OAuthError as exc:
+        return JSONResponse(
+            status_code=401,
+            content={"needs_auth": True, "detail": str(exc)},
+        )
+
+
 @app.post("/intake/targets", response_model=MacroTargets)
 async def calculate_intake_targets(intake: StudentIntake) -> MacroTargets:
     """Step 1 intake endpoint: computes daily + 7-day macros and +/-10% budget bounds."""
@@ -186,15 +256,24 @@ async def calculate_intake_targets(intake: StudentIntake) -> MacroTargets:
 
 
 @app.post("/plan", response_model=CartPlan)
-async def create_nutrition_plan(intake: StudentIntake) -> CartPlan:
+async def create_nutrition_plan(intake: StudentIntake):
     """Fetches /im and /food candidates, extracts nutrition, and optimizes +/-10% budget cart."""
-    db_path = _get_db_path()
     targets = compute_macro_targets(intake)
     gateway = _get_gateway()
-    candidates = await gateway.fetch_candidates(
-        channel_mode=intake.channel_mode,
-        city=intake.city,
-    )
+    try:
+        candidates = await gateway.fetch_candidates(
+            channel_mode=intake.channel_mode,
+            city=intake.city,
+            address_id=intake.address_id,
+            latitude=intake.latitude,
+            longitude=intake.longitude,
+            dietary_preference=intake.dietary_preference,
+        )
+    except OAuthError as exc:
+        return JSONResponse(
+            status_code=401,
+            content={"needs_auth": True, "detail": str(exc)},
+        )
     return optimize_cart(
         intake=intake,
         candidates=candidates,
@@ -204,15 +283,22 @@ async def create_nutrition_plan(intake: StudentIntake) -> CartPlan:
 
 
 @app.post("/cart/sync", response_model=CartSyncResponse)
-async def sync_cart(request: CartSyncRequest) -> CartSyncResponse:
+async def sync_cart(request: CartSyncRequest):
     """Syncs planned cart items to /im and/or /food MCP, trimming lowest protein/rupee if fees exceed +10%."""
     gateway = _get_gateway()
     working_items = [it.model_copy() for it in request.items]
-    response = await gateway.sync_and_verify(
-        items=working_items,
-        verify_checkout=request.verify_checkout,
-        fees_and_taxes_inr=request.fees_and_taxes_inr,
-    )
+    try:
+        response = await gateway.sync_and_verify(
+            items=working_items,
+            verify_checkout=request.verify_checkout,
+            fees_and_taxes_inr=request.fees_and_taxes_inr,
+            address_id=request.address_id,
+        )
+    except OAuthError as exc:
+        return JSONResponse(
+            status_code=401,
+            content={"needs_auth": True, "detail": str(exc)},
+        )
 
     if request.weekly_budget_inr is None:
         return response
@@ -242,6 +328,7 @@ async def sync_cart(request: CartSyncRequest) -> CartSyncResponse:
             items=working_items,
             verify_checkout=request.verify_checkout,
             fees_and_taxes_inr=request.fees_and_taxes_inr,
+            address_id=request.address_id,
         )
 
     if trimmed_items:

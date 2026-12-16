@@ -154,6 +154,27 @@ def optimize_cart(
     budget_max = targets.budget_max_inr
     warnings: list[str] = []
 
+    if intake.single_restaurant_food and intake.channel_mode in {"food_only", "hybrid"}:
+        food_pool = [it for it in eligible if it.channel == "food"]
+        if food_pool:
+            by_rest: dict[str, list[CandidateItem]] = {}
+            for it in food_pool:
+                key = it.restaurant_id or it.brand_or_restaurant or "default"
+                by_rest.setdefault(key, []).append(it)
+            if len(by_rest) > 1:
+                best_rest = max(
+                    by_rest,
+                    key=lambda k: sum(
+                        _item_macros(x)[0] / max(1.0, x.price_inr) for x in by_rest[k]
+                    ),
+                )
+                eligible = [
+                    it
+                    for it in eligible
+                    if it.channel != "food"
+                    or (it.restaurant_id or it.brand_or_restaurant or "default") == best_rest
+                ]
+
     if not eligible:
         warnings.append(
             "No catalog items matched all dietary, allergy, appliance, and cooking-time constraints."

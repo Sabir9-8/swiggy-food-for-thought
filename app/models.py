@@ -54,6 +54,10 @@ class StudentIntake(BaseModel):
     )
     channel_mode: ChannelMode = "hybrid"
     city: str = "Bengaluru"
+    address_id: str | None = None
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+    single_restaurant_food: bool = False
 
     @field_validator("allergies", mode="before")
     @classmethod
@@ -133,6 +137,8 @@ class CandidateItem(BaseModel):
     max_weekly_units: int = Field(default=7, ge=1)
     nutrition: NutritionBreakdown | None = None
     description: str = ""
+    restaurant_id: str | None = None
+    spin_id: str | None = None
 
     @field_validator("allergens", mode="before")
     @classmethod
@@ -196,6 +202,9 @@ class CartSyncRequest(BaseModel):
     verify_checkout: bool = True
     weekly_budget_inr: float | None = Field(default=None, gt=0)
     fees_and_taxes_inr: float = Field(default=0.0, ge=0.0)
+    address_id: str | None = None
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
 
 
 class CartSyncResponse(BaseModel):
@@ -207,10 +216,26 @@ class CartSyncResponse(BaseModel):
     food_verified_total_inr: float
     grand_verified_total_inr: float
     checkout_ready: bool
+    live_mutation_executed: bool = False
     resynced: bool = False
     trimmed_items: list[str] = Field(default_factory=list)
     within_budget_tolerance: bool = True
     details: list[str] = Field(default_factory=list)
+
+
+class AddressOption(BaseModel):
+    id: str
+    label: str = ""
+    address_line: str = ""
+    category: str = ""
+
+
+class AddressListResponse(BaseModel):
+    mcp_mode: Literal["mock", "live"]
+    addresses: list[AddressOption] = Field(default_factory=list)
+    default_address_id: str | None = None
+    has_more: bool = False
+    page: int = 1
 
 
 class RecipeAllocationRequest(BaseModel):
