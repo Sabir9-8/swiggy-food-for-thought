@@ -109,6 +109,7 @@ class OAuth2PKCEClient:
             prm_candidates = []
             if path:
                 prm_candidates.append(f"{origin}/.well-known/oauth-protected-resource{path}")
+                prm_candidates.append(f"{origin}{path}/.well-known/oauth-protected-resource")
             prm_candidates.append(f"{origin}/.well-known/oauth-protected-resource")
 
             for prm_url in prm_candidates:
@@ -120,10 +121,25 @@ class OAuth2PKCEClient:
                         auth_server_base = str(servers[0]).rstrip("/")
                     break
 
-            as_candidates = [
-                f"{auth_server_base}/.well-known/oauth-authorization-server",
-                f"{auth_server_base}/.well-known/openid-configuration",
-            ]
+            as_parsed = urlparse(auth_server_base)
+            as_origin = f"{as_parsed.scheme}://{as_parsed.netloc}"
+            as_path = as_parsed.path.rstrip("/")
+
+            # RFC 8414 Section 3: insert /.well-known/* between origin and path
+            as_candidates: list[str] = []
+            if as_path:
+                as_candidates.append(f"{as_origin}/.well-known/oauth-authorization-server{as_path}")
+                as_candidates.append(f"{as_origin}/.well-known/openid-configuration{as_path}")
+            as_candidates.extend(
+                [
+                    f"{as_origin}/.well-known/oauth-authorization-server",
+                    f"{as_origin}/.well-known/openid-configuration",
+                ]
+            )
+            if as_path:
+                as_candidates.append(f"{as_origin}{as_path}/.well-known/oauth-authorization-server")
+                as_candidates.append(f"{as_origin}{as_path}/.well-known/openid-configuration")
+
             for as_url in as_candidates:
                 resp = await client.get(as_url)
                 if resp.status_code == 200:

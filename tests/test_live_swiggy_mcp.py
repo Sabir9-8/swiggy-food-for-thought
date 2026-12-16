@@ -770,6 +770,40 @@ def test_locations_addresses_mcp_tools_and_browser_oauth_redirect(
     assert cb_redirect.headers["location"] == "http://localhost:5173/?auth=ok"
 
 
+def test_rfc8414_path_based_authorization_server_discovery(tmp_path: Path) -> None:
+    """Verify RFC 8414 path insertion when authorization_servers includes a path like /auth."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url == "https://mcp.swiggy.example/.well-known/oauth-protected-resource/food":
+            return httpx.Response(401, json={"error": "invalid_token"})
+        if url == "https://mcp.swiggy.example/food/.well-known/oauth-protected-resource":
+            return httpx.Response(
+                200,
+                json={"authorization_servers": ["https://mcp.swiggy.example/auth"]},
+            )
+        if url == "https://mcp.swiggy.example/.well-known/oauth-authorization-server/auth":
+            return httpx.Response(
+                200,
+                json={
+                    "issuer": "https://mcp.swiggy.example/auth",
+                    "authorization_endpoint": "https://mcp.swiggy.example/auth/authorize",
+                    "token_endpoint": "https://mcp.swiggy.example/auth/token",
+                    "registration_endpoint": "https://mcp.swiggy.example/auth/register",
+                },
+            )
+        return httpx.Response(401, json={"error": "invalid_token"})
+
+    oauth = OAuth2PKCEClient(
+        token_path=tmp_path / "tok.json",
+        http_transport=httpx.MockTransport(handler),
+    )
+    meta = asyncio.run(oauth.discover_metadata("https://mcp.swiggy.example/food"))
+    assert meta["authorization_endpoint"] == "https://mcp.swiggy.example/auth/authorize"
+    assert meta["token_endpoint"] == "https://mcp.swiggy.example/auth/token"
+    assert meta["registration_endpoint"] == "https://mcp.swiggy.example/auth/register"
+
+
 def _live_tests_enabled() -> bool:
     if os.getenv("RUN_LIVE_SWIGGY_MCP_TESTS", "0").strip() != "1":
         return False
