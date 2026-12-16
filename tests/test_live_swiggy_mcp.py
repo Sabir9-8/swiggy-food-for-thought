@@ -804,6 +804,51 @@ def test_rfc8414_path_based_authorization_server_discovery(tmp_path: Path) -> No
     assert meta["registration_endpoint"] == "https://mcp.swiggy.example/auth/register"
 
 
+def test_snake_case_calltoolresult_city_coords_and_no_silent_mock_fallback(
+    seeded_db: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """Verify snake_case CallToolResult (structured_content, is_error), city fallback for 0 saved addresses,
+    and that live failures raise LiveMCPError rather than silently returning mock data."""
+    from app.mcp_client import LiveMCPError
+
+    # 1. unwrap_mcp_result reads real mcp>=2 snake_case attributes
+    snake_res = SimpleNamespace(
+        content=[SimpleNamespace(text="Found 2 items")],
+        structured_content={"products": [{"skuId": "s1", "displayName": "Oats", "price": 120}]},
+        is_error=False,
+    )
+    unwrapped = unwrap_mcp_result(snake_res)
+    assert unwrapped["ok"] is True
+    assert unwrapped["data"]["products"][0]["skuId"] == "s1"
+
+    snake_err = SimpleNamespace(
+        content=[SimpleNamespace(text="Rate limited")],
+        structured_content={"success": False, "error": {"message": "Too many requests"}},
+        is_error=True,
+    )
+    unwrapped_err = unwrap_mcp_result(snake_err)
+    assert unwrapped_err["ok"] is False
+    assert "Too many requests" in unwrapped_err["error"]
+
+    # 2. City fallback coordinates when Swiggy account has 0 saved addresses
+    oauth = OAuth2PKCEClient(token_path=tmp_path / "tok.json")
+    oauth.save_tokens("default", {"access_token": "tok_live"})
+    gw = SwiggyMCPGateway(db_path=seeded_db, use_mock=False, oauth_manager=oauth)
+
+    seen_args: list[dict] = []
+
+    async def fake_im(tool_name: str, arguments: dict):
+        if tool_name == "get_addresses":
+            return {"ok": True, "data": {"addresses": [], "resolution": {"resolutionSource": "no_saved_address"}}, "isError": False}
+        seen_args.append(arguments)
+        return {"ok": False, "error": "HTTP 429 rate limited", "isError": True}
+
+    monkeypatch.setattr(gw.instamart, "_call_live_mcp", fake_im)
+    with pytest.raises(LiveMCPError, match="429"):
+        asyncio.run(gw.instamart.search_catalog(city="Bengaluru"))
+    assert seen_args and seen_args[0]["latitude"] == 12.9716 and seen_args[0]["longitude"] == 77.5946
+
+
 def _live_tests_enabled() -> bool:
     if os.getenv("RUN_LIVE_SWIGGY_MCP_TESTS", "0").strip() != "1":
         return False

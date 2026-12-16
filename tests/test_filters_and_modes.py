@@ -188,7 +188,7 @@ def test_live_mcp_two_tuple_unpack(seeded_db: Path, tmp_path: Path, monkeypatch)
     oauth.save_tokens("instamart", {"access_token": "test_token_123"})
 
     @asynccontextmanager
-    async def fake_streamable_http_client(url: str, *, http_client=None):
+    async def fake_streamable_http_client(url: str, *, http_client=None, **_kwargs):
         assert url == "https://mcp.swiggy.com/im"
         assert http_client is not None
         yield ("read_stream_stub", "write_stream_stub")

@@ -12,7 +12,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 
-from app.mcp_client import SwiggyMCPGateway
+from app.mcp_client import LiveMCPError, SwiggyMCPGateway
 from app.models import (
     AddressListResponse,
     CartPlan,
@@ -40,8 +40,24 @@ def _get_oauth_client() -> OAuth2PKCEClient:
     return OAuth2PKCEClient()
 
 
+_GATEWAY_CACHE: dict[tuple[str, str], SwiggyMCPGateway] = {}
+
+
 def _get_gateway() -> SwiggyMCPGateway:
-    return SwiggyMCPGateway(db_path=_get_db_path(), oauth_manager=_get_oauth_client())
+    db_path = _get_db_path()
+    oauth = _get_oauth_client()
+    # Only cache when using default factory so test monkeypatches remain isolated
+    if type(oauth) is OAuth2PKCEClient and oauth.http_transport is None:
+        key = (str(db_path), str(oauth.token_path or ""))
+        cached = _GATEWAY_CACHE.get(key)
+        if cached is not None:
+            cached.instamart.use_mock = os.getenv("USE_MOCK_MCP", "true").strip().lower() in {"1", "true", "yes", "on"}
+            cached.food.use_mock = cached.instamart.use_mock
+            return cached
+        gw = SwiggyMCPGateway(db_path=db_path, oauth_manager=oauth)
+        _GATEWAY_CACHE[key] = gw
+        return gw
+    return SwiggyMCPGateway(db_path=db_path, oauth_manager=oauth)
 
 
 @asynccontextmanager
@@ -154,6 +170,7 @@ async def oauth_callback(
     oauth = _get_oauth_client()
     try:
         result = await oauth.exchange_code(code=code, state=state)
+        _GATEWAY_CACHE.clear()
     except OAuthError as exc:
         status = 400 if "state" in str(exc).lower() or "pending" in str(exc).lower() else 502
         if wants_html:
@@ -183,6 +200,7 @@ async def oauth_logout() -> dict[str, Any]:
         except Exception:
             pass
     oauth.clear_tokens()
+    _GATEWAY_CACHE.clear()
     return {"ok": True, "authenticated": False}
 
 
@@ -207,6 +225,9 @@ async def list_saved_addresses(
             status_code=401,
             content={"needs_auth": True, "detail": str(exc)},
         )
+    except LiveMCPError as exc:
+        status = 429 if "429" in str(exc) else 502
+        return JSONResponse(status_code=status, content={"detail": str(exc)})
 
 
 @app.get("/mcp/tools")
@@ -247,6 +268,9 @@ async def list_mcp_tools(
             status_code=401,
             content={"needs_auth": True, "detail": str(exc)},
         )
+    except LiveMCPError as exc:
+        status = 429 if "429" in str(exc) else 502
+        return JSONResponse(status_code=status, content={"detail": str(exc)})
 
 
 @app.post("/intake/targets", response_model=MacroTargets)
@@ -274,6 +298,9 @@ async def create_nutrition_plan(intake: StudentIntake):
             status_code=401,
             content={"needs_auth": True, "detail": str(exc)},
         )
+    except LiveMCPError as exc:
+        status = 429 if "429" in str(exc) else 502
+        return JSONResponse(status_code=status, content={"detail": str(exc)})
     return optimize_cart(
         intake=intake,
         candidates=candidates,
@@ -299,6 +326,9 @@ async def sync_cart(request: CartSyncRequest):
             status_code=401,
             content={"needs_auth": True, "detail": str(exc)},
         )
+    except LiveMCPError as exc:
+        status = 429 if "429" in str(exc) else 502
+        return JSONResponse(status_code=status, content={"detail": str(exc)})
 
     if request.weekly_budget_inr is None:
         return response

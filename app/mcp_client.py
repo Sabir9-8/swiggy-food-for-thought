@@ -33,6 +33,22 @@ T = TypeVar("T")
 
 LIVE_CATALOG_TTL_SECONDS = 300.0
 
+CITY_COORDS: dict[str, tuple[float, float]] = {
+    "bengaluru": (12.9716, 77.5946),
+    "bangalore": (12.9716, 77.5946),
+    "mumbai": (19.0760, 72.8777),
+    "delhi": (28.6139, 77.2090),
+    "new delhi": (28.6139, 77.2090),
+    "hyderabad": (17.3850, 78.4867),
+    "pune": (18.5204, 73.8567),
+    "chennai": (13.0827, 80.2707),
+    "kolkata": (22.5726, 88.3639),
+}
+
+
+class LiveMCPError(RuntimeError):
+    """Raised when live Swiggy MCP fails or rate-limits while USE_MOCK_MCP=false."""
+
 
 def _env_bool(name: str, default: bool = True) -> bool:
     raw = os.getenv(name)
@@ -65,7 +81,9 @@ def unwrap_mcp_result(result: Any) -> dict[str, Any]:
         str(getattr(block, "text", str(block))) for block in content_blocks
     ]
     first_text = texts[0] if texts else ""
-    structured = getattr(result, "structuredContent", None)
+    structured = getattr(result, "structured_content", None)
+    if structured is None:
+        structured = getattr(result, "structuredContent", None)
 
     envelope: dict[str, Any] | None = None
     if first_text:
@@ -76,7 +94,7 @@ def unwrap_mcp_result(result: Any) -> dict[str, Any]:
         except Exception:
             envelope = None
 
-    is_err = bool(getattr(result, "isError", False))
+    is_err = bool(getattr(result, "is_error", getattr(result, "isError", False)))
     if isinstance(structured, dict) and structured.get("success") is False:
         is_err = True
     if isinstance(envelope, dict) and envelope.get("success") is False:
@@ -206,7 +224,7 @@ class BaseSwiggyMCPClient:
         headers = {"Authorization": f"Bearer {token}"}
         async with create_mcp_http_client(headers=headers) as http_client:
             async with streamable_http_client(
-                self.endpoint_url, http_client=http_client
+                self.endpoint_url, http_client=http_client, terminate_on_close=False
             ) as (read_stream, write_stream):
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
@@ -275,7 +293,7 @@ class BaseSwiggyMCPClient:
                 {
                     "name": t.name,
                     "description": getattr(t, "description", "") or "",
-                    "inputSchema": getattr(t, "inputSchema", None),
+                    "inputSchema": getattr(t, "input_schema", getattr(t, "inputSchema", None)),
                 }
                 for t in getattr(listed, "tools", [])
             ]
@@ -368,6 +386,7 @@ class BaseSwiggyMCPClient:
         address_id: str | None = None,
         latitude: float | None = None,
         longitude: float | None = None,
+        city: str = "Bengaluru",
     ) -> dict[str, Any]:
         if address_id:
             return {"addressId": address_id}
@@ -376,7 +395,8 @@ class BaseSwiggyMCPClient:
         resolved = await self.resolve_address_id(None)
         if resolved:
             return {"addressId": resolved}
-        return {}
+        lat, lng = CITY_COORDS.get(city.strip().lower(), (12.9716, 77.5946))
+        return {"latitude": lat, "longitude": lng}
 
     async def get_live_cart(self, address_id: str | None = None) -> dict[str, Any]:
         if self.channel == "instamart":
@@ -435,34 +455,40 @@ class BaseSwiggyMCPClient:
 
     def _default_live_queries(self, dietary_preference: str) -> list[str]:
         if self.channel == "instamart":
-            queries = ["rolled oats", "paneer", "soya chunks", "moong dal", "curd"]
+            queries = ["oats", "paneer", "soya"]
             if dietary_preference in {"eggetarian", "non_veg"}:
                 queries.append("eggs")
             if dietary_preference == "non_veg":
-                queries.append("chicken breast")
+                queries.append("chicken")
             return queries
 
-        queries = ["protein bowl", "paneer tikka", "dal khichdi"]
+        queries = ["protein", "paneer"]
         if dietary_preference in {"eggetarian", "non_veg"}:
             queries.append("egg")
         if dietary_preference == "non_veg":
-            queries.append("grilled chicken")
+            queries.append("chicken")
         return queries
 
-    async def _search_single_live_query(
-        self,
-        query: str,
-        loc_args: dict[str, Any],
-        dietary_preference: str,
-    ) -> list[CandidateItem]:
-        tool = "search_products" if self.channel == "instamart" else "search_menu"
-        args: dict[str, Any] = {"query": query, **loc_args}
-        if self.channel == "food" and dietary_preference in {"veg", "jain"}:
-            args["vegFilter"] = 1
-        raw = await self._call_live_mcp(tool, args)
-        if raw.get("ok") and not raw.get("isError"):
-            return self._parse_live_payload(raw)
-        return []
+    async def _invoke_calls_batch(
+        self, calls: list[tuple[str, dict[str, Any]]]
+    ) -> list[dict[str, Any]]:
+        """Execute a batch of live tool calls over a single initialized MCP session."""
+        if "_call_live_mcp" in self.__dict__:
+            results: list[dict[str, Any]] = []
+            for tool, args in calls:
+                results.append(await self._call_live_mcp(tool, args))
+            return results
+
+        async def _batch(session: ClientSession) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            for idx, (tool, args) in enumerate(calls):
+                if idx > 0:
+                    await asyncio.sleep(0.15)
+                res = await session.call_tool(tool, args)
+                out.append(unwrap_mcp_result(res))
+            return out
+
+        return await self._with_live_session(_batch)
 
     async def search_catalog(
         self,
@@ -479,65 +505,64 @@ class BaseSwiggyMCPClient:
                     address_id=address_id,
                     latitude=latitude,
                     longitude=longitude,
+                    city=city,
                 )
+                tool = "search_products" if self.channel == "instamart" else "search_menu"
                 if query:
-                    parsed = await self._search_single_live_query(
-                        query=query,
-                        loc_args=loc_args,
-                        dietary_preference=dietary_preference,
-                    )
-                    if parsed:
-                        return parsed
-                else:
-                    loc_key = json.dumps(loc_args, sort_keys=True)
-                    cache_key = (loc_key, dietary_preference)
-                    cached = self._catalog_cache.get(cache_key)
-                    if cached and (time.time() - cached[0]) < LIVE_CATALOG_TTL_SECONDS:
-                        return cached[1]
+                    args: dict[str, Any] = {"query": query, **loc_args}
+                    if self.channel == "food" and dietary_preference in {"veg", "jain"}:
+                        args["vegFilter"] = 1
+                    raw = await self._call_live_mcp(tool, args)
+                    if raw.get("ok") and not raw.get("isError"):
+                        return self._parse_live_payload(raw)
+                    raise LiveMCPError(str(raw.get("error") or f"Live {self.channel} search failed."))
 
-                    queries = self._default_live_queries(dietary_preference)
-                    tasks = [
-                        self._search_single_live_query(
-                            query=q,
-                            loc_args=loc_args,
-                            dietary_preference=dietary_preference,
-                        )
-                        for q in queries
-                    ]
-                    # On Instamart with a saved addressId, also pull your_go_to_items
-                    if self.channel == "instamart" and "addressId" in loc_args:
-                        async def _fetch_goto() -> list[CandidateItem]:
-                            raw_goto = await self._call_live_mcp(
-                                "your_go_to_items",
-                                {"addressId": loc_args["addressId"]},
-                            )
-                            if raw_goto.get("ok") and not raw_goto.get("isError"):
-                                return self._parse_live_payload(raw_goto)
-                            return []
+                loc_key = json.dumps(loc_args, sort_keys=True)
+                cache_key = (loc_key, dietary_preference)
+                cached = self._catalog_cache.get(cache_key)
+                if cached and (time.time() - cached[0]) < LIVE_CATALOG_TTL_SECONDS:
+                    return cached[1]
 
-                        tasks.append(_fetch_goto())
+                calls: list[tuple[str, dict[str, Any]]] = []
+                for q in self._default_live_queries(dietary_preference):
+                    args = {"query": q, **loc_args}
+                    if self.channel == "food" and dietary_preference in {"veg", "jain"}:
+                        args["vegFilter"] = 1
+                    calls.append((tool, args))
 
-                    results = await asyncio.gather(*tasks, return_exceptions=True)
-                    deduped: dict[str, CandidateItem] = {}
-                    first_exc: Exception | None = None
-                    for res in results:
-                        if isinstance(res, Exception):
-                            if first_exc is None:
-                                first_exc = res
-                            continue
-                        for item in res:
+                if self.channel == "instamart" and "addressId" in loc_args:
+                    calls.append(("your_go_to_items", {"addressId": loc_args["addressId"]}))
+
+                batch_results = await self._invoke_calls_batch(calls)
+                deduped: dict[str, CandidateItem] = {}
+                last_error: str | None = None
+                for raw in batch_results:
+                    if raw.get("ok") and not raw.get("isError"):
+                        for item in self._parse_live_payload(raw):
                             if item.item_id not in deduped:
                                 deduped[item.item_id] = item
+                    elif raw.get("error"):
+                        last_error = str(raw["error"])
 
-                    if deduped:
-                        items_list = list(deduped.values())
-                        self._catalog_cache[cache_key] = (time.time(), items_list)
-                        return items_list
-                    if first_exc is not None and not self.use_mock:
-                        raise first_exc
-            except Exception:
-                if not self.use_mock:
-                    raise
+                if deduped:
+                    items_list = list(deduped.values())
+                    self._catalog_cache[cache_key] = (time.time(), items_list)
+                    return items_list
+
+                raise LiveMCPError(
+                    last_error
+                    or f"Live Swiggy {self.channel} returned 0 matching items for {loc_args}."
+                )
+            except OAuthError:
+                raise
+            except Exception as exc:
+                if "429" in str(exc):
+                    raise LiveMCPError(
+                        f"Swiggy {self.channel} MCP rate-limited (HTTP 429). Please wait 30–60s and retry."
+                    ) from exc
+                if not isinstance(exc, LiveMCPError):
+                    raise LiveMCPError(f"Live Swiggy {self.channel} MCP error: {exc}") from exc
+                raise
 
         items = self._load_mock_items()
         if query:
@@ -916,8 +941,12 @@ class SwiggyMCPGateway:
                     dietary_preference=dietary_preference,
                 )
             )
-        batches = await asyncio.gather(*tasks)
         candidates: list[CandidateItem] = []
+        if self.mode == "live":
+            for coro in tasks:
+                candidates.extend(await coro)
+            return candidates
+        batches = await asyncio.gather(*tasks)
         for batch in batches:
             candidates.extend(batch)
         return candidates

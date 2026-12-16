@@ -128,6 +128,11 @@ export default function App() {
       setAddresses((prev) => (append ? [...prev, ...list] : list))
       setAddressPage(page)
       setHasMoreAddresses(Boolean(data.has_more))
+      if (!append && list.length === 0) {
+        setError(
+          'No saved Swiggy addresses returned on your account. Click "Use GPS" or generate a plan using Bengaluru default coordinates.'
+        )
+      }
       if (!append && data.default_address_id && !intake.address_id) {
         setIntake((prev) => ({ ...prev, address_id: data.default_address_id }))
       }
