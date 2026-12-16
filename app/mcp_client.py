@@ -1,15 +1,12 @@
 from __future__ import annotations
 
-import base64
-import hashlib
 import json
 import os
-import secrets
 import uuid
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
 
+import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
@@ -21,7 +18,11 @@ from app.models import (
     ItemChannel,
 )
 from app.nutrition import NutritionExtractor
+from app.oauth import OAuth2PKCEClient, OAuthError
 from data.seed_nutrition import DEFAULT_DB_PATH, get_connection, seed_database
+
+# Backwards-compatible alias
+PKCEOAuthManager = OAuth2PKCEClient
 
 
 def _env_bool(name: str, default: bool = True) -> bool:
@@ -31,73 +32,75 @@ def _env_bool(name: str, default: bool = True) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
-class PKCEOAuthManager:
-    """OAuth 2.1 + PKCE helper for Swiggy MCP endpoints."""
+def unwrap_mcp_result(result: Any) -> dict[str, Any]:
+    """Normalize Swiggy MCP CallToolResult across structuredContent and JSON text envelopes."""
+    content_blocks = getattr(result, "content", None) or []
+    texts: list[str] = [
+        str(getattr(block, "text", str(block))) for block in content_blocks
+    ]
+    first_text = texts[0] if texts else ""
+    structured = getattr(result, "structuredContent", None)
 
-    def __init__(
-        self,
-        client_id: str | None = None,
-        redirect_uri: str | None = None,
-        token_path: Path | str | None = None,
-    ) -> None:
-        self.client_id = client_id or os.getenv("SWIGGY_OAUTH_CLIENT_ID", "")
-        self.redirect_uri = redirect_uri or os.getenv(
-            "SWIGGY_OAUTH_REDIRECT_URI", "http://localhost:8000/oauth/callback"
-        )
-        self.token_path = Path(
-            token_path or os.getenv("SWIGGY_OAUTH_TOKEN_PATH", ".tokens/swiggy_tokens.json")
-        )
-
-    @staticmethod
-    def generate_pkce_pair() -> tuple[str, str]:
-        verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode("ascii")
-        digest = hashlib.sha256(verifier.encode("ascii")).digest()
-        challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
-        return verifier, challenge
-
-    def build_authorization_url(self, auth_endpoint: str, scope: str = "mcp:read mcp:write") -> dict[str, str]:
-        verifier, challenge = self.generate_pkce_pair()
-        state = secrets.token_urlsafe(16)
-        params = {
-            "response_type": "code",
-            "client_id": self.client_id,
-            "redirect_uri": self.redirect_uri,
-            "scope": scope,
-            "state": state,
-            "code_challenge": challenge,
-            "code_challenge_method": "S256",
-        }
-        return {
-            "authorization_url": f"{auth_endpoint}?{urlencode(params)}",
-            "code_verifier": verifier,
-            "state": state,
-        }
-
-    def load_access_token(self, channel: ItemChannel) -> str | None:
-        if not self.token_path.exists():
-            return None
+    envelope: dict[str, Any] | None = None
+    if first_text:
         try:
-            data = json.loads(self.token_path.read_text(encoding="utf-8"))
+            parsed = json.loads(first_text)
+            if isinstance(parsed, dict):
+                envelope = parsed
         except Exception:
-            return None
-        channel_tokens = data.get(channel) or data.get("default") or {}
-        token = channel_tokens.get("access_token")
-        return str(token) if token else None
+            envelope = None
 
-    def save_tokens(self, channel: ItemChannel, payload: dict[str, Any]) -> None:
-        self.token_path.parent.mkdir(parents=True, exist_ok=True)
-        existing: dict[str, Any] = {}
-        if self.token_path.exists():
-            try:
-                existing = json.loads(self.token_path.read_text(encoding="utf-8"))
-            except Exception:
-                existing = {}
-        existing[channel] = payload
-        self.token_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+    is_err = bool(getattr(result, "isError", False))
+    if isinstance(structured, dict) and structured.get("success") is False:
+        is_err = True
+    if isinstance(envelope, dict) and envelope.get("success") is False:
+        is_err = True
+
+    if is_err:
+        failed = (
+            structured
+            if isinstance(structured, dict) and structured.get("success") is False
+            else envelope
+        )
+        err_obj = (failed or {}).get("error")
+        msg = (
+            err_obj
+            if isinstance(err_obj, str)
+            else (err_obj or {}).get("message")
+            if isinstance(err_obj, dict)
+            else None
+        ) or first_text or "MCP tool call failed."
+        return {"ok": False, "error": msg, "content": texts, "isError": True}
+
+    data: Any = {}
+    if isinstance(structured, dict) and structured:
+        if "success" in structured and "data" in structured:
+            data = structured["data"]
+        else:
+            data = structured
+    elif isinstance(envelope, dict):
+        if "data" in envelope:
+            data = envelope["data"]
+        else:
+            data = envelope
+
+    return {
+        "ok": True,
+        "data": data,
+        "content": texts,
+        "isError": False,
+    }
+
+
+def _is_unauthorized_error(exc: Exception) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 401:
+        return True
+    msg = str(exc).lower()
+    return "401" in msg or "unauthorized" in msg
 
 
 class BaseSwiggyMCPClient:
-    """Streamable HTTP MCP client for a single Swiggy channel with mock SQLite fallback."""
+    """Streamable HTTP MCP client for a single Swiggy channel with OAuth 2.1 PKCE + mock SQLite fallback."""
 
     def __init__(
         self,
@@ -105,14 +108,14 @@ class BaseSwiggyMCPClient:
         endpoint_url: str,
         db_path: Path | str | None = None,
         use_mock: bool | None = None,
-        oauth_manager: PKCEOAuthManager | None = None,
+        oauth_manager: OAuth2PKCEClient | None = None,
         nutrition_extractor: NutritionExtractor | None = None,
     ) -> None:
         self.channel = channel
         self.endpoint_url = endpoint_url
         self.db_path = Path(db_path) if db_path else DEFAULT_DB_PATH
         self.use_mock = _env_bool("USE_MOCK_MCP", True) if use_mock is None else use_mock
-        self.oauth = oauth_manager or PKCEOAuthManager()
+        self.oauth = oauth_manager or OAuth2PKCEClient()
         self.nutrition = nutrition_extractor or NutritionExtractor(db_path=self.db_path)
 
         if not self.db_path.exists():
@@ -121,16 +124,14 @@ class BaseSwiggyMCPClient:
     def _is_live_ready(self) -> bool:
         if self.use_mock:
             return False
-        return bool(self.oauth.load_access_token(self.channel))
+        return self.oauth.has_tokens(self.channel)
 
-    async def _call_live_mcp(
+    async def _call_live_mcp_once(
         self,
+        token: str,
         tool_name: str,
         arguments: dict[str, Any],
     ) -> dict[str, Any]:
-        token = self.oauth.load_access_token(self.channel)
-        if not token:
-            raise RuntimeError(f"Missing OAuth token for live Swiggy {self.channel} MCP")
         headers = {"Authorization": f"Bearer {token}"}
         async with create_mcp_http_client(headers=headers) as http_client:
             async with streamable_http_client(
@@ -139,12 +140,75 @@ class BaseSwiggyMCPClient:
                 async with ClientSession(read_stream, write_stream) as session:
                     await session.initialize()
                     result = await session.call_tool(tool_name, arguments)
-                    return {
-                        "content": [
-                            getattr(block, "text", str(block)) for block in result.content
-                        ],
-                        "isError": bool(result.isError),
-                    }
+                    return unwrap_mcp_result(result)
+
+    async def _call_live_mcp(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        token = await self.oauth.get_valid_access_token(self.channel)
+        if not token:
+            raise OAuthError(f"Missing OAuth token for live Swiggy {self.channel} MCP")
+        try:
+            return await self._call_live_mcp_once(token, tool_name, arguments)
+        except Exception as exc:
+            if _is_unauthorized_error(exc):
+                refreshed = await self.oauth.get_valid_access_token(
+                    self.channel, force_refresh=True
+                )
+                if refreshed:
+                    return await self._call_live_mcp_once(refreshed, tool_name, arguments)
+                raise OAuthError(
+                    f"Swiggy {self.channel} MCP returned 401 Unauthorized and refresh failed."
+                ) from exc
+            raise
+
+    async def list_live_tools(self) -> list[str]:
+        token = await self.oauth.get_valid_access_token(self.channel)
+        if not token:
+            raise OAuthError(f"Missing OAuth token for live Swiggy {self.channel} MCP")
+        headers = {"Authorization": f"Bearer {token}"}
+        async with create_mcp_http_client(headers=headers) as http_client:
+            async with streamable_http_client(
+                self.endpoint_url, http_client=http_client
+            ) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    listed = await session.list_tools()
+                    return [t.name for t in getattr(listed, "tools", [])]
+
+    async def get_addresses(self) -> list[dict[str, Any]]:
+        if not self._is_live_ready():
+            return [
+                {
+                    "id": os.getenv("SWIGGY_ADDRESS_ID", "mock_addr_blr_01"),
+                    "label": "Hostel",
+                    "addressLine": "Mock Student Hostel, Bengaluru",
+                }
+            ]
+        res = await self._call_live_mcp("get_addresses", {})
+        data = res.get("data") or {}
+        addresses = data.get("addresses") if isinstance(data, dict) else None
+        return addresses if isinstance(addresses, list) else []
+
+    async def resolve_address_id(self, address_id: str | None = None) -> str | None:
+        if address_id:
+            return address_id
+        env_addr = os.getenv("SWIGGY_ADDRESS_ID", "").strip()
+        if env_addr:
+            return env_addr
+        addresses = await self.get_addresses()
+        for addr in addresses:
+            if isinstance(addr, dict) and addr.get("id"):
+                return str(addr["id"])
+        return None
+
+    async def get_live_cart(self, address_id: str | None = None) -> dict[str, Any]:
+        addr_id = await self.resolve_address_id(address_id)
+        tool = "get_cart" if self.channel == "instamart" else "get_food_cart"
+        args = {"addressId": addr_id} if addr_id else {}
+        return await self._call_live_mcp(tool, args)
 
     def _load_mock_items(self) -> list[CandidateItem]:
         with get_connection(self.db_path) as conn:
@@ -188,15 +252,22 @@ class BaseSwiggyMCPClient:
             )
         return items
 
-    async def search_catalog(self, query: str = "", city: str = "Bengaluru") -> list[CandidateItem]:
+    async def search_catalog(
+        self,
+        query: str = "",
+        city: str = "Bengaluru",
+        address_id: str | None = None,
+    ) -> list[CandidateItem]:
         if self._is_live_ready():
             try:
-                tool = "search_instamart_products" if self.channel == "instamart" else "search_restaurants_and_dishes"
-                raw = await self._call_live_mcp(tool, {"query": query or "high protein", "city": city})
-                # Live tool payloads can be parsed into CandidateItem list in future live integration;
-                # if structured items aren't returned yet, gracefully fall back to local catalog.
-                if raw.get("content") and not raw.get("isError"):
-                    parsed = self._try_parse_live_items(raw["content"])
+                addr_id = await self.resolve_address_id(address_id)
+                tool = "search_products" if self.channel == "instamart" else "search_menu"
+                args: dict[str, Any] = {"query": query or "high protein"}
+                if addr_id:
+                    args["addressId"] = addr_id
+                raw = await self._call_live_mcp(tool, args)
+                if raw.get("ok") and not raw.get("isError"):
+                    parsed = self._parse_live_payload(raw)
                     if parsed:
                         return parsed
             except Exception:
@@ -212,6 +283,86 @@ class BaseSwiggyMCPClient:
             return filtered or items
         return items
 
+    def _parse_live_payload(self, raw: dict[str, Any]) -> list[CandidateItem]:
+        """Parse Swiggy /im `search_products` and /food `search_menu` structured envelopes."""
+        data = raw.get("data")
+        rows: list[dict[str, Any]] = []
+        if isinstance(data, dict):
+            if isinstance(data.get("products"), list):
+                rows = data["products"]
+            elif isinstance(data.get("items"), list):
+                rows = data["items"]
+        elif isinstance(data, list):
+            rows = data
+
+        if not rows and raw.get("content"):
+            return self._try_parse_live_items(raw["content"])
+
+        parsed_items: list[CandidateItem] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            name = row.get("displayName") or row.get("name")
+            price = (
+                row.get("offerPrice")
+                or row.get("price")
+                or row.get("price_inr")
+                or row.get("mrp")
+            )
+            if not name or price is None:
+                continue
+            # Swiggy Food often expresses price in paise when >= 10000 or integer price; handle safely
+            price_val = float(price)
+            if price_val > 2000 and row.get("priceInPaise"):
+                price_val = round(price_val / 100.0, 2)
+            pack = str(
+                row.get("quantity")
+                or row.get("pack_or_portion")
+                or row.get("servingSize")
+                or ("1 portion" if self.channel == "food" else "1 unit")
+            )
+            desc = str(row.get("description") or "")
+            nutrition = self.nutrition.extract(
+                name=str(name),
+                pack_or_portion=pack,
+                description=desc,
+            )
+            is_veg = row.get("isVeg")
+            diet_cls = row.get("diet_classification") or (
+                "veg" if is_veg is True else "non_veg" if is_veg is False else "veg"
+            )
+            parsed_items.append(
+                CandidateItem(
+                    item_id=str(
+                        row.get("skuId")
+                        or row.get("id")
+                        or row.get("item_id")
+                        or uuid.uuid4().hex[:8]
+                    ),
+                    name=str(name),
+                    channel=self.channel,
+                    category=str(row.get("category") or "general"),
+                    brand_or_restaurant=str(
+                        row.get("brand")
+                        or row.get("restaurantName")
+                        or row.get("brand_or_restaurant")
+                        or ""
+                    ),
+                    pack_or_portion=pack,
+                    price_inr=max(1.0, price_val),
+                    diet_classification=diet_cls,  # type: ignore[arg-type]
+                    allergens=row.get("allergens", []),
+                    prep_time_min=int(row.get("prep_time_min", 0)),
+                    appliance_options=row.get("appliance_options", []),
+                    requires_fridge=bool(row.get("requires_fridge", False)),
+                    servings_per_unit=int(row.get("servings_per_unit", 1)),
+                    max_weekly_units=int(row.get("max_weekly_units", 7)),
+                    nutrition=nutrition,
+                    description=desc,
+                )
+            )
+        return parsed_items
+
     def _try_parse_live_items(self, content_blocks: list[str]) -> list[CandidateItem]:
         parsed_items: list[CandidateItem] = []
         for block in content_blocks:
@@ -219,25 +370,33 @@ class BaseSwiggyMCPClient:
                 data = json.loads(block)
             except Exception:
                 continue
-            rows = data if isinstance(data, list) else data.get("items", [])
+            rows = (
+                data
+                if isinstance(data, list)
+                else data.get("products") or data.get("items") or (data.get("data") or {}).get("products") or (data.get("data") or {}).get("items") or []
+            )
             for row in rows:
-                if not isinstance(row, dict) or "name" not in row or "price_inr" not in row:
+                if not isinstance(row, dict):
                     continue
-                pack = str(row.get("pack_or_portion", "1 unit"))
+                name = row.get("displayName") or row.get("name")
+                price = row.get("price_inr") or row.get("offerPrice") or row.get("price")
+                if not name or price is None:
+                    continue
+                pack = str(row.get("pack_or_portion") or row.get("quantity") or "1 unit")
                 nutrition = self.nutrition.extract(
-                    name=str(row["name"]),
+                    name=str(name),
                     pack_or_portion=pack,
                     description=str(row.get("description", "")),
                 )
                 parsed_items.append(
                     CandidateItem(
-                        item_id=str(row.get("item_id", uuid.uuid4().hex[:8])),
-                        name=str(row["name"]),
+                        item_id=str(row.get("item_id") or row.get("skuId") or row.get("id") or uuid.uuid4().hex[:8]),
+                        name=str(name),
                         channel=self.channel,
                         category=str(row.get("category", "general")),
-                        brand_or_restaurant=str(row.get("brand_or_restaurant", "")),
+                        brand_or_restaurant=str(row.get("brand_or_restaurant") or row.get("brand") or ""),
                         pack_or_portion=pack,
-                        price_inr=float(row["price_inr"]),
+                        price_inr=float(price),
                         diet_classification=row.get("diet_classification", "veg"),
                         allergens=row.get("allergens", []),
                         prep_time_min=int(row.get("prep_time_min", 0)),
@@ -251,7 +410,12 @@ class BaseSwiggyMCPClient:
                 )
         return parsed_items
 
-    async def sync_cart(self, items: list[CartSyncItem], verify_checkout: bool = True) -> dict[str, Any]:
+    async def sync_cart(
+        self,
+        items: list[CartSyncItem],
+        verify_checkout: bool = True,
+        address_id: str | None = None,
+    ) -> dict[str, Any]:
         channel_items = [it for it in items if it.channel == self.channel]
         subtotal = round(sum(it.unit_price_inr * it.quantity for it in channel_items), 2)
         if not channel_items:
@@ -264,14 +428,22 @@ class BaseSwiggyMCPClient:
             }
 
         if self._is_live_ready():
-            tool = "sync_instamart_cart" if self.channel == "instamart" else "sync_food_cart"
-            await self._call_live_mcp(
-                tool,
-                {
-                    "items": [it.model_dump() for it in channel_items],
-                    "verify_checkout": verify_checkout,
-                },
-            )
+            addr_id = await self.resolve_address_id(address_id)
+            tool = "update_cart" if self.channel == "instamart" else "update_food_cart"
+            payload: dict[str, Any] = {
+                "items": [
+                    {
+                        "itemId": it.item_id,
+                        "quantity": it.quantity,
+                    }
+                    for it in channel_items
+                ]
+            }
+            if addr_id:
+                payload["addressId"] = addr_id
+            await self._call_live_mcp(tool, payload)
+            if verify_checkout:
+                await self.get_live_cart(address_id=addr_id)
             return {
                 "cart_id": f"live_{self.channel}_{uuid.uuid4().hex[:8]}",
                 "verified_total_inr": subtotal,
@@ -313,8 +485,14 @@ class SwiggyMCPGateway:
     """Unified gateway orchestrating separate /im and /food MCP clients."""
 
     def __init__(self, db_path: Path | str | None = None, **kwargs: Any) -> None:
-        self.instamart = SwiggyInstamartClient(db_path=db_path, **kwargs)
-        self.food = SwiggyFoodClient(db_path=db_path, **kwargs)
+        shared_oauth = kwargs.pop("oauth_manager", None) or OAuth2PKCEClient()
+        self.oauth = shared_oauth
+        self.instamart = SwiggyInstamartClient(
+            db_path=db_path, oauth_manager=shared_oauth, **kwargs
+        )
+        self.food = SwiggyFoodClient(
+            db_path=db_path, oauth_manager=shared_oauth, **kwargs
+        )
 
     @property
     def mode(self) -> str:
@@ -326,12 +504,17 @@ class SwiggyMCPGateway:
         self,
         channel_mode: ChannelMode,
         city: str = "Bengaluru",
+        address_id: str | None = None,
     ) -> list[CandidateItem]:
         candidates: list[CandidateItem] = []
         if channel_mode in {"instamart_only", "hybrid"}:
-            candidates.extend(await self.instamart.search_catalog(city=city))
+            candidates.extend(
+                await self.instamart.search_catalog(city=city, address_id=address_id)
+            )
         if channel_mode in {"food_only", "hybrid"}:
-            candidates.extend(await self.food.search_catalog(city=city))
+            candidates.extend(
+                await self.food.search_catalog(city=city, address_id=address_id)
+            )
         return candidates
 
     async def sync_and_verify(
@@ -339,9 +522,14 @@ class SwiggyMCPGateway:
         items: list[CartSyncItem],
         verify_checkout: bool = True,
         fees_and_taxes_inr: float = 0.0,
+        address_id: str | None = None,
     ) -> CartSyncResponse:
-        im_res = await self.instamart.sync_cart(items, verify_checkout=verify_checkout)
-        fd_res = await self.food.sync_cart(items, verify_checkout=verify_checkout)
+        im_res = await self.instamart.sync_cart(
+            items, verify_checkout=verify_checkout, address_id=address_id
+        )
+        fd_res = await self.food.sync_cart(
+            items, verify_checkout=verify_checkout, address_id=address_id
+        )
         fees = round(max(0.0, fees_and_taxes_inr), 2)
         grand_total = round(
             im_res["verified_total_inr"] + fd_res["verified_total_inr"] + fees, 2

@@ -16,6 +16,7 @@ build/
 data/*.db
 data/*.sqlite*
 .tokens/
+.swiggy-session.json
 
 # Node / UI
 ui/node_modules/
