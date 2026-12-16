@@ -345,7 +345,7 @@ export default function App() {
                 Allergies & Exclusions
               </p>
               <div className="flex flex-wrap gap-1.5">
-                {ALLERGY_CHIPS.map((allergy) => {
+                {Array.from(new Set([...ALLERGY_CHIPS, ...intake.allergies])).map((allergy) => {
                   const active = intake.allergies.includes(allergy)
                   return (
                     <button
