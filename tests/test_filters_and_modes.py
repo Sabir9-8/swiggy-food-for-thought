@@ -220,3 +220,136 @@ def test_live_mcp_two_tuple_unpack(seeded_db: Path, tmp_path: Path, monkeypatch)
     client = mcp_mod.SwiggyInstamartClient(db_path=seeded_db, use_mock=False, oauth_manager=oauth)
     result = asyncio.run(client._call_live_mcp("search_instamart_products", {"query": "oats"}))
     assert result == {"content": ['{"items": []}'], "isError": False}
+
+
+def test_combined_diet_and_multi_allergen_exclusions(seeded_db: Path) -> None:
+    gateway = SwiggyMCPGateway(db_path=seeded_db, use_mock=True)
+    all_items = asyncio.run(gateway.fetch_candidates("hybrid"))
+
+    # Strict Jain + gluten + dairy + soy + peanut
+    strict_jain = filter_candidates(
+        all_items,
+        _base_intake(
+            dietary_preference="jain",
+            allergies=["gluten", "dairy", "soy", "peanut"],
+            appliances=["kettle", "induction", "pan", "pot", "microwave", "fridge"],
+            max_cook_time_min=30,
+        ),
+    )
+    assert len(strict_jain) >= 4
+    blocked = {"gluten", "dairy", "soy", "peanut", "egg"}
+    for it in strict_jain:
+        assert it.diet_classification == "jain"
+        assert not (set(it.allergens) & blocked)
+    strict_ids = {it.item_id for it in strict_jain}
+    assert "IM_OATS_500" in strict_ids
+    assert "IM_MOONG_500" in strict_ids
+    assert "IM_CHANA_200" in strict_ids
+    assert "IM_PANEER_200" not in strict_ids
+    assert "IM_SOYA_200" not in strict_ids
+    assert "FD_JAIN_KHICHDI" not in strict_ids
+    assert "FD_JAIN_TOFU_SALAD" not in strict_ids
+
+    # Veg + gluten exclusion keeps dairy/soy veg items, blocks wheat bread & paneer wrap
+    veg_gf = filter_candidates(
+        all_items,
+        _base_intake(
+            dietary_preference="veg",
+            allergies=["gluten"],
+            appliances=["kettle", "induction", "pan", "pot", "microwave", "fridge"],
+            max_cook_time_min=30,
+        ),
+    )
+    veg_gf_ids = {it.item_id for it in veg_gf}
+    assert "IM_BREAD_400" not in veg_gf_ids
+    assert "FD_PANEER_WRAP" not in veg_gf_ids
+    assert "FD_PANEER_BOWL" in veg_gf_ids
+    assert "FD_RAJMA_THALI" in veg_gf_ids
+
+
+def test_hostel_appliance_upgrade_unlocks_items(seeded_db: Path) -> None:
+    gateway = SwiggyMCPGateway(db_path=seeded_db, use_mock=True)
+    all_items = asyncio.run(gateway.fetch_candidates("instamart_only"))
+
+    kettle_no_fridge = filter_candidates(
+        all_items,
+        _base_intake(
+            channel_mode="instamart_only",
+            dietary_preference="non_veg",
+            appliances=["kettle"],
+            max_cook_time_min=10,
+        ),
+    )
+    induction_pan_fridge = filter_candidates(
+        all_items,
+        _base_intake(
+            channel_mode="instamart_only",
+            dietary_preference="non_veg",
+            appliances=["induction", "pan", "pot", "fridge"],
+            max_cook_time_min=20,
+        ),
+    )
+    kettle_ids = {it.item_id for it in kettle_no_fridge}
+    full_ids = {it.item_id for it in induction_pan_fridge}
+
+    assert "IM_PANEER_200" not in kettle_ids
+    assert "IM_CHICKEN_500" not in kettle_ids
+    assert "IM_BESAN_500" not in kettle_ids
+    assert {"IM_PANEER_200", "IM_CHICKEN_500", "IM_BESAN_500", "IM_EGGS_12"}.issubset(full_ids)
+    assert len(full_ids) > len(kettle_ids)
+
+
+def test_cart_sync_trims_lowest_protein_per_rupee_when_fees_exceed_cap(
+    seeded_db: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("DATABASE_PATH", str(seeded_db))
+    monkeypatch.setenv("USE_MOCK_MCP", "true")
+
+    from app.main import app
+
+    client = TestClient(app)
+    # Subtotal = 2*55 (Soya, ~0.95 g/INR) + 1*145 (Oats, ~0.46 g/INR) + 1*165 (PB, ~0.53 g/INR) = 420 INR
+    # Weekly budget = 400 -> +10% cap = 440 INR.
+    # Add fees_and_taxes_inr = 60 -> initial verified total = 480 INR > 440 INR.
+    # Lowest protein/rupee item is Oats (66g / 145 = 0.455 g/INR), so Oats should be trimmed first.
+    sync_payload = {
+        "plan_id": "plan_trim_test",
+        "items": [
+            {
+                "item_id": "IM_SOYA_200",
+                "name": "Nutrela High-Protein Soya Chunks",
+                "channel": "instamart",
+                "quantity": 2,
+                "unit_price_inr": 55.0,
+                "protein_g": 104.0,
+            },
+            {
+                "item_id": "IM_OATS_500",
+                "name": "Gluten-Free Rolled Oats",
+                "channel": "instamart",
+                "quantity": 1,
+                "unit_price_inr": 145.0,
+                "protein_g": 66.0,
+            },
+            {
+                "item_id": "IM_PB_350",
+                "name": "Natural Unsweetened Peanut Butter",
+                "channel": "instamart",
+                "quantity": 1,
+                "unit_price_inr": 165.0,
+                "protein_g": 87.5,
+            },
+        ],
+        "verify_checkout": True,
+        "weekly_budget_inr": 400.0,
+        "fees_and_taxes_inr": 60.0,
+    }
+    resp = client.post("/cart/sync", json=sync_payload)
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["resynced"] is True
+    assert data["within_budget_tolerance"] is True
+    assert data["checkout_ready"] is True
+    assert data["trimmed_items"] == ["Gluten-Free Rolled Oats"]
+    assert data["grand_verified_total_inr"] == pytest.approx(335.0, abs=0.05)
+    assert data["grand_verified_total_inr"] <= 440.0

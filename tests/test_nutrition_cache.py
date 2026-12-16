@@ -25,9 +25,22 @@ def test_pack_and_portion_parser() -> None:
     assert multi.unit_count == 2
     assert multi.total_grams == 400.0
 
+    multi_liquid = parse_pack_or_portion("4x250ml")
+    assert multi_liquid.unit_count == 4
+    assert multi_liquid.total_grams == 1000.0
+    assert multi_liquid.is_liquid is True
+
+    kg_pack = parse_pack_or_portion("1.5 kg")
+    assert kg_pack.total_grams == 1500.0
+    assert kg_pack.is_liquid is False
+
     litre = parse_pack_or_portion("1 L")
     assert litre.total_grams == 1000.0
     assert litre.is_liquid is True
+
+    egg_count_only = parse_pack_or_portion("12 eggs")
+    assert egg_count_only.unit_count == 12
+    assert egg_count_only.total_grams is None
 
 
 def test_three_tier_extraction_and_sqlite_cache(seeded_db: Path) -> None:
@@ -39,11 +52,18 @@ def test_three_tier_extraction_and_sqlite_cache(seeded_db: Path) -> None:
     assert oats.protein_g == pytest.approx(66.0, abs=0.5)
     assert oats.calories_kcal == pytest.approx(1895.0, abs=1.0)
 
-    # Tier 3: second lookup for same item hits SQLite cache
-    oats_cached = extractor.extract("Rolled Oats", "500 g")
+    # Tier 3: second lookup (even across a fresh NutritionExtractor instance) hits SQLite cache
+    fresh_extractor = NutritionExtractor(db_path=seeded_db)
+    oats_cached = fresh_extractor.extract("Rolled Oats", "500 g")
     assert oats_cached.source == "cache"
     assert oats_cached.protein_g == oats.protein_g
     assert oats_cached.calories_kcal == oats.calories_kcal
+
+    # Egg count-only scales by default serving weight (12 * 55g = 660g -> ~83.2g protein)
+    eggs_12 = extractor.extract("Whole Egg", "12 eggs")
+    assert eggs_12.source in {"ifct_indb_exact", "ifct_indb_fuzzy"}
+    assert eggs_12.parsed_weight_g == pytest.approx(660.0, abs=1.0)
+    assert eggs_12.protein_g == pytest.approx(83.2, abs=1.0)
 
     # Tier 1b: RapidFuzz match on branded/noisy item name
     paneer = extractor.extract("Amul Fresh Malai Paneer Block", "200 g")
@@ -61,7 +81,16 @@ def test_three_tier_extraction_and_sqlite_cache(seeded_db: Path) -> None:
     assert biryani.calories_kcal > 400
     assert biryani.protein_g > 30
 
-    # Confirm fallback result is also cached on subsequent lookup
+    # Unknown snack pack with zero IFCT overlap uses structured fallback & caches
+    mystery_bar = extractor.extract(
+        "Midnight Berry Crunch Energy Bar",
+        "2 x 45 g",
+        description="Crunchy roasted snack bar",
+    )
+    assert mystery_bar.source == "structured_fallback"
+    assert mystery_bar.parsed_weight_g == 90.0
+
+    # Confirm fallback results are cached on subsequent lookup
     biryani_cached = extractor.extract(
         "Hyderabadi Chicken Dum Biryani",
         "1 bowl (400 g)",
