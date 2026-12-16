@@ -269,6 +269,8 @@ def test_live_swiggy_im_and_food_payload_parsing_and_sync(
                 },
                 "isError": False,
             }
+        if tool_name == "your_go_to_items":
+            return {"ok": True, "data": {"products": []}, "isError": False}
         if tool_name in {"update_cart", "get_cart"}:
             return {"ok": True, "data": {"cartTotal": 310}, "isError": False}
         return {"ok": False, "error": f"unexpected {tool_name}", "isError": True}
@@ -355,6 +357,7 @@ def test_swiggy_nested_variations_resolution_and_verified_cart_totals(
     """Regression test for real Swiggy /im variations, dict prices, resolution.defaultAddressId, and cart toPay extraction."""
     monkeypatch.delenv("SWIGGY_DEFAULT_ADDRESS_ID", raising=False)
     monkeypatch.delenv("SWIGGY_ADDRESS_ID", raising=False)
+    monkeypatch.setenv("ENABLE_LIVE_CART_MUTATION", "true")
 
     oauth = OAuth2PKCEClient(token_path=tmp_path / "tokens.json")
     oauth.save_tokens("default", {"access_token": "valid_live_token"})
@@ -406,6 +409,8 @@ def test_swiggy_nested_variations_resolution_and_verified_cart_totals(
                 },
                 "isError": False,
             }
+        if tool_name == "your_go_to_items":
+            return {"ok": True, "data": {"products": []}, "isError": False}
         if tool_name == "update_cart":
             return {"ok": True, "data": {}, "isError": False}
         if tool_name == "get_cart":
@@ -522,6 +527,247 @@ def test_mock_fallback_when_live_tokens_absent(seeded_db: Path, tmp_path: Path, 
     assert gateway.mode == "mock"
     items = asyncio.run(gateway.fetch_candidates("hybrid"))
     assert len(items) > 10
+
+
+def test_read_only_cart_sync_guard_multi_query_and_single_restaurant_food(
+    seeded_db: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """Verify ENABLE_LIVE_CART_MUTATION=false never calls update_cart/update_food_cart,
+    multi-query fan-out deduplicates + sets vegFilter=1 + caches, and single_restaurant_food works."""
+    monkeypatch.setenv("ENABLE_LIVE_CART_MUTATION", "false")
+    monkeypatch.delenv("SWIGGY_DEFAULT_ADDRESS_ID", raising=False)
+    monkeypatch.delenv("SWIGGY_ADDRESS_ID", raising=False)
+
+    oauth = OAuth2PKCEClient(token_path=tmp_path / "tokens.json")
+    oauth.save_tokens("default", {"access_token": "live_tok"})
+    gateway = SwiggyMCPGateway(db_path=seeded_db, use_mock=False, oauth_manager=oauth)
+
+    im_calls: list[tuple[str, dict]] = []
+    food_calls: list[tuple[str, dict]] = []
+
+    async def fake_im(tool_name: str, arguments: dict):
+        im_calls.append((tool_name, arguments))
+        if tool_name == "get_addresses":
+            return {"ok": True, "data": {"addresses": [{"id": "addr_hostel"}]}, "isError": False}
+        if tool_name == "your_go_to_items":
+            return {
+                "ok": True,
+                "data": {
+                    "products": [
+                        {
+                            "displayName": "Nutrela High-Protein Soya Chunks",
+                            "brand": "Nutrela",
+                            "variations": [
+                                {
+                                    "skuId": "im_soya_goto",
+                                    "spinId": "spin_soya",
+                                    "quantityDescription": "200 g",
+                                    "price": {"offerPrice": 55, "mrp": 60},
+                                    "vegClassifier": "VEG",
+                                }
+                            ],
+                        }
+                    ]
+                },
+                "isError": False,
+            }
+        if tool_name == "search_products":
+            return {
+                "ok": True,
+                "data": {
+                    "products": [
+                        {
+                            "displayName": "Quaker Rolled Oats",
+                            "brand": "Quaker",
+                            "variations": [
+                                {
+                                    "skuId": "im_oats_500",
+                                    "quantityDescription": "500 g",
+                                    "price": {"offerPrice": 145, "mrp": 160},
+                                    "vegClassifier": "VEG",
+                                }
+                            ],
+                        }
+                    ]
+                },
+                "isError": False,
+            }
+        if tool_name == "get_cart":
+            return {"ok": True, "data": {"cartId": "existing_im_cart", "cartTotalAmount": 0}, "isError": False}
+        raise AssertionError(f"Unexpected mutating or unknown /im tool: {tool_name}")
+
+    async def fake_food(tool_name: str, arguments: dict):
+        food_calls.append((tool_name, arguments))
+        if tool_name == "get_addresses":
+            return {"ok": True, "data": {"addresses": [{"id": "addr_hostel"}]}, "isError": False}
+        if tool_name == "search_menu":
+            assert arguments.get("vegFilter") == 1
+            return {
+                "ok": True,
+                "data": {
+                    "items": [
+                        {
+                            "menu_item_id": "fd_r1_1",
+                            "name": "Paneer Tikka Bowl",
+                            "isVeg": True,
+                            "inStock": 1,
+                            "restaurant_id": "rest_1",
+                            "restaurant_name": "EatFit",
+                            "variantsV2": [
+                                {
+                                    "variations": [
+                                        {"id": "v1", "price": 200, "default": 1, "inStock": 1}
+                                    ]
+                                }
+                            ],
+                        },
+                        {
+                            "menu_item_id": "fd_r2_1",
+                            "name": "Dal Khichdi Bowl",
+                            "price": 170,
+                            "isVeg": True,
+                            "inStock": 1,
+                            "restaurant_id": "rest_2",
+                            "restaurant_name": "Homely",
+                        },
+                        {
+                            "menu_item_id": "fd_oos",
+                            "name": "Out of Stock Bowl",
+                            "price": 150,
+                            "isVeg": True,
+                            "inStock": 0,
+                            "restaurant_id": "rest_2",
+                        },
+                    ]
+                },
+                "isError": False,
+            }
+        if tool_name == "get_food_cart":
+            return {"ok": True, "data": {"data": {"cart_id": "existing_food_cart"}}, "isError": False}
+        raise AssertionError(f"Unexpected mutating or unknown /food tool: {tool_name}")
+
+    monkeypatch.setattr(gateway.instamart, "_call_live_mcp", fake_im)
+    monkeypatch.setattr(gateway.food, "_call_live_mcp", fake_food)
+
+    # Fetch hybrid catalog -> deduplicates across queries, filters out inStock=0, uses variantsV2
+    candidates = asyncio.run(gateway.fetch_candidates("hybrid", dietary_preference="veg"))
+    ids = {c.item_id for c in candidates}
+    assert "im_soya_goto" in ids
+    assert "im_oats_500" in ids
+    assert "fd_r1_1" in ids
+    assert "fd_r2_1" in ids
+    assert "fd_oos" not in ids
+
+    # Second fetch within TTL hits catalog cache without extra MCP calls
+    prev_im_count = len(im_calls)
+    prev_food_count = len(food_calls)
+    cached_candidates = asyncio.run(gateway.fetch_candidates("hybrid", dietary_preference="veg"))
+    assert len(cached_candidates) == len(candidates)
+    assert len(im_calls) == prev_im_count
+    assert len(food_calls) == prev_food_count
+
+    # Single-restaurant Food grouping picks only 1 restaurant in Food channel
+    intake = StudentIntake(
+        height_cm=175,
+        weight_kg=70,
+        age=21,
+        dietary_preference="veg",
+        appliances=["kettle", "fridge"],
+        max_cook_time_min=15,
+        weekly_budget_inr=900,
+        channel_mode="food_only",
+        single_restaurant_food=True,
+    )
+    targets = compute_macro_targets(intake)
+    plan = optimize_cart(intake=intake, candidates=candidates, targets=targets, mcp_mode="live")
+    food_restaurants = {p.item.restaurant_id for p in plan.food_items}
+    assert len(food_restaurants) == 1
+
+    # Sync with ENABLE_LIVE_CART_MUTATION=false uses read-only get_cart/get_food_cart only
+    sync_res = asyncio.run(
+        gateway.sync_and_verify(
+            [
+                CartSyncItem(
+                    item_id="im_soya_goto",
+                    name="Nutrela Soya",
+                    channel="instamart",
+                    quantity=2,
+                    unit_price_inr=55.0,
+                ),
+                CartSyncItem(
+                    item_id="fd_r1_1",
+                    name="Paneer Tikka Bowl",
+                    channel="food",
+                    quantity=1,
+                    unit_price_inr=200.0,
+                ),
+            ],
+            verify_checkout=True,
+            address_id="addr_hostel",
+        )
+    )
+    assert sync_res.live_mutation_executed is False
+    assert sync_res.grand_verified_total_inr == 310.0
+    assert all(name not in {"update_cart", "update_food_cart"} for name, _ in im_calls + food_calls)
+
+
+def test_locations_addresses_mcp_tools_and_browser_oauth_redirect(
+    seeded_db: Path, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("DATABASE_PATH", str(seeded_db))
+    monkeypatch.setenv("USE_MOCK_MCP", "true")
+    monkeypatch.setenv("UI_REDIRECT_URL", "http://localhost:5173")
+
+    import app.main as main_mod
+
+    client = TestClient(main_mod.app)
+
+    # Mock /locations/addresses & /mcp/tools
+    addr_resp = client.get("/locations/addresses")
+    assert addr_resp.status_code == 200
+    addr_data = addr_resp.json()
+    assert addr_data["mcp_mode"] == "mock"
+    assert len(addr_data["addresses"]) == 1
+    assert addr_data["default_address_id"]
+
+    tools_resp = client.get("/mcp/tools?server=im")
+    assert tools_resp.status_code == 200
+    assert tools_resp.json()["mode"] == "mock"
+    assert any(t["name"] == "search_products" for t in tools_resp.json()["tools"])
+
+    # Live unauthenticated /locations/addresses returns 401 needs_auth
+    monkeypatch.setenv("USE_MOCK_MCP", "false")
+    monkeypatch.delenv("SWIGGY_MCP_BEARER_TOKEN", raising=False)
+    monkeypatch.setattr(
+        main_mod,
+        "_get_oauth_client",
+        lambda: OAuth2PKCEClient(token_path=tmp_path / "empty_tokens.json"),
+    )
+    unauth_plan = client.post(
+        "/plan",
+        json=StudentIntake(
+            height_cm=175, weight_kg=70, age=21, weekly_budget_inr=1500
+        ).model_dump(),
+    )
+    # No tokens -> gateway stays in mock mode when _is_live_ready() is False
+    assert unauth_plan.status_code == 200
+
+    # Test browser HTML Accept redirect on /oauth/callback
+    transport, _ = _build_mock_oauth_transport()
+    tok_file = tmp_path / "browser_tok.json"
+    monkeypatch.setattr(
+        main_mod,
+        "_get_oauth_client",
+        lambda: OAuth2PKCEClient(token_path=tok_file, http_transport=transport),
+    )
+    login_data = client.get("/oauth/login?channel=food").json()
+    cb_redirect = client.get(
+        f"/oauth/callback?code=auth_code_xyz&state={login_data['state']}",
+        headers={"Accept": "text/html"},
+        follow_redirects=False,
+    )
+    assert cb_redirect.status_code == 302
+    assert cb_redirect.headers["location"] == "http://localhost:5173/?auth=ok"
 
 
 def _live_tests_enabled() -> bool:
