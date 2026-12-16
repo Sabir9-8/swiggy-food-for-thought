@@ -97,12 +97,61 @@ async def create_nutrition_plan(intake: StudentIntake) -> CartPlan:
 
 @app.post("/cart/sync", response_model=CartSyncResponse)
 async def sync_cart(request: CartSyncRequest) -> CartSyncResponse:
-    """Syncs planned cart items to Swiggy Instamart (/im) and/or Food (/food) MCP."""
+    """Syncs planned cart items to /im and/or /food MCP, trimming lowest protein/rupee if fees exceed +10%."""
     gateway = SwiggyMCPGateway(db_path=_get_db_path())
-    return await gateway.sync_and_verify(
-        items=request.items,
+    working_items = [it.model_copy() for it in request.items]
+    response = await gateway.sync_and_verify(
+        items=working_items,
         verify_checkout=request.verify_checkout,
+        fees_and_taxes_inr=request.fees_and_taxes_inr,
     )
+
+    if request.weekly_budget_inr is None:
+        return response
+
+    budget_max = round(request.weekly_budget_inr * 1.10, 2)
+    trimmed_items: list[str] = []
+
+    while response.grand_verified_total_inr > budget_max and working_items:
+        # Pick lowest protein-per-rupee unit to trim
+        worst_idx = min(
+            range(len(working_items)),
+            key=lambda idx: (
+                gateway.resolve_item_protein(working_items[idx])
+                / max(1.0, working_items[idx].unit_price_inr),
+                gateway.resolve_item_protein(working_items[idx]),
+                -working_items[idx].quantity,
+            ),
+        )
+        target = working_items[worst_idx]
+        trimmed_items.append(target.name)
+        if target.quantity > 1:
+            target.quantity -= 1
+        else:
+            working_items.pop(worst_idx)
+
+        response = await gateway.sync_and_verify(
+            items=working_items,
+            verify_checkout=request.verify_checkout,
+            fees_and_taxes_inr=request.fees_and_taxes_inr,
+        )
+
+    if trimmed_items:
+        response.resynced = True
+        response.trimmed_items = trimmed_items
+        response.details.append(
+            f"Trimmed {len(trimmed_items)} unit(s) ({', '.join(trimmed_items)}) "
+            f"to stay within +10% cap (INR {budget_max:.2f}) and re-synced."
+        )
+
+    response.within_budget_tolerance = response.grand_verified_total_inr <= budget_max
+    if not response.within_budget_tolerance:
+        response.checkout_ready = False
+        response.details.append(
+            f"Verified total INR {response.grand_verified_total_inr:.2f} still exceeds "
+            f"+10% budget cap INR {budget_max:.2f} after trimming all items."
+        )
+    return response
 
 
 @app.post("/recipes/allocate", response_model=RecipeAllocationResponse)

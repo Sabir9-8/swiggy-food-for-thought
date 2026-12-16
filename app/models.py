@@ -187,12 +187,15 @@ class CartSyncItem(BaseModel):
     channel: ItemChannel
     quantity: int = Field(..., ge=1)
     unit_price_inr: float = Field(..., gt=0)
+    protein_g: float | None = Field(default=None, ge=0)
 
 
 class CartSyncRequest(BaseModel):
     plan_id: str | None = None
     items: list[CartSyncItem]
     verify_checkout: bool = True
+    weekly_budget_inr: float | None = Field(default=None, gt=0)
+    fees_and_taxes_inr: float = Field(default=0.0, ge=0.0)
 
 
 class CartSyncResponse(BaseModel):
@@ -204,6 +207,9 @@ class CartSyncResponse(BaseModel):
     food_verified_total_inr: float
     grand_verified_total_inr: float
     checkout_ready: bool
+    resynced: bool = False
+    trimmed_items: list[str] = Field(default_factory=list)
+    within_budget_tolerance: bool = True
     details: list[str] = Field(default_factory=list)
 
 

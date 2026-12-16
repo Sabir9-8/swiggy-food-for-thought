@@ -237,48 +237,94 @@ def optimize_cart(
             if total_cost + best_fd.price_inr <= budget_max:
                 add_unit(best_fd)
 
-    # Phase 2: Greedy utility fill up to target budget (aiming near weekly_budget_inr without exceeding budget_max)
+    # Phase 2: Two-stage greedy fill (Pass A: variety-capped, Pass B: sparse-pool / floor top-up)
     aim_budget = targets.weekly_budget_inr
-    while True:
-        # Continue filling until we reach aim_budget (or budget_min if macro targets already met),
-        # and even up to budget_max if macro targets are still below 95%.
-        need_macros = (
-            total_protein < targets.weekly_protein_g * 0.95
-            or total_calories < targets.weekly_calories_kcal * 0.92
-        )
-        cap = budget_max if (total_cost < budget_min or need_macros) else aim_budget
+    n_eligible = len(eligible)
 
-        affordable = [
-            it
-            for it in eligible
-            if counts[it.item_id] < it.max_weekly_units
-            and round(total_cost + it.price_inr, 2) <= cap
-        ]
-        if not affordable and total_cost < budget_min:
-            # Allow up to budget_max to hit the -10% budget floor
+    if n_eligible >= 4:
+        max_spend_share_inr = round(targets.weekly_budget_inr * 0.35, 2)
+        max_protein_share_g = round(targets.weekly_protein_g * 0.45, 2)
+    elif n_eligible == 3:
+        max_spend_share_inr = round(targets.weekly_budget_inr * 0.45, 2)
+        max_protein_share_g = round(targets.weekly_protein_g * 0.55, 2)
+    elif n_eligible == 2:
+        max_spend_share_inr = round(targets.weekly_budget_inr * 0.60, 2)
+        max_protein_share_g = float("inf")
+    else:
+        max_spend_share_inr = budget_max
+        max_protein_share_g = float("inf")
+
+    def _soft_qty_cap(item: CandidateItem) -> int:
+        if n_eligible >= 4:
+            return min(item.max_weekly_units, max(2, (item.max_weekly_units + 1) // 2))
+        return item.max_weekly_units
+
+    def _passes_variety_cap(item: CandidateItem) -> bool:
+        qty = counts[item.item_id]
+        if qty == 0:
+            # Always allow at least 1 unit of an eligible item if it fits budget
+            return True
+        if qty >= _soft_qty_cap(item):
+            return False
+        next_spend = round((qty + 1) * item.price_inr, 2)
+        if next_spend > max_spend_share_inr:
+            return False
+        item_p, _, _, _ = _item_macros(item)
+        if (qty + 1) * item_p > max_protein_share_g:
+            return False
+        return True
+
+    def _greedy_fill(enforce_variety: bool) -> None:
+        while True:
+            need_macros = (
+                total_protein < targets.weekly_protein_g * 0.95
+                or total_calories < targets.weekly_calories_kcal * 0.92
+            )
+            cap = budget_max if (total_cost < budget_min or need_macros) else aim_budget
+
             affordable = [
                 it
                 for it in eligible
                 if counts[it.item_id] < it.max_weekly_units
-                and round(total_cost + it.price_inr, 2) <= budget_max
+                and round(total_cost + it.price_inr, 2) <= cap
+                and (not enforce_variety or _passes_variety_cap(it))
             ]
-        if not affordable:
-            break
+            if not affordable and total_cost < budget_min:
+                affordable = [
+                    it
+                    for it in eligible
+                    if counts[it.item_id] < it.max_weekly_units
+                    and round(total_cost + it.price_inr, 2) <= budget_max
+                    and (not enforce_variety or _passes_variety_cap(it))
+                ]
+            if not affordable:
+                break
 
-        best_item = max(
-            affordable,
-            key=lambda it: _marginal_score(
-                it,
-                counts[it.item_id],
-                targets,
-                total_protein,
-                total_calories,
-                intake.channel_mode,
-                im_cost,
-                fd_cost,
-            ),
-        )
-        add_unit(best_item)
+            best_item = max(
+                affordable,
+                key=lambda it: _marginal_score(
+                    it,
+                    counts[it.item_id],
+                    targets,
+                    total_protein,
+                    total_calories,
+                    intake.channel_mode,
+                    im_cost,
+                    fd_cost,
+                ),
+            )
+            add_unit(best_item)
+
+    # Pass A: Build a varied basket respecting soft per-item spend/protein/qty caps
+    _greedy_fill(enforce_variety=True)
+
+    # Pass B: Only top up past soft variety caps if budget floor or macro targets remain unmet
+    if (
+        total_cost < budget_min
+        or total_protein < targets.weekly_protein_g * 0.90
+        or total_calories < targets.weekly_calories_kcal * 0.88
+    ):
+        _greedy_fill(enforce_variety=False)
 
     # Phase 3: Budget floor repair if total_cost < budget_min
     # Try swapping a lower-priced item in cart for a higher-priced eligible item to land in [budget_min, budget_max]
@@ -294,10 +340,10 @@ def optimize_cart(
                     if rem.item_id == add.item_id:
                         continue
                     new_cost = round(total_cost - rem.price_inr + add.price_inr, 2)
-                    if new_cost > total_cost and new_cost <= budget_max:
+                    if total_cost < new_cost <= budget_max:
                         add_p, _, _, _ = _item_macros(add)
                         rem_p, _, _, _ = _item_macros(rem)
-                        gain = (new_cost - total_cost) * 0.1 + (add_p - rem_p) * 0.5
+                        gain = (new_cost - total_cost) * 0.15 + (add_p - rem_p) * 0.5
                         if best_swap is None or gain > best_swap[0]:
                             best_swap = (gain, rem, add)
             if best_swap is None:

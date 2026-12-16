@@ -338,13 +338,18 @@ class SwiggyMCPGateway:
         self,
         items: list[CartSyncItem],
         verify_checkout: bool = True,
+        fees_and_taxes_inr: float = 0.0,
     ) -> CartSyncResponse:
         im_res = await self.instamart.sync_cart(items, verify_checkout=verify_checkout)
         fd_res = await self.food.sync_cart(items, verify_checkout=verify_checkout)
+        fees = round(max(0.0, fees_and_taxes_inr), 2)
         grand_total = round(
-            im_res["verified_total_inr"] + fd_res["verified_total_inr"], 2
+            im_res["verified_total_inr"] + fd_res["verified_total_inr"] + fees, 2
         )
         mode = "live" if (im_res["mode"] == "live" or fd_res["mode"] == "live") else "mock"
+        details = [im_res["detail"], fd_res["detail"]]
+        if fees > 0:
+            details.append(f"Included checkout fees & taxes: INR {fees:.2f}.")
         return CartSyncResponse(
             synced=True,
             mcp_mode=mode,  # type: ignore[arg-type]
@@ -354,5 +359,27 @@ class SwiggyMCPGateway:
             food_verified_total_inr=fd_res["verified_total_inr"],
             grand_verified_total_inr=grand_total,
             checkout_ready=bool(im_res["checkout_ready"] and fd_res["checkout_ready"]),
-            details=[im_res["detail"], fd_res["detail"]],
+            details=details,
         )
+
+    def resolve_item_protein(self, sync_item: CartSyncItem) -> float:
+        """Resolve per-unit protein_g for a CartSyncItem from payload, mock DB, or extractor."""
+        if sync_item.protein_g is not None:
+            return sync_item.protein_g
+        with get_connection(self.instamart.db_path) as conn:
+            row = conn.execute(
+                "SELECT name, pack_or_portion, description FROM mock_catalog_items WHERE item_id = ?",
+                (sync_item.item_id,),
+            ).fetchone()
+        if row is not None:
+            breakdown = self.instamart.nutrition.extract(
+                name=row["name"],
+                pack_or_portion=row["pack_or_portion"],
+                description=row["description"],
+            )
+            return breakdown.protein_g
+        breakdown = self.instamart.nutrition.extract(
+            name=sync_item.name,
+            pack_or_portion="1 unit",
+        )
+        return breakdown.protein_g
