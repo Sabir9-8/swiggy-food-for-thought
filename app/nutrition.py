@@ -31,7 +31,10 @@ ACTIVITY_MULTIPLIERS = {
 
 
 def compute_macro_targets(intake: StudentIntake) -> MacroTargets:
-    """Compute daily and 7-day macro targets plus +/-10% weekly budget bounds."""
+    """Compute daily and 7-day macro targets dynamically from BMI, weight, height, age, sex, activity, and goal."""
+    height_m = max(1.0, intake.height_cm / 100.0)
+    bmi = intake.weight_kg / (height_m * height_m)
+
     base_bmr = (10.0 * intake.weight_kg) + (6.25 * intake.height_cm) - (5.0 * intake.age)
     if intake.sex == "male":
         bmr = base_bmr + 5.0
@@ -42,17 +45,26 @@ def compute_macro_targets(intake: StudentIntake) -> MacroTargets:
 
     tdee = bmr * ACTIVITY_MULTIPLIERS[intake.activity_level]
 
+    # BMI-aware reference weight prevents unrealistic protein inflation at high BMI
+    if bmi >= 27.5:
+        healthy_cap_wt = 25.0 * (height_m * height_m)
+        ref_weight_kg = healthy_cap_wt + 0.45 * (intake.weight_kg - healthy_cap_wt)
+    else:
+        ref_weight_kg = intake.weight_kg
+
     if intake.goal == "fat_loss":
-        daily_cal = max(1200.0, tdee - 450.0)
+        deficit = 250.0 if bmi < 18.5 else 450.0
+        daily_cal = max(1200.0, tdee - deficit)
         protein_per_kg = 1.8
     elif intake.goal == "muscle_gain":
-        daily_cal = tdee + 300.0
+        surplus = 350.0 if bmi < 18.5 else 300.0
+        daily_cal = tdee + surplus
         protein_per_kg = 1.8
     else:
         daily_cal = tdee
         protein_per_kg = 1.4
 
-    daily_protein = round(intake.weight_kg * protein_per_kg, 1)
+    daily_protein = round(max(45.0, ref_weight_kg * protein_per_kg), 1)
     daily_fat = round((daily_cal * 0.25) / 9.0, 1)
     remaining_cal = max(200.0, daily_cal - (daily_protein * 4.0) - (daily_fat * 9.0))
     daily_carbs = round(remaining_cal / 4.0, 1)
@@ -328,12 +340,21 @@ class NutritionExtractor:
             "yoghurt", "shake", "smoothie", "bar", "chocolate", "butter",
             "sandwich", "bowl", "salad", "biryani", "wrap", "paratha", "khichdi",
         }
+        condiment_tokens = {
+            "sauce", "vinegar", "ketchup", "chutney", "pickle", "dressing", "seasoning",
+        }
         has_food_carrier = bool(query_tokens & food_carriers)
+        is_condiment_query = bool(query_tokens & condiment_tokens)
 
         for norm_cand, entry in search_index:
             cand_tokens = set(norm_cand.split())
             cat = str(entry.get("category", "")).lower()
             ref_name_l = str(entry.get("name", "")).lower()
+            if (
+                is_condiment_query
+                and not (cand_tokens & condiment_tokens)
+            ):
+                continue
             if (
                 has_food_carrier
                 and (cat in {"supplement", "supplements"} or "whey" in ref_name_l or "casein" in ref_name_l)
@@ -398,7 +419,9 @@ class NutritionExtractor:
                 weight_g = 200.0
 
         # Per-100g macro priors
-        if any(k in text for k in ["protein bar", "whey", "isolate", "protein shake"]):
+        if any(k in text for k in ["soya sauce", "soy sauce", "sauce", "vinegar", "ketchup", "chutney", "pickle"]):
+            cal_100, pro_100, carb_100, fat_100, fib_100 = 70.0, 2.5, 12.0, 0.5, 0.5
+        elif any(k in text for k in ["protein bar", "whey", "isolate", "protein shake"]):
             cal_100, pro_100, carb_100, fat_100, fib_100 = 360.0, 35.0, 32.0, 9.0, 5.0
         elif any(k in text for k in ["chicken", "fish", "mutton", "kebab", "tikka"]):
             cal_100, pro_100, carb_100, fat_100, fib_100 = 170.0, 22.0, 4.0, 7.0, 0.5

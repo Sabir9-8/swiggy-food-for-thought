@@ -534,13 +534,13 @@ class BaseSwiggyMCPClient:
         return items
 
     def _default_live_queries(self, dietary_preference: str) -> list[str]:
-        # Keep query count lean (<=2 per channel) to respect Swiggy agentgateway 429 rate limits
+        # Executed inside a single initialized MCP session to minimize overhead and avoid 429s
         if self.channel == "instamart":
             if dietary_preference == "non_veg":
-                return ["oats", "chicken"]
+                return ["oats", "chicken", "eggs", "butter", "salt"]
             if dietary_preference == "eggetarian":
-                return ["oats", "eggs"]
-            return ["oats", "paneer"]
+                return ["oats", "eggs", "butter", "salt"]
+            return ["oats", "paneer", "butter", "salt"]
 
         if self.channel == "food":
             if dietary_preference == "non_veg":
@@ -773,6 +773,10 @@ class BaseSwiggyMCPClient:
         ):
             allergens.append("egg")
 
+        fish_kw = ("fish", "rohu", "basa", "salmon", "tuna", "prawn", "shrimp", "seafood")
+        if any(re.search(rf"\b{k}s?\b", text) for k in fish_kw):
+            allergens.append("fish")
+
         if channel == "food":
             return {
                 "allergens": allergens,
@@ -786,9 +790,34 @@ class BaseSwiggyMCPClient:
         prep_time = 0
         appliances: list[list[str]] = []
         requires_fridge = False
+        is_essential = False
 
-        if any(k in text for k in ("chicken", "mutton", "fish", "prawn", "meat", "fillet", "keema")):
-            prep_time = 18
+        non_dairy_butter_kw = ("peanut butter", "almond butter", "cashew butter", "nut butter", "cocoa butter")
+        is_cooking_salt = (
+            re.search(r"\bsalt\b", text) is not None
+            and not any(k in text for k in ("salted", "chana", "peanut", "chips", "popcorn", "butter"))
+        )
+        is_cooking_fat = (
+            re.search(r"\b(butter|cooking oil|sunflower oil|mustard oil|olive oil|groundnut oil|rice bran oil|ghee)\b", text) is not None
+            and not any(k in text for k in (*non_dairy_butter_kw, "buttermilk", "butter chicken", "butter paneer", "butter masala"))
+        )
+
+        if is_cooking_salt:
+            is_essential = True
+            prep_time = 0
+            appliances = []
+            requires_fridge = False
+        elif is_cooking_fat:
+            is_essential = True
+            prep_time = 0
+            if "oil" in text:
+                appliances = [["induction", "pan"], ["gas_stove", "pan"], ["induction", "pot"], ["gas_stove", "pot"]]
+                requires_fridge = False
+            else:
+                appliances = []
+                requires_fridge = "butter" in text
+        elif any(k in text for k in ("chicken", "mutton", "fish", "prawn", "meat", "fillet", "keema")):
+            prep_time = 15
             appliances = [["induction", "pan"], ["gas_stove", "pan"], ["microwave"]]
             requires_fridge = True
         elif "egg" in allergens and "mayo" not in text:
@@ -824,7 +853,9 @@ class BaseSwiggyMCPClient:
             prep_time = 15
             appliances = [["induction", "pot"], ["gas_stove", "pot"], ["kettle"]]
 
-        if (weight_g or 0) >= 900 or price_inr >= 500:
+        if is_essential or any(k in text for k in ("soya sauce", "soy sauce", "vinegar", "ketchup")):
+            max_units = 1
+        elif (weight_g or 0) >= 900 or price_inr >= 500:
             max_units = 2
         elif (weight_g or 0) >= 400 or price_inr >= 250:
             max_units = 3
@@ -837,6 +868,7 @@ class BaseSwiggyMCPClient:
             "appliance_options": appliances,
             "requires_fridge": requires_fridge,
             "max_weekly_units": max_units,
+            "is_essential": is_essential,
         }
 
     @staticmethod
@@ -974,6 +1006,8 @@ class BaseSwiggyMCPClient:
             weight_g=nutrition.parsed_weight_g,
             diet_cls=diet_cls,
         )
+        if inferred.get("is_essential") and category_val == "general":
+            category_val = "cooking_essential"
         explicit_allergens = row.get("allergens") if "allergens" in row else base.get("allergens")
         explicit_appliances = (
             row.get("appliance_options")
