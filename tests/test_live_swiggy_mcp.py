@@ -1278,6 +1278,109 @@ def test_addresses_and_tools_map_429_without_500_and_cache_empty_addresses(
     assert len(fo_items) == 1 and fo_items[0].item_id == "m_fo"
 
 
+def test_live_roll_gluten_dedupe_fat_spread_and_oats_diversity_cap(
+    seeded_db: Path, tmp_path: Path, monkeypatch
+) -> None:
+    """Verify CHIKEN_ ROLL detects gluten & non_veg, duplicate SKUs dedupe cleanly,
+    Delicious Fat Spread becomes cooking_essential, and optimizer avoids all-oats baskets."""
+    oauth = OAuth2PKCEClient(token_path=tmp_path / "tok.json")
+    oauth.save_tokens("default", {"access_token": "tok_live"})
+    gw = SwiggyMCPGateway(db_path=seeded_db, use_mock=False, oauth_manager=oauth)
+
+    async def fake_im(tool_name: str, arguments: dict):
+        if tool_name == "get_addresses":
+            return {"ok": True, "data": {"addresses": [{"id": "addr1"}]}, "isError": False}
+        return {
+            "ok": True,
+            "data": {
+                "products": [
+                    # Same SKU name/pack/price with two different IDs -> should dedupe to 1
+                    {"skuId": "oats_1a", "spinId": "sp1a", "displayName": "Saffola Veggie Twist Masala Oats", "price": 78, "quantityDescription": "38 g x 4", "vegClassifier": "VEG", "inStock": True},
+                    {"skuId": "oats_1b", "spinId": "sp1b", "displayName": "Saffola Veggie Twist Masala Oats", "price": 78, "quantityDescription": "38 g x 4", "vegClassifier": "VEG", "inStock": True},
+                    {"skuId": "oats_2", "spinId": "sp2", "displayName": "Quaker Rolled Oats", "price": 180, "quantityDescription": "1 kg", "vegClassifier": "VEG", "inStock": True},
+                    {"skuId": "oats_3", "spinId": "sp3", "displayName": "Disano Whole Grain Oats", "price": 172, "quantityDescription": "1 kg", "vegClassifier": "VEG", "inStock": True},
+                    {"skuId": "oats_4", "spinId": "sp4", "displayName": "Bagrry White Oats", "price": 186, "quantityDescription": "1 kg", "vegClassifier": "VEG", "inStock": True},
+                    {"skuId": "eggs_12", "spinId": "sp_e12", "displayName": "Fresh White Eggs", "price": 109, "quantityDescription": "12 Pieces", "vegClassifier": "EGG", "inStock": True},
+                    {"skuId": "soya_1", "spinId": "sp_sy", "displayName": "Nutrela Soya Chunks", "price": 55, "quantityDescription": "200 g", "vegClassifier": "VEG", "inStock": True},
+                    {"skuId": "milk_1", "spinId": "sp_mk", "displayName": "Amul Taaza UHT Milk", "price": 74, "quantityDescription": "1 L", "vegClassifier": "VEG", "inStock": True},
+                    {"skuId": "tofu_1", "spinId": "sp_tf", "displayName": "Firm Soy Tofu", "price": 75, "quantityDescription": "200 g", "vegClassifier": "VEG", "inStock": True},
+                    {"skuId": "pb_1", "spinId": "sp_pb", "displayName": "Pintola Peanut Butter", "price": 165, "quantityDescription": "350 g", "vegClassifier": "VEG", "inStock": True},
+                    {"skuId": "chana_1", "spinId": "sp_ch", "displayName": "Roasted Chana Pack", "price": 60, "quantityDescription": "200 g", "vegClassifier": "VEG", "inStock": True},
+                    {"skuId": "spread_1", "spinId": "sp_sp", "displayName": "Delicious Fat Spread", "price": 25, "quantityDescription": "100 g", "vegClassifier": "VEG", "inStock": True},
+                    {"skuId": "salt_1", "spinId": "sp_sa", "displayName": "Tata Iodized Salt", "price": 28, "quantityDescription": "1 kg", "vegClassifier": "VEG", "inStock": True},
+                ]
+            },
+            "isError": False,
+        }
+
+    async def fake_food(tool_name: str, arguments: dict):
+        if tool_name == "get_addresses":
+            return {"ok": True, "data": {"addresses": [{"id": "addr1"}]}, "isError": False}
+        return {
+            "ok": True,
+            "data": {
+                "items": [
+                    {
+                        "menu_item_id": "roll_1",
+                        "name": "CHIKEN_ ROLL",
+                        "price": 100,
+                        "restaurant_id": "r_kati",
+                        "restaurant_name": "Kolkata famous kati roll",
+                        "isVeg": 0,
+                        "inStock": 1,
+                    },
+                    {
+                        "menu_item_id": "bowl_1",
+                        "name": "Grilled Chicken Bowl [40g Protein]",
+                        "price": 240,
+                        "restaurant_id": "r_fit",
+                        "restaurant_name": "WeFit",
+                        "isVeg": 0,
+                        "inStock": 1,
+                    },
+                ]
+            },
+            "isError": False,
+        }
+
+    monkeypatch.setattr(gw.instamart, "_call_live_mcp", fake_im)
+    monkeypatch.setattr(gw.food, "_call_live_mcp", fake_food)
+
+    cands = asyncio.run(gw.fetch_candidates("hybrid", dietary_preference="non_veg", address_id="addr1"))
+    by_id = {c.item_id: c for c in cands}
+
+    # Semantic dedupe removed duplicate Saffola Veggie Twist Masala Oats
+    oats_veggie = [c for c in cands if "Veggie Twist" in c.name]
+    assert len(oats_veggie) == 1
+    assert oats_veggie[0].nutrition.parsed_weight_g == pytest.approx(152.0)
+
+    # CHIKEN_ ROLL flagged as non_veg + gluten allergen
+    assert by_id["roll_1"].diet_classification == "non_veg"
+    assert "gluten" in by_id["roll_1"].allergens
+
+    # Delicious Fat Spread recognized as cooking_essential with <=1.5g protein
+    assert by_id["spread_1"].category == "cooking_essential"
+    assert by_id["spread_1"].nutrition.protein_g <= 1.5
+
+    # Gluten-free plan excludes CHIKEN_ ROLL and caps Oats variety so eggs + chana are picked too
+    intake = StudentIntake(
+        height_cm=175,
+        weight_kg=74,
+        age=21,
+        dietary_preference="non_veg",
+        allergies=["gluten"],
+        appliances=["kettle", "fridge"],
+        max_cook_time_min=15,
+        weekly_budget_inr=900,
+        channel_mode="instamart_only",
+    )
+    plan = optimize_cart(intake, cands, compute_macro_targets(intake), mcp_mode="live")
+    oats_rows = [p for p in plan.items if "oats" in p.item.name.lower()]
+    assert len(oats_rows) <= 2
+    assert any(p.item.item_id == "eggs_12" for p in plan.items)
+    assert all(p.item.item_id != "roll_1" for p in plan.items)
+
+
 def _live_tests_enabled() -> bool:
     if os.getenv("RUN_LIVE_SWIGGY_MCP_TESTS", "0").strip() != "1":
         return False

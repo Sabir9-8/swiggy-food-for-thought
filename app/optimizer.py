@@ -148,7 +148,7 @@ def _is_fat_essential(item: CandidateItem) -> bool:
         return False
     return (
         re.search(
-            r"\b(butter|cooking oil|sunflower oil|mustard oil|olive oil|groundnut oil|rice bran oil|ghee)\b",
+            r"\b(butter|fat spread|margarine|table spread|cooking oil|sunflower oil|mustard oil|olive oil|groundnut oil|rice bran oil|ghee)\b",
             name_l,
         )
         is not None
@@ -627,6 +627,20 @@ def optimize_cart(
                 return False
             return qty == 0
         if qty == 0:
+            # Cap saturated ingredient families (e.g. multiple nearly identical Oats SKUs)
+            # during Pass A when diverse alternatives exist so carts aren't all-oats.
+            if n_eligible >= 6 and item.channel == "instamart" and any(
+                w in item.name.lower() for w in ("oats", "oatmeal", "muesli", "granola")
+            ):
+                oats_in_cart = [
+                    x for x in eligible
+                    if counts[x.item_id] > 0
+                    and x.channel == "instamart"
+                    and any(w in x.name.lower() for w in ("oats", "oatmeal", "muesli", "granola"))
+                ]
+                oats_spend = sum(counts[x.item_id] * x.price_inr for x in oats_in_cart)
+                if len(oats_in_cart) >= 2 or (oats_spend + item.price_inr) > targets.weekly_budget_inr * 0.35:
+                    return False
             return True
         if qty >= _soft_qty_cap(item):
             return False

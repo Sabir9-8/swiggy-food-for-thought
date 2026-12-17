@@ -625,12 +625,20 @@ class BaseSwiggyMCPClient:
 
                 batch_results = await self._invoke_calls_batch(calls)
                 deduped: dict[str, CandidateItem] = {}
+                seen_semantic: set[tuple[str, str, str, float]] = set()
                 last_error: str | None = None
                 for raw in batch_results:
                     if raw.get("ok") and not raw.get("isError"):
                         for item in self._parse_live_payload(raw):
-                            if item.item_id not in deduped:
+                            sem_key = (
+                                item.channel,
+                                re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", item.name.lower())).strip(),
+                                re.sub(r"\s+", " ", item.pack_or_portion.lower()).strip(),
+                                round(item.price_inr, 2),
+                            )
+                            if item.item_id not in deduped and sem_key not in seen_semantic:
                                 deduped[item.item_id] = item
+                                seen_semantic.add(sem_key)
                     elif raw.get("error"):
                         last_error = str(raw["error"])
 
@@ -674,12 +682,13 @@ class BaseSwiggyMCPClient:
         if row.get("diet_classification"):
             return str(row["diet_classification"])
 
-        text = " ".join(
+        raw_text = " ".join(
             str(row.get(k) or "")
-            for k in ("displayName", "name", "description", "category")
-        ).lower()
+            for k in ("displayName", "name", "description", "category", "restaurantName", "restaurant_name")
+        )
+        text = re.sub(r"[_-]+", " ", raw_text.lower())
         meat_kw = (
-            "chicken", "mutton", "lamb", "fish", "prawn", "shrimp", "tuna",
+            "chicken", "chiken", "mutton", "lamb", "fish", "prawn", "shrimp", "tuna",
             "salmon", "bacon", "ham", "keema", "pepperoni", "turkey", "seafood", "meat",
         )
         egg_kw = ("egg", "eggs", "omelette", "omelet", "bhurji", "anda", "frittata")
@@ -734,9 +743,10 @@ class BaseSwiggyMCPClient:
         price_inr: float,
         weight_g: float | None,
         diet_cls: str,
+        brand_or_restaurant: str = "",
     ) -> dict[str, Any]:
         """Infer missing allergens, appliances, fridge, prep_time, and cap for live MCP items."""
-        text = f"{name} {description} {category}".lower()
+        text = re.sub(r"[_-]+", " ", f"{name} {description} {category} {brand_or_restaurant}".lower())
 
         allergens: list[str] = []
         dairy_free = "dairy free" in text or "dairy-free" in text or "vegan" in text
@@ -756,7 +766,9 @@ class BaseSwiggyMCPClient:
         gluten_kw = (
             "wheat", "atta", "maida", "bread", "roti", "chapati", "paratha",
             "naan", "kulcha", "pasta", "noodles", "vermicelli", "suji",
-            "semolina", "rava", "biscuit", "cookie", "bun", "wrap", "sandwich", "burger",
+            "semolina", "rava", "biscuit", "cookie", "bun", "wrap",
+            "sandwich", "burger", "roll", "rolls", "kati", "kathi",
+            "frankie", "shawarma", "momo", "momos", "puri", "bhature",
         )
         if not gluten_free and any(re.search(rf"\b{k}\b", text) for k in gluten_kw):
             allergens.append("gluten")
@@ -798,7 +810,11 @@ class BaseSwiggyMCPClient:
             and not any(k in text for k in ("salted", "chana", "peanut", "chips", "popcorn", "butter"))
         )
         is_cooking_fat = (
-            re.search(r"\b(butter|cooking oil|sunflower oil|mustard oil|olive oil|groundnut oil|rice bran oil|ghee)\b", text) is not None
+            re.search(
+                r"\b(butter|fat spread|margarine|table spread|cooking oil|sunflower oil|mustard oil|olive oil|groundnut oil|rice bran oil|ghee)\b",
+                text,
+            )
+            is not None
             and not any(k in text for k in (*non_dairy_butter_kw, "buttermilk", "butter chicken", "butter paneer", "butter masala"))
         )
 
@@ -815,7 +831,7 @@ class BaseSwiggyMCPClient:
                 requires_fridge = False
             else:
                 appliances = []
-                requires_fridge = "butter" in text
+                requires_fridge = ("butter" in text) or ("fat spread" in text) or ("margarine" in text)
         elif any(k in text for k in ("chicken", "mutton", "fish", "prawn", "meat", "fillet", "keema")):
             prep_time = 15
             appliances = [["induction", "pan"], ["gas_stove", "pan"], ["microwave"]]
@@ -997,6 +1013,15 @@ class BaseSwiggyMCPClient:
             food_variants, food_variants_v2 = self._extract_default_food_variants(row)
 
         category_val = str(row.get("category") or base.get("category") or "general")
+        brand_or_rest_val = str(
+            row.get("brandName")
+            or row.get("brand")
+            or base.get("brand")
+            or row.get("restaurantName")
+            or row.get("restaurant_name")
+            or row.get("brand_or_restaurant")
+            or ""
+        )
         inferred = self._infer_live_metadata(
             name=str(name),
             description=desc,
@@ -1005,6 +1030,7 @@ class BaseSwiggyMCPClient:
             price_inr=max(1.0, price_val),
             weight_g=nutrition.parsed_weight_g,
             diet_cls=diet_cls,
+            brand_or_restaurant=brand_or_rest_val,
         )
         if inferred.get("is_essential") and category_val == "general":
             category_val = "cooking_essential"

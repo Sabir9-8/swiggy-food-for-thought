@@ -175,4 +175,33 @@ def test_real_swiggy_oats_and_declared_protein_claims(tmp_path: Path) -> None:
     assert ltr_1.total_grams == pytest.approx(1000.0)
     assert ltr_1.is_liquid is True
 
+    # Reverse multipack syntax ("38 g x 2", "38 g x 4")
+    rev_2 = parse_pack_or_portion("38 g x 2")
+    assert rev_2.unit_count == 2
+    assert rev_2.total_grams == pytest.approx(76.0)
+
+    # Dry oats pack with "13g High Protein" shouldn't collapse 460g pouch to 13g total
+    dry_oats = extractor.extract(
+        "Saffola Instant Rolled Oats - 13g High Protein, 10g High Fibre",
+        "460 g",
+    )
+    assert dry_oats.protein_g > 50.0
+
+    # Protein shake must NEVER match Grilled Chicken Protein Bowl (45.6g)
+    shake = extractor.extract("Raw Choco Mint Protein Shake 198ml", "1 portion")
+    assert shake.matched_reference_name != "Grilled Chicken Protein Bowl"
+    assert 15.0 <= shake.protein_g <= 25.0
+    assert 120.0 <= shake.calories_kcal <= 220.0
+
+    # Fat spread must match fat macros (~0.5g P, ~720 kcal/100g)
+    spread = extractor.extract("Delicious Fat Spread", "100 g")
+    assert spread.protein_g <= 1.5
+    assert spread.calories_kcal >= 650.0
+
+    # Chicken Drumstick 2 Pieces shouldn't inflate to 500g / 122g protein
+    drum = extractor.extract("Meat Window Chicken Drumstick", "2 Pieces")
+    assert 28.0 <= drum.protein_g <= 45.0
+    assert drum.parsed_weight_g == pytest.approx(180.0, abs=10.0)
+
+
 

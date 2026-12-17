@@ -94,15 +94,20 @@ def parse_pack_or_portion(text: str, description: str = "") -> ParsedPackInfo:
     combined = f"{text} {description}".strip()
     lower = combined.lower()
 
-    # Check multi-pack pattern like "2 x 200 g" or "4x250ml"
-    multipack = re.search(
-        r"(\d+)\s*[x×]\s*(\d+(?:\.\d+)?)\s*(kg|kgs|g|gm|gms|grams|l|ltr|ltrs|litre|liter|ml)\b",
-        lower,
-    )
-    if multipack:
-        count = int(multipack.group(1))
-        val = float(multipack.group(2))
-        unit = multipack.group(3)
+    # Check multi-pack pattern: both "2 x 200 g" (count x weight) and "38 g x 2" (weight x count)
+    unit_pat = r"(kg|kgs|g|gm|gms|grams|l|ltr|ltrs|litre|liter|ml)"
+    multipack = re.search(rf"(\d+)\s*[x×]\s*(\d+(?:\.\d+)?)\s*{unit_pat}\b", lower)
+    multipack_rev = re.search(rf"(\d+(?:\.\d+)?)\s*{unit_pat}\s*[x×]\s*(\d+)\b", lower)
+    if multipack or multipack_rev:
+        if multipack:
+            count = int(multipack.group(1))
+            val = float(multipack.group(2))
+            unit = multipack.group(3)
+        else:
+            assert multipack_rev is not None
+            val = float(multipack_rev.group(1))
+            unit = multipack_rev.group(2)
+            count = int(multipack_rev.group(3))
         unit_g = val * 1000.0 if unit in {"kg", "kgs", "l", "ltr", "ltrs", "litre", "liter"} else val
         return ParsedPackInfo(
             raw_text=text,
@@ -165,11 +170,12 @@ def parse_pack_or_portion(text: str, description: str = "") -> ParsedPackInfo:
 
 def _normalize_text(value: str) -> str:
     cleaned = re.sub(r"[^a-z0-9\s]", " ", value.lower())
+    cleaned = re.sub(r"\bchiken\b", "chicken", cleaned)
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def _make_cache_key(name: str, pack_or_portion: str) -> str:
-    canonical = f"v2|{_normalize_text(name)}|{_normalize_text(pack_or_portion)}"
+    canonical = f"v3|{_normalize_text(name)}|{_normalize_text(pack_or_portion)}"
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -343,13 +349,25 @@ class NutritionExtractor:
         condiment_tokens = {
             "sauce", "vinegar", "ketchup", "chutney", "pickle", "dressing", "seasoning",
         }
+        meat_fish_tokens = {
+            "chicken", "mutton", "lamb", "fish", "rohu", "basa", "prawn", "shrimp",
+            "tuna", "salmon", "meat", "kebab", "keema", "tandoori", "drumstick", "tangdi",
+        }
+        wrapped_meal_tokens = {"roll", "rolls", "kati", "kathi", "frankie", "shawarma", "wrap", "sandwich", "burger"}
         has_food_carrier = bool(query_tokens & food_carriers)
         is_condiment_query = bool(query_tokens & condiment_tokens)
+        has_meat_fish = bool(query_tokens & meat_fish_tokens)
+        is_wrapped_meal = bool(query_tokens & wrapped_meal_tokens)
 
         for norm_cand, entry in search_index:
             cand_tokens = set(norm_cand.split())
             cat = str(entry.get("category", "")).lower()
             ref_name_l = str(entry.get("name", "")).lower()
+            ref_diet = str(entry.get("diet_classification", "")).lower()
+            if not has_meat_fish and ref_diet == "non_veg":
+                continue
+            if is_wrapped_meal and cat in {"meat", "fish"}:
+                continue
             if (
                 is_condiment_query
                 and not (cand_tokens & condiment_tokens)
@@ -419,9 +437,18 @@ class NutritionExtractor:
                 weight_g = 200.0
 
         # Per-100g macro priors
-        if any(k in text for k in ["soya sauce", "soy sauce", "sauce", "vinegar", "ketchup", "chutney", "pickle"]):
+        if any(k in text for k in ["fat spread", "margarine", "table spread"]):
+            cal_100, pro_100, carb_100, fat_100, fib_100 = 720.0, 0.5, 0.5, 80.0, 0.0
+        elif any(k in text for k in ["soya sauce", "soy sauce", "sauce", "vinegar", "ketchup", "chutney", "pickle"]):
             cal_100, pro_100, carb_100, fat_100, fib_100 = 70.0, 2.5, 12.0, 0.5, 0.5
-        elif any(k in text for k in ["protein bar", "whey", "isolate", "protein shake"]):
+        elif any(k in text for k in ["protein shake", "protein drink"]):
+            cal_100, pro_100, carb_100, fat_100, fib_100 = 85.0, 10.0, 6.5, 1.8, 0.5
+        elif any(k in text for k in ["roll", "kati", "kathi", "frankie", "shawarma", "wrap", "sandwich", "burger"]):
+            if any(k in text for k in ["chicken", "egg", "paneer", "meat", "mutton"]):
+                cal_100, pro_100, carb_100, fat_100, fib_100 = 215.0, 11.5, 24.0, 8.0, 2.0
+            else:
+                cal_100, pro_100, carb_100, fat_100, fib_100 = 205.0, 6.5, 29.0, 7.0, 2.5
+        elif any(k in text for k in ["protein bar", "whey", "isolate"]):
             cal_100, pro_100, carb_100, fat_100, fib_100 = 360.0, 35.0, 32.0, 9.0, 5.0
         elif any(k in text for k in ["chicken", "fish", "mutton", "kebab", "tikka"]):
             cal_100, pro_100, carb_100, fat_100, fib_100 = 170.0, 22.0, 4.0, 7.0, 0.5
@@ -587,7 +614,11 @@ class NutritionExtractor:
             and (effective_g or 0.0) >= 400.0
             and parsed.unit_count in {None, 1}
         )
-        if gram_match and not per_serving_hint and not bulk_powder:
+        dry_staple_pack = (
+            any(kw in combined for kw in ("oats", "muesli", "granola", "cereal", "flour", "atta", "dal", "besan", "quinoa", "pasta"))
+            and (effective_g or 0.0) > 250.0
+        )
+        if gram_match and not per_serving_hint and not bulk_powder and not dry_staple_pack:
             declared_p = float(gram_match.group(1))
             if 2.0 <= declared_p <= 150.0:
                 if (effective_g or 0.0) <= 650.0 or any(
