@@ -22,11 +22,17 @@ from app.models import (
     MacroTargets,
     RecipeAllocationRequest,
     RecipeAllocationResponse,
+    RerollItemRequest,
     StudentIntake,
 )
 from app.nutrition import NutritionExtractor, compute_macro_targets
 from app.oauth import OAuth2PKCEClient, OAuthError
-from app.optimizer import optimize_cart
+from app.optimizer import (
+    filter_candidates,
+    item_reroll_group,
+    optimize_cart,
+    reroll_cart_item,
+)
 from app.recipes import allocate_recipes
 from data.seed_nutrition import DEFAULT_DB_PATH, seed_database
 
@@ -334,6 +340,78 @@ async def create_nutrition_plan(intake: StudentIntake):
     )
 
 
+@app.post("/plan/reroll", response_model=CartPlan)
+async def reroll_plan_item(request: RerollItemRequest):
+    """
+    Replace a single disliked item strictly within its same culinary/protein line
+    (e.g. chicken/egg/fish stays chicken/egg/fish, never oats/bread).
+    """
+    intake = request.plan.intake
+    gateway = _get_gateway()
+    try:
+        candidates = await gateway.fetch_candidates(
+            channel_mode=intake.channel_mode,
+            city=intake.city,
+            address_id=intake.address_id,
+            latitude=intake.latitude,
+            longitude=intake.longitude,
+            dietary_preference=intake.dietary_preference,
+            force_refresh=False,
+        )
+    except OAuthError as exc:
+        return JSONResponse(
+            status_code=401,
+            content={"needs_auth": True, "detail": str(exc)},
+        )
+    except LiveMCPError as exc:
+        status = 429 if "429" in str(exc) else 502
+        return JSONResponse(status_code=status, content={"detail": str(exc)})
+
+    target_row = next(
+        (p for p in request.plan.items if p.item.item_id == request.target_item_id),
+        None,
+    )
+    if target_row is not None and gateway.mode == "live":
+        target_group = item_reroll_group(target_row.item)
+        if target_group == "animal_protein_instamart":
+            merged_excluded = {
+                *intake.excluded_item_ids,
+                *request.excluded_item_ids,
+                request.target_item_id,
+            }
+            check_intake = intake.model_copy(update={"excluded_item_ids": list(merged_excluded)})
+            existing_group = [
+                c
+                for c in filter_candidates(candidates, check_intake)
+                if item_reroll_group(c) == target_group
+            ]
+            if not existing_group:
+                # Fetch targeted live egg/fish alternatives only when cached chicken pool is exhausted
+                for live_q in ("eggs", "fish"):
+                    try:
+                        extra = await gateway.instamart.search_catalog(
+                            query=live_q,
+                            city=intake.city,
+                            address_id=intake.address_id,
+                            latitude=intake.latitude,
+                            longitude=intake.longitude,
+                            dietary_preference=intake.dietary_preference,
+                        )
+                        seen_ids = {c.item_id for c in candidates}
+                        candidates.extend(c for c in extra if c.item_id not in seen_ids)
+                        if extra:
+                            break
+                    except (OAuthError, LiveMCPError):
+                        break
+
+    return reroll_cart_item(
+        plan=request.plan,
+        target_item_id=request.target_item_id,
+        candidates=candidates,
+        excluded_item_ids=request.excluded_item_ids,
+    )
+
+
 @app.post("/cart/sync", response_model=CartSyncResponse)
 async def sync_cart(request: CartSyncRequest):
     """Syncs planned cart items to /im and/or /food MCP, trimming lowest protein/rupee if fees exceed +10%."""
@@ -360,7 +438,9 @@ async def sync_cart(request: CartSyncRequest):
     if request.weekly_budget_inr is None:
         return response
 
-    budget_max = round(request.weekly_budget_inr * 1.10, 2)
+    budget_max = round(
+        request.weekly_budget_inr * 1.10 + request.monthly_essentials_budget_inr, 2
+    )
     trimmed_items: list[str] = []
 
     def _trim_one_lowest_value_unit() -> str | None:

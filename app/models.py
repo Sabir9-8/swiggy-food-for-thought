@@ -52,6 +52,12 @@ class StudentIntake(BaseModel):
         le=50000,
         description="Weekly food + grocery budget in INR",
     )
+    monthly_essentials_budget_inr: float = Field(
+        default=300.0,
+        ge=0,
+        le=5000,
+        description="Separate monthly budget in INR for 1-month cooking essentials (salt, butter, oil, ghee).",
+    )
     channel_mode: ChannelMode = "hybrid"
     city: str = "Bengaluru"
     address_id: str | None = None
@@ -59,6 +65,10 @@ class StudentIntake(BaseModel):
     longitude: float | None = Field(default=None, ge=-180, le=180)
     single_restaurant_food: bool = False
     force_refresh: bool = False
+    excluded_item_ids: list[str] = Field(
+        default_factory=list,
+        description="Item IDs disliked/excluded by the user during planning or reroll.",
+    )
 
     @field_validator("allergies", mode="before")
     @classmethod
@@ -186,8 +196,23 @@ class CartPlan(BaseModel):
     total_fat_g: float
     protein_attainment_pct: float
     calorie_attainment_pct: float
+    monthly_essentials: list[PlannedCartItem] = Field(
+        default_factory=list,
+        description="Separate 1-month cooking essentials (salt, butter/oil/ghee) budgeted apart from the weekly protein & meal cart.",
+    )
+    monthly_essentials_cost_inr: float = 0.0
+    monthly_essentials_budget_inr: float = 0.0
     warnings: list[str] = Field(default_factory=list)
+    reroll_message: str | None = None
     mcp_mode: Literal["mock", "live"] = "mock"
+
+
+class RerollItemRequest(BaseModel):
+    """Request to reroll a single disliked item within the same nutritional/culinary line."""
+
+    plan: CartPlan
+    target_item_id: str
+    excluded_item_ids: list[str] = Field(default_factory=list)
 
 
 class CartSyncItem(BaseModel):
@@ -209,6 +234,7 @@ class CartSyncRequest(BaseModel):
     items: list[CartSyncItem]
     verify_checkout: bool = True
     weekly_budget_inr: float | None = Field(default=None, gt=0)
+    monthly_essentials_budget_inr: float = Field(default=0.0, ge=0, le=5000)
     fees_and_taxes_inr: float = Field(default=0.0, ge=0.0)
     address_id: str | None = None
     latitude: float | None = Field(default=None, ge=-90, le=90)

@@ -358,3 +358,369 @@ def test_cart_sync_trims_lowest_protein_per_rupee_when_fees_exceed_cap(
     assert data["trimmed_items"] == ["Gluten-Free Rolled Oats"]
     assert data["grand_verified_total_inr"] == pytest.approx(335.0, abs=0.05)
     assert data["grand_verified_total_inr"] <= 440.0
+
+
+def test_dynamic_profile_targets_and_protein_no_overshoot(seeded_db: Path) -> None:
+    gateway = SwiggyMCPGateway(db_path=seeded_db, use_mock=True)
+    candidates = asyncio.run(gateway.fetch_candidates("hybrid"))
+
+    # Distinct Step 1 profiles must produce distinct dynamic protein & calorie targets
+    light_female = _base_intake(
+        height_cm=162, weight_kg=55, age=19, sex="female",
+        activity_level="light", goal="maintenance",
+        dietary_preference="veg", appliances=["kettle", "induction", "pan", "fridge"],
+        max_cook_time_min=20, weekly_budget_inr=1600, channel_mode="instamart_only",
+    )
+    active_male = _base_intake(
+        height_cm=176, weight_kg=74, age=21, sex="male",
+        activity_level="moderate", goal="muscle_gain",
+        dietary_preference="non_veg", appliances=["kettle", "induction", "pan", "pot", "fridge"],
+        max_cook_time_min=25, weekly_budget_inr=2200, channel_mode="instamart_only",
+    )
+    high_bmi = _base_intake(
+        height_cm=170, weight_kg=100, age=22, sex="male",
+        activity_level="sedentary", goal="fat_loss",
+        dietary_preference="veg", weekly_budget_inr=1800,
+    )
+
+    t_light = compute_macro_targets(light_female)
+    t_male = compute_macro_targets(active_male)
+    t_high_bmi = compute_macro_targets(high_bmi)
+    assert t_light.daily_protein_g < t_male.daily_protein_g
+    # High-BMI target scales sensibly rather than inflating linearly with total body weight
+    assert t_high_bmi.daily_protein_g < 100 * 1.8
+
+    plan = optimize_cart(active_male, candidates, t_male, mcp_mode="mock")
+    assert plan.within_budget_tolerance is True
+    assert 90.0 <= plan.protein_attainment_pct <= 108.0
+
+
+def test_chicken_fish_eggs_prioritized_when_allowed(seeded_db: Path) -> None:
+    gateway = SwiggyMCPGateway(db_path=seeded_db, use_mock=True)
+    candidates = asyncio.run(gateway.fetch_candidates("instamart_only"))
+
+    non_veg_intake = _base_intake(
+        weight_kg=74,
+        dietary_preference="non_veg",
+        allergies=[],
+        appliances=["kettle", "induction", "pan", "pot", "fridge"],
+        max_cook_time_min=25,
+        weekly_budget_inr=2200,
+        channel_mode="instamart_only",
+    )
+    targets = compute_macro_targets(non_veg_intake)
+    plan = optimize_cart(non_veg_intake, candidates, targets, mcp_mode="mock")
+    ids = {p.item.item_id for p in plan.items}
+    assert bool(ids & {"IM_CHICKEN_500", "IM_CHICKEN_THIGH_500"})
+    assert "IM_FISH_500" in ids
+    assert bool(ids & {"IM_EGGS_6", "IM_EGGS_12"})
+
+    # Fish allergy must exclude fish while retaining chicken & eggs
+    no_fish = non_veg_intake.model_copy(update={"allergies": ["fish"]})
+    no_fish_plan = optimize_cart(no_fish, candidates, targets, mcp_mode="mock")
+    no_fish_ids = {p.item.item_id for p in no_fish_plan.items}
+    assert "IM_FISH_500" not in no_fish_ids
+    assert bool(no_fish_ids & {"IM_CHICKEN_500", "IM_CHICKEN_THIGH_500"})
+
+
+def test_cooking_essentials_and_cook_time_filtering(seeded_db: Path) -> None:
+    gateway = SwiggyMCPGateway(db_path=seeded_db, use_mock=True)
+    candidates = asyncio.run(gateway.fetch_candidates("instamart_only"))
+
+    # With stove + pan + fridge and 25 min cook time, essentials (salt + oil/butter) are included within +/-10%
+    cook_intake = _base_intake(
+        weight_kg=70,
+        dietary_preference="non_veg",
+        appliances=["kettle", "induction", "pan", "pot", "fridge"],
+        max_cook_time_min=25,
+        weekly_budget_inr=2000,
+        channel_mode="instamart_only",
+    )
+    targets = compute_macro_targets(cook_intake)
+    plan = optimize_cart(cook_intake, candidates, targets, mcp_mode="mock")
+    weekly_ids = {p.item.item_id for p in plan.items}
+    ess_ids = {p.item.item_id for p in plan.monthly_essentials}
+    assert plan.within_budget_tolerance is True
+    assert "IM_SALT_1KG" not in weekly_ids
+    assert "IM_SALT_1KG" in ess_ids
+    assert bool(ess_ids & {"IM_OIL_500", "IM_BUTTER_100"})
+    assert 0 < plan.monthly_essentials_cost_inr <= cook_intake.monthly_essentials_budget_inr
+
+    # Tight cook time (8 min) must exclude 18-min chicken/fish and 10-min soya/paneer
+    fast_intake = cook_intake.model_copy(update={"max_cook_time_min": 8})
+    fast_plan = optimize_cart(fast_intake, candidates, targets, mcp_mode="mock")
+    assert all(p.item.prep_time_min <= 8 for p in fast_plan.items)
+    fast_ids = {p.item.item_id for p in fast_plan.items}
+    assert "IM_CHICKEN_500" not in fast_ids
+    assert "IM_FISH_500" not in fast_ids
+
+
+def test_reroll_item_stays_strictly_in_chicken_egg_fish_line(
+    seeded_db: Path, monkeypatch
+) -> None:
+    from app.models import CandidateItem, NutritionBreakdown
+    from app.optimizer import item_reroll_group, reroll_cart_item
+
+    monkeypatch.setenv("DATABASE_PATH", str(seeded_db))
+    monkeypatch.setenv("USE_MOCK_MCP", "true")
+
+    gateway = SwiggyMCPGateway(db_path=seeded_db, use_mock=True)
+    candidates = asyncio.run(gateway.fetch_candidates("instamart_only"))
+
+    # Add a synthetic "Chicken Gizzard" item that the user dislikes
+    gizzard = CandidateItem(
+        item_id="IM_GIZZARD_500",
+        name="Fresh Chicken Gizzard",
+        channel="instamart",
+        category="meat",
+        brand_or_restaurant="Licious",
+        pack_or_portion="500 g",
+        price_inr=160.0,
+        diet_classification="non_veg",
+        allergens=[],
+        prep_time_min=18,
+        appliance_options=[["induction", "pan"], ["gas_stove", "pan"]],
+        requires_fridge=True,
+        servings_per_unit=3,
+        max_weekly_units=2,
+        nutrition=NutritionBreakdown(
+            calories_kcal=470.0,
+            protein_g=88.0,
+            carbs_g=0.0,
+            fat_g=10.5,
+            source="structured_fallback",
+            confidence=0.8,
+        ),
+    )
+    pool = [gizzard, *candidates]
+
+    intake = _base_intake(
+        weight_kg=74,
+        dietary_preference="non_veg",
+        appliances=["kettle", "induction", "pan", "pot", "fridge"],
+        max_cook_time_min=25,
+        weekly_budget_inr=2200,
+        channel_mode="instamart_only",
+    )
+    targets = compute_macro_targets(intake)
+    plan = optimize_cart(intake, pool, targets, mcp_mode="mock")
+
+    # Ensure gizzard is in plan (or swap it in for test clarity)
+    if not any(p.item.item_id == "IM_GIZZARD_500" for p in plan.items):
+        # Reroll chicken breast -> may pick thigh/gizzard, or force gizzard as initial anchor
+        plan = optimize_cart(
+            intake.model_copy(update={"excluded_item_ids": ["IM_CHICKEN_500", "IM_CHICKEN_THIGH_500"]}),
+            pool,
+            targets,
+            mcp_mode="mock",
+        )
+    assert any(p.item.item_id == "IM_GIZZARD_500" for p in plan.items)
+
+    # Reroll ONLY Chicken Gizzard -> must get another item strictly in the chicken/egg/fish line
+    rerolled = reroll_cart_item(
+        plan=plan,
+        target_item_id="IM_GIZZARD_500",
+        candidates=pool,
+        excluded_item_ids=["IM_GIZZARD_500"],
+    )
+    new_ids = {p.item.item_id for p in rerolled.items}
+    assert "IM_GIZZARD_500" not in new_ids
+    assert rerolled.within_budget_tolerance is True
+    assert "chicken / egg / fish" in (rerolled.reroll_message or "").lower()
+
+    # Check every added/updated animal_protein item is strictly in chicken/egg/fish line (not oats/bread/soya)
+    old_map = {p.item.item_id: p.quantity for p in plan.items}
+    added_items = [
+        p.item
+        for p in rerolled.items
+        if p.item.item_id not in old_map or p.quantity > old_map[p.item.item_id]
+    ]
+    assert added_items
+    assert all(item_reroll_group(it) == "animal_protein_instamart" for it in added_items)
+
+    # Also verify POST /plan/reroll HTTP endpoint never substitutes oats/carbs if all chicken/egg/fish exhausted
+    from app.main import app
+
+    client = TestClient(app)
+    no_alt_resp = client.post(
+        "/plan/reroll",
+        json={
+            "plan": rerolled.model_dump(mode="json"),
+            "target_item_id": added_items[0].item_id,
+            "excluded_item_ids": [
+                "IM_GIZZARD_500",
+                "IM_CHICKEN_500",
+                "IM_CHICKEN_THIGH_500",
+                "IM_FISH_500",
+                "IM_EGGS_6",
+                "IM_EGGS_12",
+            ],
+        },
+    )
+    assert no_alt_resp.status_code == 200
+    no_alt_data = no_alt_resp.json()
+    assert "no other eligible replacement" in (no_alt_data.get("reroll_message") or "").lower()
+    # Must NOT have added oats/bread/soya as a replacement
+    assert [p["item"]["item_id"] for p in no_alt_data["items"]] == [
+        p.item.item_id for p in rerolled.items
+    ]
+
+
+def test_reroll_preserves_overall_protein(seeded_db: Path) -> None:
+    """Rerolling a chicken/fish/egg item stays in the same line AND does not tank weekly protein."""
+    from app.optimizer import item_reroll_group, reroll_cart_item
+
+    gateway = SwiggyMCPGateway(db_path=seeded_db, use_mock=True)
+    intake = _base_intake(
+        dietary_preference="non_veg",
+        appliances=["induction", "pan", "pot", "fridge", "kettle"],
+        max_cook_time_min=20,
+        weekly_budget_inr=2200,
+        channel_mode="instamart_only",
+    )
+    targets = compute_macro_targets(intake)
+    pool = asyncio.run(gateway.fetch_candidates("instamart_only"))
+    plan = optimize_cart(intake=intake, candidates=pool, targets=targets, mcp_mode="mock")
+
+    chicken_rows = [
+        p for p in plan.items
+        if p.item.channel == "instamart" and "chicken" in p.item.name.lower()
+    ]
+    assert chicken_rows, "Expected a chicken anchor item in non-veg instamart plan"
+    target_row = max(chicken_rows, key=lambda r: r.total_protein_g)
+
+    rerolled = reroll_cart_item(
+        plan=plan,
+        target_item_id=target_row.item.item_id,
+        candidates=pool,
+        excluded_item_ids=[target_row.item.item_id],
+    )
+    assert target_row.item.item_id not in {p.item.item_id for p in rerolled.items}
+    assert rerolled.within_budget_tolerance is True
+    desired_floor = min(plan.total_protein_g, targets.weekly_protein_g * 0.95)
+    assert rerolled.total_protein_g >= desired_floor - 1.0, (
+        f"Reroll dropped protein too far: {rerolled.total_protein_g}g < floor {desired_floor:.1f}g"
+    )
+    old_map = {p.item.item_id: p.quantity for p in plan.items}
+    added = [
+        p.item for p in rerolled.items
+        if p.item.item_id not in old_map or p.quantity > old_map[p.item.item_id]
+    ]
+    assert any(item_reroll_group(it) == "animal_protein_instamart" for it in added)
+
+
+def test_live_cooking_essentials_inferred_and_included(seeded_db: Path) -> None:
+    """Live Swiggy items like Tata Salt & Amul Butter infer as cooking essentials and enter cookable carts."""
+    from app.mcp_client import BaseSwiggyMCPClient
+
+    salt_meta = BaseSwiggyMCPClient._infer_live_metadata(
+        name="Tata Salt Iodized 1 kg",
+        description="Vacuum evaporated iodized cooking salt",
+        category="Salt, Sugar & Jaggery",
+        channel="instamart",
+        price_inr=28.0,
+        weight_g=1000.0,
+        diet_cls="veg",
+    )
+    butter_meta = BaseSwiggyMCPClient._infer_live_metadata(
+        name="Amul Pasteurized Butter 100 g",
+        description="Salted pasteurized dairy butter",
+        category="Dairy, Bread & Eggs",
+        channel="instamart",
+        price_inr=60.0,
+        weight_g=100.0,
+        diet_cls="veg",
+    )
+    pb_meta = BaseSwiggyMCPClient._infer_live_metadata(
+        name="Pintola Unsweetened Peanut Butter 350 g",
+        description="Roasted peanut spread 30g protein per 100g",
+        category="Spreads",
+        channel="instamart",
+        price_inr=160.0,
+        weight_g=350.0,
+        diet_cls="veg",
+    )
+    assert salt_meta.get("is_essential") is True
+    assert butter_meta.get("is_essential") is True
+    assert butter_meta.get("requires_fridge") is True
+    assert pb_meta.get("is_essential") is not True
+    assert "dairy" not in pb_meta.get("allergens", [])
+
+    # Also verify Instamart optimizer puts salt + cooking fat in 1-month essentials (not draining weekly protein)
+    # and does NOT misclassify soya sauce as high-protein soya chunks
+    from app.nutrition import NutritionExtractor
+
+    extractor = NutritionExtractor(db_path=seeded_db)
+    sauce_macros = extractor.extract(
+        name="Winn Dark Soya Sauce",
+        pack_or_portion="500 ml",
+        description="Dark soya sauce for stir fry",
+    )
+    assert sauce_macros.protein_g < 15.0
+
+    gateway = SwiggyMCPGateway(db_path=seeded_db, use_mock=True)
+    intake = _base_intake(
+        dietary_preference="non_veg",
+        appliances=["induction", "pan", "pot", "fridge", "kettle"],
+        max_cook_time_min=20,
+        weekly_budget_inr=2000,
+        monthly_essentials_budget_inr=300,
+        channel_mode="instamart_only",
+    )
+    targets = compute_macro_targets(intake)
+    pool = asyncio.run(gateway.fetch_candidates("instamart_only"))
+    plan = optimize_cart(intake=intake, candidates=pool, targets=targets, mcp_mode="mock")
+    ess_names = [p.item.name.lower() for p in plan.monthly_essentials]
+    assert any("salt" in n for n in ess_names)
+    assert any("butter" in n or "oil" in n for n in ess_names)
+    assert plan.monthly_essentials_cost_inr <= 300.0
+    assert plan.total_protein_g >= targets.weekly_protein_g * 0.90
+
+
+def test_recipe_first_utensil_and_cook_time_instamart_selection(seeded_db: Path) -> None:
+    """Recipe compatibility filters by utensils + cook time and steers Instamart + recipe allocation."""
+    from app.optimizer import get_compatible_recipe_ingredients
+
+    quick_kettle = _base_intake(
+        dietary_preference="eggetarian",
+        appliances=["kettle", "fridge"],
+        max_cook_time_min=10,
+        weekly_budget_inr=1800,
+        channel_mode="instamart_only",
+    )
+    quick_ings = [ing for rec in get_compatible_recipe_ingredients(quick_kettle) for ing in rec]
+    # Pan-only chicken/fish recipes must NOT appear for kettle + 10m eggetarian
+    assert "chicken" not in quick_ings
+    assert "fish" not in quick_ings
+    assert "eggs" in quick_ings or "oats" in quick_ings
+
+    pan_nonveg = _base_intake(
+        dietary_preference="non_veg",
+        appliances=["induction", "pan", "pot", "fridge", "kettle"],
+        max_cook_time_min=20,
+        weekly_budget_inr=2200,
+        channel_mode="instamart_only",
+    )
+    pan_ings = [ing for rec in get_compatible_recipe_ingredients(pan_nonveg) for ing in rec]
+    assert "fish" in pan_ings
+    assert "butter" in pan_ings
+
+    gateway = SwiggyMCPGateway(db_path=seeded_db, use_mock=True)
+    pool = asyncio.run(gateway.fetch_candidates("instamart_only"))
+    targets = compute_macro_targets(pan_nonveg)
+    plan = optimize_cart(intake=pan_nonveg, candidates=pool, targets=targets, mcp_mode="mock")
+    alloc = allocate_recipes(
+        RecipeAllocationRequest(
+            cart_items=plan.items,
+            appliances=pan_nonveg.appliances,
+            max_cook_time_min=pan_nonveg.max_cook_time_min,
+            dietary_preference=pan_nonveg.dietary_preference,
+            allergies=pan_nonveg.allergies,
+        ),
+        db_path=seeded_db,
+    )
+    assert len(alloc.recipes) >= 1
+    assert all(r.prep_time_min <= pan_nonveg.max_cook_time_min for r in alloc.recipes)
+
+
+

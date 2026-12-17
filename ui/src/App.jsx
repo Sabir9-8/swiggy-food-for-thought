@@ -28,6 +28,31 @@ async function parseJsonSafe(res) {
   }
 }
 
+function formatApiError(detail, fallback) {
+  if (!detail) return fallback
+  if (typeof detail === 'string') return detail
+  if (Array.isArray(detail)) {
+    const msgs = detail
+      .map((err) => {
+        if (typeof err === 'string') return err
+        if (err && typeof err === 'object') {
+          const field = Array.isArray(err.loc)
+            ? err.loc.filter((part) => part !== 'body').join('.')
+            : ''
+          const msg = err.msg || err.message || JSON.stringify(err)
+          return field ? `${field}: ${msg}` : msg
+        }
+        return String(err)
+      })
+      .filter(Boolean)
+    return msgs.length > 0 ? msgs.join(' · ') : fallback
+  }
+  if (typeof detail === 'object') {
+    return detail.message || detail.detail || detail.error || JSON.stringify(detail)
+  }
+  return String(detail)
+}
+
 const DIET_OPTIONS = [
   { id: 'veg', label: 'Veg' },
   { id: 'eggetarian', label: 'Eggetarian' },
@@ -35,7 +60,7 @@ const DIET_OPTIONS = [
   { id: 'jain', label: 'Jain (No Onion/Garlic)' },
 ]
 
-const ALLERGY_CHIPS = ['gluten', 'dairy', 'peanut', 'soy', 'egg']
+const ALLERGY_CHIPS = ['gluten', 'dairy', 'peanut', 'soy', 'egg', 'fish']
 
 const APPLIANCE_OPTIONS = [
   { id: 'kettle', label: 'Electric Kettle' },
@@ -65,6 +90,7 @@ const INITIAL_INTAKE = {
   appliances: ['kettle', 'fridge'],
   max_cook_time_min: 15,
   weekly_budget_inr: 1800,
+  monthly_essentials_budget_inr: 300,
   channel_mode: 'hybrid',
   city: 'Bengaluru',
   address_id: null,
@@ -87,7 +113,10 @@ export default function App() {
   const [recipeResult, setRecipeResult] = useState(null)
   const [showRecipes, setShowRecipes] = useState(false)
   const [loading, setLoading] = useState(false)
+  const [rerollingId, setRerollingId] = useState(null)
+  const [excludedItems, setExcludedItems] = useState([])
   const [syncing, setSyncing] = useState(false)
+  const [includeEssentialsInSync, setIncludeEssentialsInSync] = useState(true)
   const [error, setError] = useState('')
   const [needsAuth, setNeedsAuth] = useState(false)
 
@@ -133,7 +162,7 @@ export default function App() {
         )
       }
       if (!res.ok) {
-        throw new Error(data.detail || 'Could not load saved addresses.')
+        throw new Error(formatApiError(data.detail, 'Could not load saved addresses.'))
       }
       const list = data.addresses || []
       setAddresses((prev) => (append ? [...prev, ...list] : list))
@@ -200,22 +229,100 @@ export default function App() {
     setCustomAllergy('')
   }
 
-  const runPlanner = async (overrideIntake = intake) => {
-    setLoading(true)
+  const fetchRecipeAllocation = async (planData, intakeData) => {
+    if (!planData || !planData.items?.length) {
+      setShowRecipes(false)
+      setRecipeResult(null)
+      return
+    }
+    try {
+      const combinedCart = [
+        ...planData.items,
+        ...(planData.monthly_essentials || []),
+      ]
+      const res = await fetch(`${API_BASE}/recipes/allocate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cart_items: combinedCart,
+          appliances: intakeData.appliances,
+          max_cook_time_min: intakeData.max_cook_time_min,
+          dietary_preference: intakeData.dietary_preference,
+          allergies: intakeData.allergies,
+          top_k: 4,
+        }),
+      })
+      const data = await parseJsonSafe(res)
+      if (res.ok) {
+        setRecipeResult(data)
+        setShowRecipes(true)
+      } else {
+        setShowRecipes(true)
+        setRecipeResult({
+          recipes: [],
+          weekly_burn_down_coverage_pct: 0,
+          notes: [formatApiError(data.detail, 'Could not load recipes for this cart.')],
+        })
+      }
+    } catch {
+      // Keep plan visible even if recipe preview fails
+    }
+  }
+
+  const runPlanner = async (overrideIntake = intake, customExcluded = excludedItems) => {
     setError('')
+    const h = Number(overrideIntake.height_cm)
+    const w = Number(overrideIntake.weight_kg)
+    const a = Number(overrideIntake.age)
+    const b = Number(overrideIntake.weekly_budget_inr)
+    if (!Number.isFinite(h) || h < 100 || h > 240) {
+      setError('Height must be between 100 cm and 240 cm.')
+      return
+    }
+    if (!Number.isFinite(w) || w < 30 || w > 220) {
+      setError('Weight must be between 30 kg and 220 kg.')
+      return
+    }
+    if (!Number.isFinite(a) || a < 15 || a > 90) {
+      setError('Age must be between 15 and 90 years.')
+      return
+    }
+    if (!Number.isFinite(b) || b <= 0 || b > 50000) {
+      setError('Weekly budget must be between ₹1 and ₹50,000.')
+      return
+    }
+    const eb =
+      overrideIntake.monthly_essentials_budget_inr === ''
+        ? 0
+        : Number(overrideIntake.monthly_essentials_budget_inr ?? 300)
+    if (!Number.isFinite(eb) || eb < 0 || eb > 5000) {
+      setError('Monthly essentials budget must be between ₹0 and ₹5,000.')
+      return
+    }
+
+    setLoading(true)
     setSyncResult(null)
     setRecipeResult(null)
+    const payload = {
+      ...overrideIntake,
+      height_cm: h,
+      weight_kg: w,
+      age: Math.round(a),
+      weekly_budget_inr: b,
+      monthly_essentials_budget_inr: eb,
+      excluded_item_ids: customExcluded.map((x) => x.item_id),
+    }
     try {
       const [targetsRes, planRes] = await Promise.all([
         fetch(`${API_BASE}/intake/targets`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(overrideIntake),
+          body: JSON.stringify(payload),
         }),
         fetch(`${API_BASE}/plan`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(overrideIntake),
+          body: JSON.stringify(payload),
         }),
       ])
       const [targetsJson, planJson] = await Promise.all([
@@ -225,16 +332,24 @@ export default function App() {
       if (planRes.status === 401 || planJson.needs_auth) {
         setNeedsAuth(true)
         throw new Error(
-          planJson.detail ||
-          'Swiggy sign-in required for live MCP mode. Click "Sign in with Swiggy" in the header.'
+          formatApiError(
+            planJson.detail,
+            'Swiggy sign-in required for live MCP mode. Click "Sign in with Swiggy" in the header.'
+          )
         )
       }
       if (!targetsRes.ok || !planRes.ok) {
-        throw new Error(planJson.detail || 'Failed to compute nutrition plan from backend API.')
+        throw new Error(
+          formatApiError(
+            planJson.detail ?? targetsJson.detail,
+            'Failed to compute nutrition plan from backend API.'
+          )
+        )
       }
       setNeedsAuth(false)
       setTargets(targetsJson)
       setPlan(planJson)
+      await fetchRecipeAllocation(planJson, payload)
     } catch (err) {
       setError(err.message || 'Unable to reach planner API.')
     } finally {
@@ -255,17 +370,68 @@ export default function App() {
     }
   }
 
+  const handleRerollItem = async (row) => {
+    if (!plan || rerollingId) return
+    const targetId = row.item.item_id
+    const nextExcluded = excludedItems.some((x) => x.item_id === targetId)
+      ? excludedItems
+      : [...excludedItems, { item_id: targetId, name: row.item.name }]
+    setRerollingId(targetId)
+    setError('')
+    setSyncResult(null)
+    setRecipeResult(null)
+    try {
+      const res = await fetch(`${API_BASE}/plan/reroll`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          plan,
+          target_item_id: targetId,
+          excluded_item_ids: nextExcluded.map((x) => x.item_id),
+        }),
+      })
+      const data = await parseJsonSafe(res)
+      if (res.status === 401 || data.needs_auth) {
+        setNeedsAuth(true)
+        throw new Error(formatApiError(data.detail, 'Swiggy sign-in required to reroll items.'))
+      }
+      if (!res.ok) {
+        throw new Error(formatApiError(data.detail, 'Failed to reroll item.'))
+      }
+      setExcludedItems(nextExcluded)
+      setPlan(data)
+      await fetchRecipeAllocation(data, data.intake || intake)
+    } catch (err) {
+      setError(err.message || 'Reroll error.')
+    } finally {
+      setRerollingId(null)
+    }
+  }
+
+  const handleRestoreExcluded = (itemId) => {
+    const next = excludedItems.filter((x) => x.item_id !== itemId)
+    setExcludedItems(next)
+    if (plan) {
+      runPlanner(intake, next)
+    }
+  }
+
   const handleSyncCart = async () => {
     if (!plan) return
     setSyncing(true)
     setError('')
     try {
+      const essentialsToSync =
+        includeEssentialsInSync && plan.monthly_essentials?.length
+          ? plan.monthly_essentials
+          : []
+      const syncRows = [...plan.items, ...essentialsToSync]
       const res = await fetch(`${API_BASE}/cart/sync`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           plan_id: plan.plan_id,
-          items: plan.items.map((p) => ({
+          items: syncRows.map((p) => ({
             item_id: p.item.item_id,
             name: p.item.name,
             channel: p.item.channel,
@@ -280,6 +446,10 @@ export default function App() {
           })),
           verify_checkout: true,
           weekly_budget_inr: plan.targets?.weekly_budget_inr ?? null,
+          monthly_essentials_budget_inr:
+            essentialsToSync.length > 0
+              ? (plan.monthly_essentials_budget_inr ?? intake.monthly_essentials_budget_inr ?? 0)
+              : 0,
           address_id: intake.address_id,
           latitude: intake.latitude,
           longitude: intake.longitude,
@@ -288,9 +458,9 @@ export default function App() {
       const syncData = await parseJsonSafe(res)
       if (res.status === 401 || syncData.needs_auth) {
         setNeedsAuth(true)
-        throw new Error(syncData.detail || 'Swiggy sign-in required to verify cart.')
+        throw new Error(formatApiError(syncData.detail, 'Swiggy sign-in required to verify cart.'))
       }
-      if (!res.ok) throw new Error(syncData.detail || 'Cart sync failed.')
+      if (!res.ok) throw new Error(formatApiError(syncData.detail, 'Cart sync failed.'))
       setSyncResult(syncData)
     } catch (err) {
       setError(err.message || 'Cart sync error.')
@@ -308,7 +478,7 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          cart_items: plan.items,
+          cart_items: [...plan.items, ...(plan.monthly_essentials || [])],
           appliances: intake.appliances,
           max_cook_time_min: intake.max_cook_time_min,
           dietary_preference: intake.dietary_preference,
@@ -317,7 +487,9 @@ export default function App() {
         }),
       })
       const data = await parseJsonSafe(res)
-      if (!res.ok) throw new Error(data.detail || 'Recipe allocation request failed.')
+      if (!res.ok) {
+        throw new Error(formatApiError(data.detail, 'Recipe allocation request failed.'))
+      }
       setRecipeResult(data)
     } catch (err) {
       setError(err.message || 'Failed to load recipe allocation.')
@@ -403,9 +575,15 @@ export default function App() {
                   id="height_cm"
                   name="height_cm"
                   type="number"
+                  min={100}
+                  max={240}
+                  step="any"
                   value={intake.height_cm}
                   onChange={(e) =>
-                    setIntake({ ...intake, height_cm: Number(e.target.value) })
+                    setIntake({
+                      ...intake,
+                      height_cm: e.target.value === '' ? '' : Number(e.target.value),
+                    })
                   }
                   className="mt-1 w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm"
                 />
@@ -416,9 +594,15 @@ export default function App() {
                   id="weight_kg"
                   name="weight_kg"
                   type="number"
+                  min={30}
+                  max={220}
+                  step="any"
                   value={intake.weight_kg}
                   onChange={(e) =>
-                    setIntake({ ...intake, weight_kg: Number(e.target.value) })
+                    setIntake({
+                      ...intake,
+                      weight_kg: e.target.value === '' ? '' : Number(e.target.value),
+                    })
                   }
                   className="mt-1 w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm"
                 />
@@ -429,9 +613,14 @@ export default function App() {
                   id="age"
                   name="age"
                   type="number"
+                  min={15}
+                  max={90}
                   value={intake.age}
                   onChange={(e) =>
-                    setIntake({ ...intake, age: Number(e.target.value) })
+                    setIntake({
+                      ...intake,
+                      age: e.target.value === '' ? '' : Number(e.target.value),
+                    })
                   }
                   className="mt-1 w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm"
                 />
@@ -582,8 +771,8 @@ export default function App() {
               </div>
             </div>
 
-            {/* Cooking time & Budget */}
-            <div className="grid grid-cols-2 gap-3">
+            {/* Cooking time & Budgets */}
+            <div className="grid gap-3 sm:grid-cols-3">
               <label htmlFor="max_cook_time_min" className="text-xs font-medium text-stone-600">
                 Max Cook Time ({intake.max_cook_time_min} min/day)
                 <input
@@ -604,21 +793,46 @@ export default function App() {
                 />
               </label>
               <label htmlFor="weekly_budget_inr" className="text-xs font-medium text-stone-600">
-                Weekly Budget (INR)
+                Weekly Food Budget (₹)
                 <input
                   id="weekly_budget_inr"
                   name="weekly_budget_inr"
                   type="number"
                   min={200}
-                  step={50}
+                  max={50000}
+                  step="any"
                   value={intake.weekly_budget_inr}
                   onChange={(e) =>
                     setIntake({
                       ...intake,
-                      weekly_budget_inr: Number(e.target.value),
+                      weekly_budget_inr: e.target.value === '' ? '' : Number(e.target.value),
                     })
                   }
                   className="mt-1 w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm font-semibold"
+                />
+              </label>
+              <label
+                htmlFor="monthly_essentials_budget_inr"
+                className="text-xs font-medium text-stone-600"
+                title="Separate 1-month budget for salt, butter, oil, or ghee (never eats your weekly protein budget)"
+              >
+                Monthly Essentials (₹ / mo)
+                <input
+                  id="monthly_essentials_budget_inr"
+                  name="monthly_essentials_budget_inr"
+                  type="number"
+                  min={0}
+                  max={5000}
+                  step="any"
+                  value={intake.monthly_essentials_budget_inr}
+                  onChange={(e) =>
+                    setIntake({
+                      ...intake,
+                      monthly_essentials_budget_inr:
+                        e.target.value === '' ? '' : Number(e.target.value),
+                    })
+                  }
+                  className="mt-1 w-full rounded-lg border border-emerald-300 bg-emerald-50/40 px-2.5 py-1.5 text-sm font-semibold"
                 />
               </label>
             </div>
@@ -852,11 +1066,172 @@ export default function App() {
                 </div>
               </div>
 
+              {plan.reroll_message && (
+                <div className="rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2.5 text-xs text-sky-900">
+                  {plan.reroll_message}
+                </div>
+              )}
+
+              {excludedItems.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-stone-200 bg-white px-3.5 py-2 text-xs">
+                  <span className="font-medium text-stone-500">Disliked / Excluded:</span>
+                  {excludedItems.map((ex) => (
+                    <button
+                      key={ex.item_id}
+                      type="button"
+                      onClick={() => handleRestoreExcluded(ex.item_id)}
+                      className="rounded-full border border-stone-200 bg-stone-100 px-2.5 py-0.5 text-[11px] text-stone-700 hover:bg-stone-200"
+                      title="Click to restore this item and re-plan"
+                    >
+                      {ex.name} ×
+                    </button>
+                  ))}
+                </div>
+              )}
+
               {plan.warnings.length > 0 && (
                 <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
                   {plan.warnings.map((w, i) => (
                     <div key={i}>• {w}</div>
                   ))}
+                </div>
+              )}
+
+              {/* Weekly Meal Recipes (Auto-shown & matched to utensils + cook time) */}
+              {showRecipes && recipeResult && (
+                <div className="rounded-2xl border border-purple-200 bg-white p-5 shadow-sm">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <ChefHat className="h-4 w-4 text-purple-600" />
+                      <h3 className="text-sm font-semibold text-stone-900">
+                        Cookable Recipes ({recipeResult.recipes.length} matched to your utensils & {plan.intake.max_cook_time_min}m cap)
+                      </h3>
+                    </div>
+                    <span className="rounded-full bg-purple-50 px-2.5 py-0.5 text-xs font-medium text-purple-700">
+                      Burn-down Coverage: {recipeResult.weekly_burn_down_coverage_pct}%
+                    </span>
+                  </div>
+                  {recipeResult.recipes.length === 0 ? (
+                    <div className="rounded-xl border border-stone-200 bg-stone-50 p-3 text-xs text-stone-600">
+                      {(recipeResult.notes && recipeResult.notes.length > 0)
+                        ? recipeResult.notes.join(' ')
+                        : 'No starter recipes matched your selected appliances and cook time.'}
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {recipeResult.recipes.map((rec) => (
+                        <div
+                          key={rec.recipe_id}
+                          className="rounded-xl border border-stone-100 bg-stone-50 p-3"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-sm font-semibold text-stone-800">
+                              {rec.name}
+                            </span>
+                            <span className="text-xs font-semibold text-emerald-700">
+                              Score {rec.resource_allocation_score}
+                            </span>
+                          </div>
+                          <div className="mt-1 flex flex-wrap gap-3 text-xs text-stone-500">
+                            <span>{rec.prep_time_min} min</span>
+                            <span>{rec.estimated_protein_g}g protein</span>
+                            <span>{rec.cart_overlap_pct}% cart overlap</span>
+                            <span>{rec.protein_per_rupee}g/₹</span>
+                          </div>
+                          {(rec.matched_cart_ingredients?.length > 0 || rec.missing_ingredients?.length > 0) && (
+                            <div className="mt-1.5 flex flex-wrap gap-1.5 text-[10px]">
+                              {rec.matched_cart_ingredients?.map((ing) => (
+                                <span
+                                  key={`m-${ing}`}
+                                  className="rounded bg-emerald-50 px-1.5 py-0.5 font-medium text-emerald-700"
+                                >
+                                  ✓ {ing}
+                                </span>
+                              ))}
+                              {rec.missing_ingredients?.map((ing) => (
+                                <span
+                                  key={`miss-${ing}`}
+                                  className="rounded bg-amber-50 px-1.5 py-0.5 text-amber-700"
+                                >
+                                  + {ing}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                          <p className="mt-1.5 text-xs text-stone-600">
+                            {rec.instructions_summary}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Separate 1-Month Cooking Essentials Section */}
+              {plan.monthly_essentials?.length > 0 && (
+                <div className="rounded-2xl border border-emerald-200 bg-white p-5 shadow-sm">
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-stone-900">
+                        1-Month Cooking Essentials ({plan.monthly_essentials.length} items)
+                      </h3>
+                      <p className="text-[11px] text-stone-500">
+                        Priced on its own monthly budget so it lasts ~1 month without reducing weekly protein.
+                      </p>
+                    </div>
+                    <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-700">
+                      ₹{Number(plan.monthly_essentials_cost_inr || 0).toFixed(0)} / ₹
+                      {Number(plan.monthly_essentials_budget_inr || 0).toFixed(0)} monthly budget
+                    </span>
+                  </div>
+                  <div className="divide-y divide-stone-100">
+                    {plan.monthly_essentials.map((row) => (
+                      <div
+                        key={`ess:${row.item.item_id}`}
+                        className="flex flex-wrap items-center justify-between gap-3 py-2.5"
+                      >
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-emerald-700">
+                              1-mo pantry
+                            </span>
+                            <span className="text-sm font-medium text-stone-900">
+                              {row.item.name}
+                            </span>
+                            <span className="text-xs text-stone-400">× {row.quantity}</span>
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap gap-3 text-[11px] text-stone-500">
+                            {row.item.brand_or_restaurant && (
+                              <span className="font-medium text-stone-600">
+                                {row.item.brand_or_restaurant}
+                              </span>
+                            )}
+                            <span>{row.item.pack_or_portion}</span>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-3 text-right">
+                          <div className="text-sm font-semibold">
+                            ₹{row.line_total_inr.toFixed(0)}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleRerollItem(row)}
+                            disabled={rerollingId !== null || loading}
+                            title="Swap this 1-month cooking essential"
+                            className="inline-flex items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-stone-700 hover:border-emerald-400 hover:bg-emerald-50 hover:text-emerald-700 disabled:opacity-50"
+                          >
+                            <RefreshCw
+                              className={`h-3 w-3 ${
+                                rerollingId === row.item.item_id ? 'animate-spin' : ''
+                              }`}
+                            />
+                            {rerollingId === row.item.item_id ? 'Rerolling...' : 'Reroll'}
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
 
@@ -869,7 +1244,18 @@ export default function App() {
                       Optimized Weekly Cart ({plan.items.length} items)
                     </h3>
                   </div>
-                  <div className="flex flex-wrap gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {plan.monthly_essentials?.length > 0 && (
+                      <label className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1 text-[11px] text-stone-700">
+                        <input
+                          type="checkbox"
+                          checked={includeEssentialsInSync}
+                          onChange={(e) => setIncludeEssentialsInSync(e.target.checked)}
+                          className="rounded border-stone-300 accent-emerald-600"
+                        />
+                        Include 1-mo essentials
+                      </label>
+                    )}
                     <button
                       type="button"
                       onClick={() => runPlanner({ ...intake, force_refresh: true })}
@@ -986,63 +1372,34 @@ export default function App() {
                           )}
                         </div>
                       </div>
-                      <div className="text-right">
-                        <div className="text-sm font-semibold">
-                          ₹{row.line_total_inr.toFixed(0)}
+                      <div className="flex items-center gap-3 text-right">
+                        <div>
+                          <div className="text-sm font-semibold">
+                            ₹{row.line_total_inr.toFixed(0)}
+                          </div>
+                          <div className="text-[11px] text-stone-400">
+                            ₹{row.item.price_inr.toFixed(0)} / unit
+                          </div>
                         </div>
-                        <div className="text-[11px] text-stone-400">
-                          ₹{row.item.price_inr.toFixed(0)} / unit
-                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleRerollItem(row)}
+                          disabled={rerollingId !== null || loading}
+                          title="Dislike & reroll this item within its same protein/food line"
+                          className="inline-flex items-center gap-1 rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-stone-700 hover:border-orange-300 hover:bg-orange-50 hover:text-orange-700 disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`h-3 w-3 ${
+                              rerollingId === row.item.item_id ? 'animate-spin' : ''
+                            }`}
+                          />
+                          {rerollingId === row.item.item_id ? 'Rerolling...' : 'Reroll'}
+                        </button>
                       </div>
                     </div>
                   ))}
                 </div>
               </div>
-
-              {/* Future Scope Recipe Allocation Preview */}
-              {showRecipes && recipeResult && (
-                <div className="rounded-2xl border border-stone-200 bg-white p-5 shadow-sm">
-                  <div className="mb-3 flex items-center justify-between">
-                    <h3 className="text-sm font-semibold text-stone-900">
-                      Future Scope · Cart-to-Recipe Allocation
-                    </h3>
-                    <span className="rounded-full bg-purple-50 px-2.5 py-0.5 text-xs font-medium text-purple-700">
-                      Burn-down Coverage: {recipeResult.weekly_burn_down_coverage_pct}%
-                    </span>
-                  </div>
-                  <div className="space-y-3">
-                    {recipeResult.recipes.map((rec) => (
-                      <div
-                        key={rec.recipe_id}
-                        className="rounded-xl border border-stone-100 bg-stone-50 p-3"
-                      >
-                        <div className="flex items-center justify-between">
-                          <span className="text-sm font-semibold text-stone-800">
-                            {rec.name}
-                          </span>
-                          <span className="text-xs font-semibold text-emerald-700">
-                            Score {rec.resource_allocation_score}
-                          </span>
-                        </div>
-                        <div className="mt-1 flex flex-wrap gap-3 text-xs text-stone-500">
-                          <span>{rec.prep_time_min} min</span>
-                          <span>{rec.estimated_protein_g}g protein</span>
-                          <span>{rec.cart_overlap_pct}% cart overlap</span>
-                          <span>{rec.protein_per_rupee}g/₹</span>
-                          {rec.missing_ingredients?.length > 0 && (
-                            <span className="rounded bg-amber-50 px-1.5 py-0.5 text-[11px] text-amber-800">
-                              Missing: {rec.missing_ingredients.join(', ')}
-                            </span>
-                          )}
-                        </div>
-                        <p className="mt-1.5 text-xs text-stone-600">
-                          {rec.instructions_summary}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
             </>
           )}
         </section>
