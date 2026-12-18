@@ -71,6 +71,13 @@ def compute_macro_targets(intake: StudentIntake) -> MacroTargets:
 
     budget_min = round(intake.weekly_budget_inr * 0.90, 2)
     budget_max = round(intake.weekly_budget_inr * 1.10, 2)
+    bmi_rounded = round(bmi, 1)
+    underweight_warning: str | None = None
+    if bmi < 18.5 and intake.goal == "fat_loss":
+        underweight_warning = (
+            f"Your BMI is {bmi_rounded:.1f} (underweight range < 18.5), so Fat Loss is not recommended. "
+            "Consider switching your goal to Maintenance or Muscle Gain."
+        )
 
     return MacroTargets(
         bmr_kcal=round(bmr, 1),
@@ -86,7 +93,67 @@ def compute_macro_targets(intake: StudentIntake) -> MacroTargets:
         weekly_budget_inr=round(intake.weekly_budget_inr, 2),
         budget_min_inr=budget_min,
         budget_max_inr=budget_max,
+        bmi=bmi_rounded,
+        underweight_fat_loss_warning=underweight_warning,
     )
+
+
+def evaluate_macro_status(
+    *,
+    targets: MacroTargets,
+    total_protein_g: float,
+    total_calories_kcal: float,
+    total_cost_inr: float,
+    channel_mode: str,
+    eligible_count: int,
+) -> dict[str, Any]:
+    """Produce an honest breakdown of protein & calorie attainment separate from budget compliance."""
+    protein_pct = round((total_protein_g / max(1.0, targets.weekly_protein_g)) * 100.0, 1)
+    cal_pct = round((total_calories_kcal / max(1.0, targets.weekly_calories_kcal)) * 100.0, 1)
+    protein_met = protein_pct >= 90.0
+    calories_met = cal_pct >= 88.0
+
+    if protein_pct > 108.0:
+        protein_status = "above_target"
+    elif protein_met:
+        protein_status = "on_target"
+    else:
+        protein_status = "below_target"
+
+    calorie_gap_reason: str | None = None
+    if not calories_met:
+        daily_budget = targets.weekly_budget_inr / 7.0
+        if eligible_count == 0:
+            calorie_gap_reason = (
+                "No catalog items satisfied all dietary, allergy, and appliance filters."
+            )
+        elif channel_mode == "food_only":
+            calorie_gap_reason = (
+                f"Prepared Swiggy Food meals average higher cost per kcal within ₹{targets.weekly_budget_inr:.0f}/wk "
+                f"(~₹{daily_budget:.0f}/day) — switch to Hybrid or Instamart for higher calorie coverage."
+            )
+        elif total_cost_inr >= targets.budget_min_inr * 0.90 and daily_budget < 220.0:
+            calorie_gap_reason = (
+                f"Tight weekly budget (~₹{daily_budget:.0f}/day) limits remaining calories after hitting "
+                f"{protein_pct}% protein — this is a budget/pricing limit, not a plan failure."
+            )
+        elif eligible_count <= 3:
+            calorie_gap_reason = (
+                "Strict dietary, allergy, or appliance limits narrowed eligible calorie-dense staples."
+            )
+        else:
+            calorie_gap_reason = (
+                f"Current catalog prices limit total calories to {cal_pct}% inside ₹{targets.weekly_budget_inr:.0f}/wk "
+                "once protein targets are prioritized."
+            )
+
+    return {
+        "protein_met": protein_met,
+        "calories_met": calories_met,
+        "protein_status": protein_status,
+        "calorie_status": "on_target" if calories_met else "below_target",
+        "calorie_gap_reason": calorie_gap_reason,
+    }
 
 
 def parse_pack_or_portion(text: str, description: str = "") -> ParsedPackInfo:

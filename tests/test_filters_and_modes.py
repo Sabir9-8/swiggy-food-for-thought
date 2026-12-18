@@ -82,15 +82,33 @@ def test_gluten_and_allergy_exclusion(seeded_db: Path) -> None:
 
 
 def test_appliance_fridge_and_cook_time_filters(seeded_db: Path) -> None:
+    from app.models import CandidateItem
+
     gateway = SwiggyMCPGateway(db_path=seeded_db, use_mock=True)
-    all_items = asyncio.run(gateway.fetch_candidates("instamart_only"))
+    all_items = asyncio.run(gateway.fetch_candidates("hybrid"))
+
+    # Add a prepared Food meal requiring 20 min prep/reheat to verify cooked-meal cook-time limit
+    slow_food = CandidateItem(
+        item_id="FD_SLOW_THALI",
+        name="Slow-Heated Dal Meal",
+        channel="food",
+        category="food_thali",
+        pack_or_portion="1 meal",
+        price_inr=180.0,
+        diet_classification="veg",
+        allergens=[],
+        prep_time_min=20,
+        appliance_options=[],
+        requires_fridge=False,
+    )
 
     # Kettle-only without fridge and max 10 min cook time:
-    # Should include kettle items <=10 min without fridge requirement, exclude paneer (requires fridge + pan) and chicken
+    # Raw grocery SKUs (oats, soya, moong dal, 6-egg pack) survive when kettle-compatible;
+    # fridge/pan items (paneer, chicken) and >10m prepared Food meals are excluded.
     kettle_only = filter_candidates(
-        all_items,
+        [*all_items, slow_food],
         _base_intake(
-            channel_mode="instamart_only",
+            channel_mode="hybrid",
             dietary_preference="non_veg",
             appliances=["kettle"],
             max_cook_time_min=10,
@@ -100,9 +118,10 @@ def test_appliance_fridge_and_cook_time_filters(seeded_db: Path) -> None:
     assert "IM_OATS_500" in ids
     assert "IM_SOYA_200" in ids
     assert "IM_EGGS_6" in ids
+    assert "IM_MOONG_500" in ids    # raw grocery lentil SKU survives despite SKU prep_time 18 > 10
     assert "IM_PANEER_200" not in ids  # needs fridge + pan/microwave
-    assert "IM_MOONG_500" not in ids   # prep_time 18 > 10
-    assert "IM_CHICKEN_500" not in ids # prep_time 18 > 10 and needs pan/microwave + fridge
+    assert "IM_CHICKEN_500" not in ids # needs fridge + pan/microwave
+    assert "FD_SLOW_THALI" not in ids  # cooked Food meal prep_time 20 > 10 excluded
 
 
 def test_three_channel_modes_and_api_end_to_end(seeded_db: Path, monkeypatch) -> None:
@@ -446,13 +465,26 @@ def test_cooking_essentials_and_cook_time_filtering(seeded_db: Path) -> None:
     assert bool(ess_ids & {"IM_OIL_500", "IM_BUTTER_100"})
     assert 0 < plan.monthly_essentials_cost_inr <= cook_intake.monthly_essentials_budget_inr
 
-    # Tight cook time (8 min) must exclude 18-min chicken/fish and 10-min soya/paneer
+    # Tight cook time (8 min) does NOT reject raw Instamart groceries, while recipe ranking enforces <= 8 min
+    from app.models import RecipeAllocationRequest
+    from app.recipes import allocate_recipes
+
     fast_intake = cook_intake.model_copy(update={"max_cook_time_min": 8})
     fast_plan = optimize_cart(fast_intake, candidates, targets, mcp_mode="mock")
-    assert all(p.item.prep_time_min <= 8 for p in fast_plan.items)
-    fast_ids = {p.item.item_id for p in fast_plan.items}
-    assert "IM_CHICKEN_500" not in fast_ids
-    assert "IM_FISH_500" not in fast_ids
+    assert fast_plan.within_budget_tolerance is True
+    assert len(fast_plan.items) >= 3
+
+    rec_resp = allocate_recipes(
+        RecipeAllocationRequest(
+            cart_items=fast_plan.items,
+            appliances=fast_intake.appliances,
+            max_cook_time_min=8,
+            dietary_preference=fast_intake.dietary_preference,
+            allergies=fast_intake.allergies,
+        ),
+        db_path=seeded_db,
+    )
+    assert all(r.prep_time_min <= 8 for r in rec_resp.recipes)
 
 
 def test_reroll_item_stays_strictly_in_chicken_egg_fish_line(

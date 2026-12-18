@@ -529,6 +529,8 @@ async def create_nutrition_plan(intake: StudentIntake):
             latitude=intake.latitude,
             longitude=intake.longitude,
             dietary_preference=intake.dietary_preference,
+            allergies=intake.allergies,
+            appliances=intake.appliances,
             force_refresh=intake.force_refresh,
         )
     except OAuthError as exc:
@@ -563,6 +565,8 @@ async def reroll_plan_item(request: RerollItemRequest):
             latitude=intake.latitude,
             longitude=intake.longitude,
             dietary_preference=intake.dietary_preference,
+            allergies=intake.allergies,
+            appliances=intake.appliances,
             force_refresh=False,
         )
     except OAuthError as exc:
@@ -593,8 +597,14 @@ async def reroll_plan_item(request: RerollItemRequest):
                 if item_reroll_group(c) == target_group
             ]
             if not existing_group:
-                # Fetch targeted live egg/fish alternatives only when cached chicken pool is exhausted
-                for live_q in ("eggs", "fish"):
+                # Fetch targeted live egg/fish alternatives only when permitted by diet & allergies
+                reroll_queries = [
+                    q
+                    for q in ("eggs", "fish")
+                    if not (q == "eggs" and ("egg" in intake.allergies or intake.dietary_preference not in {"eggetarian", "non_veg"}))
+                    and not (q == "fish" and ("fish" in intake.allergies or intake.dietary_preference != "non_veg"))
+                ]
+                for live_q in reroll_queries:
                     try:
                         extra = await gateway.instamart.search_catalog(
                             query=live_q,
@@ -631,6 +641,8 @@ async def create_monthly_essentials_plan(request: MonthlyEssentialsRequest):
             latitude=request.latitude,
             longitude=request.longitude,
             dietary_preference=request.dietary_preference,
+            allergies=request.allergies,
+            appliances=request.appliances,
             force_refresh=request.force_refresh,
         )
     except OAuthError as exc:
@@ -661,6 +673,8 @@ async def reroll_monthly_essentials_item(request: RerollEssentialsRequest):
             latitude=req.latitude,
             longitude=req.longitude,
             dietary_preference=req.dietary_preference,
+            allergies=req.allergies,
+            appliances=req.appliances,
             force_refresh=False,
         )
     except OAuthError as exc:

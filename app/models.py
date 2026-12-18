@@ -22,6 +22,7 @@ ItemChannel = Literal["instamart", "food"]
 DietClassification = Literal["jain", "veg", "eggetarian", "non_veg"]
 EssentialsScope = Literal["cooking_basics", "pantry_staples"]
 SyncSourcePlan = Literal["weekly", "monthly"]
+BudgetStatus = Literal["in_band", "below_band", "above_band"]
 
 
 class StudentIntake(BaseModel):
@@ -100,6 +101,8 @@ class MacroTargets(BaseModel):
     weekly_budget_inr: float
     budget_min_inr: float
     budget_max_inr: float
+    bmi: float | None = None
+    underweight_fat_loss_warning: str | None = None
 
 
 class ParsedPackInfo(BaseModel):
@@ -195,6 +198,8 @@ class CartPlan(BaseModel):
     budget_min_inr: float
     budget_max_inr: float
     within_budget_tolerance: bool
+    budget_status: BudgetStatus = "in_band"
+    below_band_after_rebalance: bool = False
     budget_delta_pct: float
     total_protein_g: float
     total_calories_kcal: float
@@ -202,6 +207,7 @@ class CartPlan(BaseModel):
     total_fat_g: float
     protein_attainment_pct: float
     calorie_attainment_pct: float
+    macro_status: dict[str, Any] = Field(default_factory=dict)
     monthly_essentials: list[PlannedCartItem] = Field(
         default_factory=list,
         description="Separate 1-month cooking essentials (salt, butter/oil/ghee) budgeted apart from the weekly protein & meal cart.",

@@ -6,6 +6,7 @@ from typing import Iterable
 
 from app.models import (
     Appliance,
+    BudgetStatus,
     CandidateItem,
     CartPlan,
     DietClassification,
@@ -15,6 +16,7 @@ from app.models import (
     PlannedCartItem,
     StudentIntake,
 )
+from app.nutrition import evaluate_macro_status
 
 
 ALLOWED_DIETS: dict[str, set[DietClassification]] = {
@@ -40,10 +42,103 @@ def is_diet_compatible(
     return item_diet in ALLOWED_DIETS.get(preference, {"jain", "veg"})
 
 
-def is_allergy_safe(item_allergens: Iterable[str], user_allergies: Iterable[str]) -> bool:
+_HIDDEN_ALLERGEN_PATTERNS: dict[str, tuple[str, ...]] = {
+    "gluten": (
+        "wheat",
+        "atta",
+        "maida",
+        "roti",
+        "naan",
+        "paratha",
+        "chapati",
+        "kulcha",
+        "bread",
+        "pasta",
+        "noodle",
+        "biscuit",
+        "sooji",
+        "rava",
+        "semolina",
+        "dalia",
+        "barley",
+        "rye",
+        "seitan",
+        "gluten",
+    ),
+    "dairy": (
+        "milk",
+        "paneer",
+        "butter",
+        "ghee",
+        "curd",
+        "dahi",
+        "yogurt",
+        "yoghurt",
+        "cheese",
+        "whey",
+        "cream",
+        "malai",
+        "khoya",
+        "lassi",
+        "buttermilk",
+        "casein",
+        "dairy",
+    ),
+    "peanut": ("peanut", "moongphali", "groundnut"),
+    "soy": ("soy", "soya", "tofu", "edamame", "tempeh"),
+    "egg": ("egg", "eggs", "omelette", "omelet", "bhurji", "anda", "mayo", "mayonnaise"),
+    "fish": ("fish", "rohu", "basa", "salmon", "tuna", "prawn", "shrimp"),
+}
+
+
+def _scrub_safe_claims(text: str) -> str:
+    cleaned = text.lower()
+    for safe_phrase in (
+        "gluten-free",
+        "gluten free",
+        "dairy-free",
+        "dairy free",
+        "lactose-free",
+        "lactose free",
+        "eggless",
+        "peanut butter",
+        "almond butter",
+        "cashew butter",
+        "nut butter",
+        "cocoa butter",
+        "coconut milk",
+        "soy milk",
+        "soya milk",
+        "almond milk",
+        "oat milk",
+        "buttermilk",
+        "butterscotch",
+    ):
+        cleaned = cleaned.replace(safe_phrase, " ")
+    return cleaned
+
+
+def is_allergy_safe(
+    item_allergens: Iterable[str],
+    user_allergies: Iterable[str],
+    item_text: str = "",
+) -> bool:
     item_set = {a.strip().lower() for a in item_allergens if a.strip()}
     user_set = {a.strip().lower() for a in user_allergies if a.strip()}
-    return len(item_set & user_set) == 0
+    if item_set & user_set:
+        return False
+    if not item_text or not user_set:
+        return True
+    scrubbed = _scrub_safe_claims(item_text)
+    for allergen in user_set:
+        patterns = _HIDDEN_ALLERGEN_PATTERNS.get(allergen)
+        if patterns:
+            for pat in patterns:
+                if re.search(rf"\b{re.escape(pat)}\b", scrubbed):
+                    return False
+        elif re.search(rf"\b{re.escape(allergen)}\b", scrubbed):
+            return False
+    return True
 
 
 def is_appliance_compatible(
@@ -62,7 +157,12 @@ def is_appliance_compatible(
 def filter_candidates(
     candidates: list[CandidateItem], intake: StudentIntake
 ) -> list[CandidateItem]:
-    """Apply channel mode, diet, allergy, cooking time, appliance, and disliked-item constraints."""
+    """
+    Apply channel mode, diet, allergy (including hidden gluten/dairy rules),
+    appliance/fridge checks, and cooked-meal prep-time limits.
+    Raw grocery SKUs (channel == 'instamart') are NOT rejected solely for SKU prep_time_min;
+    cook time applies to prepared Food meals and recipe ranking.
+    """
     excluded = {eid.strip() for eid in intake.excluded_item_ids if eid.strip()}
     eligible: list[CandidateItem] = []
     for item in candidates:
@@ -74,9 +174,13 @@ def filter_candidates(
             continue
         if not is_diet_compatible(item.diet_classification, intake.dietary_preference):
             continue
-        if not is_allergy_safe(item.allergens, intake.allergies):
+        if not is_allergy_safe(
+            item.allergens,
+            intake.allergies,
+            item_text=f"{item.name} {item.category} {item.description}",
+        ):
             continue
-        if item.prep_time_min > intake.max_cook_time_min:
+        if item.channel == "food" and item.prep_time_min > intake.max_cook_time_min:
             continue
         if not is_appliance_compatible(
             item.appliance_options, item.requires_fridge, intake.appliances
@@ -303,19 +407,32 @@ def _marginal_score(
         mild_over = (projected_protein - protein_target * 1.05) / protein_target
         severe_over = max(0.0, projected_protein - protein_target * 1.08) / protein_target
         over_protein_penalty = mild_over * 2.4 + severe_over * 5.0
+        if calories < protein * 15.0:
+            # Strongly deter piling on lean dairy/protein snacks once weekly protein exceeds 105%
+            over_protein_penalty = max(over_protein_penalty * 3.0, 2.5 if projected_protein > protein_target * 1.08 else 1.0)
+        elif current_calories < calorie_target * 0.92 and calories >= protein * 18.0:
+            # When calories are still needed, avoid letting excess-protein penalty crush high-kcal staples (oats/quinoa/poha)
+            over_protein_penalty *= 0.45
 
-    # 2. Calorie & balanced carb/meal utility (drives remaining budget into real meals/staples)
+    # 2. Calorie & balanced carb/meal utility (aligned with protein & calorie needs)
     cal_need = max(0.0, calorie_target - current_calories)
     calorie_utility = (min(calories, cal_need) / calorie_target) * 1.35
 
     over_cal_penalty = 0.0
     if projected_calories > calorie_target * 1.12 and calories > 0:
-        over_cal_penalty = ((projected_calories - calorie_target * 1.12) / calorie_target) * 1.1
+        over_cal_penalty = ((projected_calories - calorie_target * 1.12) / calorie_target) * 1.5
 
     carb_balance_bonus = 0.0
-    if _is_carb_or_meal_staple(item):
-        if current_protein >= protein_target * 0.75 or carbs > protein:
-            carb_balance_bonus = 0.14 if item.channel == "food" else 0.10
+    if (
+        _is_carb_or_meal_staple(item)
+        and current_protein >= protein_target * 0.78
+        and cal_need > 0
+        and projected_calories <= calorie_target * 1.12
+    ):
+        carb_balance_bonus = min(
+            0.16 if item.channel == "food" else 0.14,
+            calorie_utility * 0.35,
+        )
 
     positive_utility = max(0.015, protein_utility + calorie_utility + carb_balance_bonus)
     damped_utility = positive_utility / (1.0 + over_protein_penalty + over_cal_penalty)
@@ -472,17 +589,27 @@ def optimize_cart(
                 key = it.restaurant_id or it.brand_or_restaurant or "default"
                 by_rest.setdefault(key, []).append(it)
             if len(by_rest) > 1:
-                def _rest_score(key: str) -> tuple[int, float, int, float]:
+                def _rest_score(key: str) -> tuple[int, int, float, int, float]:
                     items_r = by_rest[key]
                     max_cap = sum(x.price_inr * x.max_weekly_units for x in items_r)
                     can_reach_floor = 1 if (intake.channel_mode != "food_only" or max_cap >= budget_min) else 0
+                    hybrid_affordable = 1 if (
+                        intake.channel_mode != "hybrid"
+                        or any(x.price_inr <= budget_max * 0.55 for x in items_r)
+                    ) else 0
                     total_protein_cap = sum(
                         _item_macros(x)[0] * x.max_weekly_units for x in items_r
                     )
                     efficiency = sum(
                         _item_macros(x)[0] / max(1.0, x.price_inr) for x in items_r
                     )
-                    return (can_reach_floor, min(total_protein_cap, targets.weekly_protein_g), len(items_r), efficiency)
+                    return (
+                        hybrid_affordable,
+                        can_reach_floor,
+                        min(total_protein_cap, targets.weekly_protein_g),
+                        len(items_r),
+                        efficiency,
+                    )
 
                 best_rest = max(by_rest, key=_rest_score)
                 eligible = [
@@ -492,9 +619,20 @@ def optimize_cart(
                     or (it.restaurant_id or it.brand_or_restaurant or "default") == best_rest
                 ]
 
+    if targets.underweight_fat_loss_warning:
+        warnings.append(targets.underweight_fat_loss_warning)
+
     if not eligible:
         warnings.append(
-            "No catalog items matched all dietary, allergy, appliance, and cooking-time constraints."
+            "No catalog items matched all dietary, allergy, and appliance constraints."
+        )
+        macro_status = evaluate_macro_status(
+            targets=targets,
+            total_protein_g=0.0,
+            total_calories_kcal=0.0,
+            total_cost_inr=0.0,
+            channel_mode=intake.channel_mode,
+            eligible_count=0,
         )
         return CartPlan(
             plan_id=f"plan_{uuid.uuid4().hex[:10]}",
@@ -509,6 +647,8 @@ def optimize_cart(
             budget_min_inr=budget_min,
             budget_max_inr=budget_max,
             within_budget_tolerance=False,
+            budget_status="below_band",
+            below_band_after_rebalance=False,
             budget_delta_pct=-100.0,
             total_protein_g=0.0,
             total_calories_kcal=0.0,
@@ -516,6 +656,7 @@ def optimize_cart(
             total_fat_g=0.0,
             protein_attainment_pct=0.0,
             calorie_attainment_pct=0.0,
+            macro_status=macro_status,
             monthly_essentials=[],
             monthly_essentials_cost_inr=0.0,
             monthly_essentials_budget_inr=(
@@ -575,7 +716,7 @@ def optimize_cart(
         if anchor in anchor_counts and anchor_counts[anchor] > 0:
             anchor_counts[anchor] -= 1
 
-    # Phase 1: Hybrid seed — if hybrid mode has both channels, seed top item from each if affordable
+    # Phase 1: Hybrid seed — ensure both channels fit cleanly without single_restaurant conflict
     if intake.channel_mode == "hybrid":
         im_items = [
             it
@@ -592,19 +733,34 @@ def optimize_cart(
                     x, 0, targets, total_protein, total_calories, intake, im_cost, fd_cost, anchor_counts
                 ),
             )
+            fd_pool = [it for it in fd_items if it.price_inr <= budget_max * 0.65] or fd_items
             best_fd = max(
-                fd_items,
+                fd_pool,
                 key=lambda x: _marginal_score(
                     x, 0, targets, total_protein, total_calories, intake, im_cost, fd_cost, anchor_counts
                 ),
             )
-            if total_cost + best_im.price_inr <= budget_max:
+            if total_cost + best_im.price_inr + best_fd.price_inr <= budget_max:
                 add_unit(best_im)
-            if (
-                total_cost + best_fd.price_inr <= budget_max
-                and best_fd.price_inr <= budget_max * 0.65
-            ):
                 add_unit(best_fd)
+            else:
+                # Pick highest-scoring affordable pair so single_restaurant Food isn't crowded out
+                best_pair: tuple[float, CandidateItem, CandidateItem] | None = None
+                for im_c in sorted(im_items, key=lambda x: x.price_inr)[:8]:
+                    for fd_c in sorted(fd_items, key=lambda x: x.price_inr)[:6]:
+                        if round(im_c.price_inr + fd_c.price_inr, 2) <= budget_max:
+                            sc = _marginal_score(
+                                im_c, 0, targets, total_protein, total_calories, intake, im_cost, fd_cost, anchor_counts
+                            ) + _marginal_score(
+                                fd_c, 0, targets, total_protein, total_calories, intake, im_cost, fd_cost, anchor_counts
+                            )
+                            if best_pair is None or sc > best_pair[0]:
+                                best_pair = (sc, im_c, fd_c)
+                if best_pair is not None:
+                    add_unit(best_pair[1])
+                    add_unit(best_pair[2])
+                elif total_cost + best_im.price_inr <= budget_max:
+                    add_unit(best_im)
 
     # Phase 1.2: Seed core protein anchors (eggs, chicken, fish) when diet/allergies/budget allow
     if targets.weekly_budget_inr >= 900:
@@ -653,7 +809,7 @@ def optimize_cart(
     def _soft_qty_cap(item: CandidateItem) -> int:
         eff_max = _effective_max_units(item)
         if n_eligible >= 4:
-            return min(eff_max, max(2, (eff_max + 1) // 2))
+            return min(eff_max, 4, max(2, (eff_max + 1) // 2))
         return eff_max
 
     def _passes_variety_cap(item: CandidateItem) -> bool:
@@ -745,6 +901,16 @@ def optimize_cart(
             food_or_macro_candidates = [it for it in affordable if not _is_cooking_essential(it)]
             pool = food_or_macro_candidates if food_or_macro_candidates else affordable
 
+            # Once weekly protein is near/at 100%, avoid crossing the 108% protein ceiling while topping up budget/calories
+            if total_protein >= targets.weekly_protein_g * 0.96:
+                non_overshoot = [
+                    it
+                    for it in pool
+                    if (total_protein + _item_macros(it)[0]) <= targets.weekly_protein_g * 1.08
+                ]
+                if non_overshoot:
+                    pool = non_overshoot
+
             corpus = _current_cart_corpus()
             best_item = max(
                 pool,
@@ -775,8 +941,9 @@ def optimize_cart(
     ):
         _greedy_fill(enforce_variety=False)
 
-    # Phase 3: Budget floor repair if total_cost < budget_min
-    if total_cost < budget_min:
+    def _repair_budget_floor(respect_protein_cap: bool = False) -> None:
+        if total_cost >= budget_min:
+            return
         for _ in range(25):
             if total_cost >= budget_min:
                 break
@@ -796,8 +963,14 @@ def optimize_cart(
                         add_p, add_c, _, _ = _item_macros(add)
                         rem_p, rem_c, _, _ = _item_macros(rem)
                         projected_p = total_protein - rem_p + add_p
+                        if respect_protein_cap and projected_p > targets.weekly_protein_g * 1.08:
+                            continue
                         # Avoid creating protein overshoot when repairing budget floor
-                        p_gain = (add_p - rem_p) * 0.5 if projected_p <= targets.weekly_protein_g * 1.08 else -abs(projected_p - targets.weekly_protein_g) * 0.4
+                        p_gain = (
+                            (add_p - rem_p) * 0.5
+                            if projected_p <= targets.weekly_protein_g * 1.08
+                            else -abs(projected_p - targets.weekly_protein_g) * 0.4
+                        )
                         c_gain = (add_c - rem_c) * 0.03 if total_calories < targets.weekly_calories_kcal else 0.0
                         gain = (new_cost - total_cost) * 0.15 + p_gain + c_gain
                         if best_swap is None or gain > best_swap[0]:
@@ -808,10 +981,18 @@ def optimize_cart(
             remove_unit(rem_item)
             add_unit(add_item)
 
+    # Phase 3: Initial budget floor repair — try staying <=108% protein first, then relax if needed
+    _repair_budget_floor(respect_protein_cap=True)
+    if total_cost < budget_min:
+        _repair_budget_floor(respect_protein_cap=False)
+
     # Phase 3.5: Rebalance excess protein (>108% of target) toward balanced carbs/meals inside ±10% budget
     protein_upper = targets.weekly_protein_g * 1.08
     protein_floor = targets.weekly_protein_g * 0.90
+    rebalance_ran = False
+    cost_before_rebalance = total_cost
     if total_protein > protein_upper:
+        rebalance_ran = True
         for _ in range(15):
             if total_protein <= protein_upper:
                 break
@@ -867,7 +1048,7 @@ def optimize_cart(
                 if (
                     trim_p >= targets.weekly_protein_g * 0.92
                     and trim_cost >= budget_min
-                    and trim_cals >= targets.weekly_calories_kcal * 0.90
+                    and trim_cals >= targets.weekly_calories_kcal * 0.86
                 ):
                     dist_before = abs(total_protein - targets.weekly_protein_g)
                     dist_after = abs(trim_p - targets.weekly_protein_g)
@@ -875,12 +1056,98 @@ def optimize_cart(
                     if improvement > 0 and (best_rebalance is None or improvement > best_rebalance[0]):
                         best_rebalance = (improvement, rem, None)
 
-            if best_rebalance is None:
+            if best_rebalance is not None:
+                _, rem_item, add_item = best_rebalance
+                remove_unit(rem_item)
+                if add_item is not None:
+                    add_unit(add_item)
+                continue
+
+            # Option C: 2-for-1 consolidation swap when 1-for-1 hits budget_min / unit ceilings
+            best_pair_rebalance: tuple[float, CandidateItem, CandidateItem, CandidateItem] | None = None
+            non_sole_rems = [
+                it
+                for it in in_cart
+                if _item_macros(it)[0] > 8.0
+                and not (bool(_anchor_type(it)) and anchor_counts.get(_anchor_type(it) or "", 0) <= 1)
+            ]
+            # Expand pairs cleanly across up to 8 candidate items in cart
+            rems_expanded: list[CandidateItem] = []
+            for it in non_sole_rems[:8]:
+                for _ in range(min(2, counts[it.item_id])):
+                    rems_expanded.append(it)
+            for idx_a in range(len(rems_expanded)):
+                for idx_b in range(idx_a + 1, len(rems_expanded)):
+                    r1 = rems_expanded[idx_a]
+                    r2 = rems_expanded[idx_b]
+                    if r1.item_id == r2.item_id and counts[r1.item_id] < 2:
+                        continue
+                    r_p = _item_macros(r1)[0] + _item_macros(r2)[0]
+                    r_c = _item_macros(r1)[1] + _item_macros(r2)[1]
+                    r_cost = r1.price_inr + r2.price_inr
+                    for add in candidates_add:
+                        if add.item_id in {r1.item_id, r2.item_id}:
+                            continue
+                        add_p, add_c, _, _ = _item_macros(add)
+                        if add_p >= r_p:
+                            continue
+                        new_p = total_protein - r_p + add_p
+                        new_cost = round(total_cost - r_cost + add.price_inr, 2)
+                        new_cals = total_calories - r_c + add_c
+                        if new_p < protein_floor or not (budget_min <= new_cost <= budget_max):
+                            continue
+                        if new_cals < targets.weekly_calories_kcal * 0.86:
+                            continue
+                        imp = (abs(total_protein - targets.weekly_protein_g) - abs(new_p - targets.weekly_protein_g))
+                        if imp > 0 and (best_pair_rebalance is None or imp > best_pair_rebalance[0]):
+                            best_pair_rebalance = (imp, r1, r2, add)
+            if best_pair_rebalance is None:
                 break
-            _, rem_item, add_item = best_rebalance
-            remove_unit(rem_item)
-            if add_item is not None:
-                add_unit(add_item)
+            _, r1_item, r2_item, add_item = best_pair_rebalance
+            remove_unit(r1_item)
+            remove_unit(r2_item)
+            add_unit(add_item)
+
+    # Single unified post-rebalance ±10% band check & guardrail
+    if total_cost < budget_min:
+        _repair_budget_floor(respect_protein_cap=True)
+        # If still below floor after capped repair, try non-overshooting low-protein fill within budget_max
+        if total_cost < budget_min:
+            while True:
+                fill_opts = [
+                    it
+                    for it in eligible
+                    if not _is_cooking_essential(it)
+                    and counts[it.item_id] < _effective_max_units(it)
+                    and round(total_cost + it.price_inr, 2) <= budget_max
+                    and (total_protein + _item_macros(it)[0]) <= protein_upper
+                ]
+                if not fill_opts:
+                    break
+                best_fill = max(
+                    fill_opts,
+                    key=lambda it: (
+                        _item_macros(it)[1] / max(1.0, it.price_inr),
+                        it.price_inr,
+                    ),
+                )
+                add_unit(best_fill)
+                if total_cost >= budget_min:
+                    break
+
+    while total_cost > budget_max and any(q > 0 for q in counts.values()):
+        removable = [by_id[iid] for iid, qty in counts.items() if qty > 0]
+        worst = min(
+            removable,
+            key=lambda it: (
+                _item_macros(it)[0] / max(1.0, it.price_inr),
+                _item_macros(it)[0],
+                -counts[it.item_id],
+            ),
+        )
+        remove_unit(worst)
+
+    below_band_after_rebalance = bool(total_cost < budget_min and rebalance_ran)
 
     # Separate 1-month cooking essentials allocation only when explicitly enabled on /plan
     if intake.include_monthly_essentials:
@@ -909,16 +1176,24 @@ def optimize_cart(
     total_calories = round(sum(p.total_calories_kcal for p in planned_items), 1)
 
     within_tol = budget_min <= total_cost <= budget_max
+    budget_status: BudgetStatus = (
+        "below_band" if total_cost < budget_min else "above_band" if total_cost > budget_max else "in_band"
+    )
     delta_pct = round(
         ((total_cost - targets.weekly_budget_inr) / targets.weekly_budget_inr) * 100.0,
         2,
     )
 
     if not within_tol:
-        warnings.append(
-            f"Total spend INR {total_cost:.2f} is outside the +/-10% band "
-            f"[INR {budget_min:.2f}, INR {budget_max:.2f}] under current catalog & constraint limits."
-        )
+        if below_band_after_rebalance:
+            warnings.append(
+                f"Spend fell below -10% floor (INR {total_cost:.2f} < INR {budget_min:.2f}) after protein rebalance under current constraints."
+            )
+        else:
+            warnings.append(
+                f"Total spend INR {total_cost:.2f} is outside the +/-10% band "
+                f"[INR {budget_min:.2f}, INR {budget_max:.2f}] under current catalog & constraint limits."
+            )
 
     if intake.channel_mode == "hybrid" and (not instamart_items or not food_items):
         warnings.append(
@@ -931,12 +1206,24 @@ def optimize_cart(
     cal_pct = round(
         (total_calories / max(1.0, targets.weekly_calories_kcal)) * 100.0, 1
     )
+    macro_status = evaluate_macro_status(
+        targets=targets,
+        total_protein_g=total_protein,
+        total_calories_kcal=total_calories,
+        total_cost_inr=total_cost,
+        channel_mode=intake.channel_mode,
+        eligible_count=len(eligible),
+    )
 
     if planned_items and (protein_pct < 60.0 or cal_pct < 50.0):
-        warnings.append(
-            f"Macro attainment is partial ({protein_pct}% protein, {cal_pct}% calories) "
-            f"under this budget/channel — consider increasing weekly budget or mixing Instamart groceries."
-        )
+        gap_note = macro_status.get("calorie_gap_reason")
+        if gap_note:
+            warnings.append(gap_note)
+        else:
+            warnings.append(
+                f"Macro attainment is partial ({protein_pct}% protein, {cal_pct}% calories) "
+                f"under this budget/channel — consider increasing weekly budget or mixing Instamart groceries."
+            )
 
     return CartPlan(
         plan_id=f"plan_{uuid.uuid4().hex[:10]}",
@@ -951,6 +1238,8 @@ def optimize_cart(
         budget_min_inr=budget_min,
         budget_max_inr=budget_max,
         within_budget_tolerance=within_tol,
+        budget_status=budget_status,
+        below_band_after_rebalance=below_band_after_rebalance,
         budget_delta_pct=delta_pct,
         total_protein_g=total_protein,
         total_calories_kcal=total_calories,
@@ -958,6 +1247,7 @@ def optimize_cart(
         total_fat_g=total_fat,
         protein_attainment_pct=protein_pct,
         calorie_attainment_pct=cal_pct,
+        macro_status=macro_status,
         monthly_essentials=monthly_essentials,
         monthly_essentials_cost_inr=monthly_essentials_cost,
         monthly_essentials_budget_inr=monthly_essentials_budget,
@@ -1234,16 +1524,30 @@ def reroll_cart_item(
     total_fat = round(sum(p.total_fat_g for p in planned_items), 1)
 
     within_tol = budget_min <= total_cost <= budget_max
+    budget_status: BudgetStatus = (
+        "below_band" if total_cost < budget_min else "above_band" if total_cost > budget_max else "in_band"
+    )
     delta_pct = round(
         ((total_cost - targets.weekly_budget_inr) / targets.weekly_budget_inr) * 100.0,
         2,
     )
     warnings: list[str] = []
+    if targets.underweight_fat_loss_warning:
+        warnings.append(targets.underweight_fat_loss_warning)
     if not within_tol:
         warnings.append(
             f"Total spend INR {total_cost:.2f} is outside the +/-10% band "
             f"[INR {budget_min:.2f}, INR {budget_max:.2f}] after reroll."
         )
+
+    macro_status = evaluate_macro_status(
+        targets=targets,
+        total_protein_g=total_protein,
+        total_calories_kcal=total_calories,
+        total_cost_inr=total_cost,
+        channel_mode=updated_intake.channel_mode,
+        eligible_count=len(eligible),
+    )
 
     line_label = (
         "chicken / egg / fish"
@@ -1263,6 +1567,8 @@ def reroll_cart_item(
         budget_min_inr=budget_min,
         budget_max_inr=budget_max,
         within_budget_tolerance=within_tol,
+        budget_status=budget_status,
+        below_band_after_rebalance=False,
         budget_delta_pct=delta_pct,
         total_protein_g=total_protein,
         total_calories_kcal=total_calories,
@@ -1274,6 +1580,7 @@ def reroll_cart_item(
         calorie_attainment_pct=round(
             (total_calories / max(1.0, targets.weekly_calories_kcal)) * 100.0, 1
         ),
+        macro_status=macro_status,
         monthly_essentials=plan.monthly_essentials,
         monthly_essentials_cost_inr=plan.monthly_essentials_cost_inr,
         monthly_essentials_budget_inr=plan.monthly_essentials_budget_inr,
@@ -1296,9 +1603,11 @@ def filter_monthly_candidates(
             continue
         if not is_diet_compatible(item.diet_classification, request.dietary_preference):
             continue
-        if not is_allergy_safe(item.allergens, request.allergies):
-            continue
-        if item.prep_time_min > request.max_cook_time_min:
+        if not is_allergy_safe(
+            item.allergens,
+            request.allergies,
+            item_text=f"{item.name} {item.category} {item.description}",
+        ):
             continue
         if not is_appliance_compatible(
             item.appliance_options, item.requires_fridge, request.appliances

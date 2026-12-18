@@ -533,20 +533,100 @@ class BaseSwiggyMCPClient:
             )
         return items
 
-    def _default_live_queries(self, dietary_preference: str) -> list[str]:
-        # Executed inside a single initialized MCP session to minimize overhead and avoid 429s
+    def _default_live_queries(
+        self,
+        dietary_preference: str,
+        allergies: list[str] | None = None,
+        appliances: list[str] | None = None,
+    ) -> list[str]:
+        # Executed inside a single initialized MCP session; prune disallowed items by diet,
+        # allergies, and fridge/appliances while injecting relevant hostel/home staples.
+        allergies_set = {str(a).strip().lower() for a in (allergies or []) if str(a).strip()}
+        appliances_set = (
+            {str(a).strip().lower() for a in appliances if str(a).strip()}
+            if appliances is not None
+            else None
+        )
+        has_fridge = True if appliances_set is None else ("fridge" in appliances_set)
+        has_cook_heat = True if appliances_set is None else bool(
+            appliances_set & {"kettle", "induction", "gas_stove", "pan", "pot", "microwave"}
+        )
+        has_stove_pan = True if appliances_set is None else bool(
+            (appliances_set & {"induction", "gas_stove"}) and (appliances_set & {"pan", "pot"})
+        ) or ("microwave" in (appliances_set or set()))
+
         if self.channel == "instamart":
-            if dietary_preference == "non_veg":
-                return ["oats", "chicken", "eggs", "butter", "salt"]
-            if dietary_preference == "eggetarian":
-                return ["oats", "eggs", "butter", "salt"]
-            return ["oats", "paneer", "butter", "salt"]
+            queries: list[str] = []
+
+            def _add(q: str) -> None:
+                if q not in queries:
+                    queries.append(q)
+
+            # 1. Core protein anchors gated by diet, allergies, fridge, and appliances
+            if dietary_preference == "non_veg" and has_fridge and has_stove_pan:
+                _add("chicken")
+            if (
+                dietary_preference in {"non_veg", "eggetarian"}
+                and "egg" not in allergies_set
+                and has_cook_heat
+            ):
+                _add("eggs")
+            if "dairy" not in allergies_set:
+                if has_fridge and has_stove_pan:
+                    _add("paneer")
+                if has_fridge:
+                    _add("curd")
+            if "soy" not in allergies_set:
+                if has_cook_heat:
+                    _add("soya chunks")
+                if has_fridge and has_stove_pan and ("dairy" in allergies_set or dietary_preference in {"veg", "jain"}):
+                    _add("tofu")
+
+            # 2. Raw dry staples & carbs (oats / chana / dal / quinoa)
+            if "gluten" not in allergies_set:
+                _add("oats")
+            else:
+                # Gluten-free users still get dry pulses/grains without wheat/bread bias
+                _add("chana")
+                _add("dal")
+                if len(queries) < 4:
+                    _add("oats")
+
+            if dietary_preference in {"veg", "jain"} or "dairy" in allergies_set or not has_fridge:
+                _add("chana")
+                if "soy" not in allergies_set and has_cook_heat:
+                    _add("soya chunks")
+                if has_stove_pan or appliances_set is None:
+                    _add("dal")
+
+            # 3. Cooking essentials respecting dairy allergy & fridge
+            if "dairy" not in allergies_set and has_fridge:
+                _add("butter")
+            elif has_stove_pan:
+                _add("cooking oil")
+            _add("salt")
+
+            # Keep batch compact to avoid HTTP 429 rate-limits
+            return queries[:6]
 
         if self.channel == "food":
             if dietary_preference == "non_veg":
+                if "dairy" in allergies_set:
+                    return ["chicken", "protein bowl"]
                 return ["protein", "chicken"]
+            if dietary_preference == "eggetarian":
+                if "egg" not in allergies_set:
+                    return ["egg", "protein"] if "dairy" not in allergies_set else ["egg", "bowl"]
+                if "dairy" in allergies_set:
+                    return ["tofu", "dal bowl"] if "soy" not in allergies_set else ["dal khichdi", "chana bowl"]
+                return ["protein", "paneer"]
             if dietary_preference == "jain":
+                if "dairy" in allergies_set:
+                    return ["jain khichdi", "dal"]
                 return ["khichdi", "paneer"]
+            # veg
+            if "dairy" in allergies_set:
+                return ["tofu", "dal bowl"] if "soy" not in allergies_set else ["dal khichdi", "chana bowl"]
             return ["protein", "paneer"]
         return ["protein"]
 
@@ -583,6 +663,8 @@ class BaseSwiggyMCPClient:
         latitude: float | None = None,
         longitude: float | None = None,
         dietary_preference: str = "veg",
+        allergies: list[str] | None = None,
+        appliances: list[str] | None = None,
         force_refresh: bool = False,
     ) -> list[CandidateItem]:
         if self._is_live_ready():
@@ -605,7 +687,14 @@ class BaseSwiggyMCPClient:
                     raise LiveMCPError(str(raw.get("error") or f"Live {self.channel} search failed."))
 
                 loc_key = json.dumps(loc_args, sort_keys=True)
-                cache_key = (loc_key, dietary_preference)
+                allergy_sig = ",".join(sorted({str(a).strip().lower() for a in (allergies or []) if str(a).strip()}))
+                app_sig = (
+                    ",".join(sorted({str(a).strip().lower() for a in appliances if str(a).strip()}))
+                    if appliances is not None
+                    else "*"
+                )
+                constraint_key = f"{dietary_preference}|{allergy_sig}|{app_sig}"
+                cache_key = (loc_key, constraint_key)
                 if force_refresh:
                     self._catalog_cache.pop(cache_key, None)
                 else:
@@ -614,7 +703,11 @@ class BaseSwiggyMCPClient:
                         return cached[1]
 
                 calls: list[tuple[str, dict[str, Any]]] = []
-                for q in self._default_live_queries(dietary_preference):
+                for q in self._default_live_queries(
+                    dietary_preference,
+                    allergies=allergies,
+                    appliances=appliances,
+                ):
                     args = {"query": q, **loc_args}
                     if self.channel == "food" and dietary_preference in {"veg", "jain"}:
                         args["vegFilter"] = 1
@@ -1432,6 +1525,8 @@ class SwiggyMCPGateway:
         latitude: float | None = None,
         longitude: float | None = None,
         dietary_preference: str = "veg",
+        allergies: list[str] | None = None,
+        appliances: list[str] | None = None,
         force_refresh: bool = False,
     ) -> list[CandidateItem]:
         resolved_addr = address_id
@@ -1455,6 +1550,8 @@ class SwiggyMCPGateway:
                     latitude=resolved_lat,
                     longitude=resolved_lng,
                     dietary_preference=dietary_preference,
+                    allergies=allergies,
+                    appliances=appliances,
                     force_refresh=force_refresh,
                 )
             )
@@ -1466,6 +1563,8 @@ class SwiggyMCPGateway:
                     latitude=resolved_lat,
                     longitude=resolved_lng,
                     dietary_preference=dietary_preference,
+                    allergies=allergies,
+                    appliances=appliances,
                     force_refresh=force_refresh,
                 )
             )

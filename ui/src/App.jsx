@@ -187,6 +187,26 @@ export default function App() {
   const draftValidation = validateProfileDraft(draftProfile)
   const selectedAddressObj = addresses.find((a) => a.id === location.address_id) || null
 
+  const computeBmi = (h, w) => {
+    const hn = Number(h)
+    const wn = Number(w)
+    if (!Number.isFinite(hn) || !Number.isFinite(wn) || hn < 100 || wn < 30) return null
+    const hm = hn / 100
+    return Number((wn / (hm * hm)).toFixed(1))
+  }
+  const activeBmi = computeBmi(userProfile.height_cm, userProfile.weight_kg)
+  const draftBmi = computeBmi(draftProfile.height_cm, draftProfile.weight_kg)
+  const activeUnderweightFatLoss =
+    weeklyPlan.plan?.targets?.underweight_fat_loss_warning ||
+    weeklyPlan.targets?.underweight_fat_loss_warning ||
+    (activeBmi !== null && activeBmi < 18.5 && userProfile.goal === 'fat_loss'
+      ? `Your BMI is ${activeBmi.toFixed(1)} (underweight < 18.5). Selecting Fat Loss is not recommended — consider Maintenance or Muscle Gain.`
+      : null)
+  const draftUnderweightFatLoss =
+    draftBmi !== null && draftBmi < 18.5 && draftProfile.goal === 'fat_loss'
+      ? `BMI is ${draftBmi.toFixed(1)} (underweight < 18.5). Fat Loss is not recommended — consider switching to Maintenance or Muscle Gain.`
+      : null
+
   const openProfileModal = () => {
     setDraftProfile(extractProfileFields(userProfile))
     setCustomAllergy('')
@@ -1458,6 +1478,22 @@ export default function App() {
 
             {/* Weekly Plan Dashboard + Cart */}
             <section className="space-y-5 lg:col-span-7">
+              {activeUnderweightFatLoss && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+                  <div className="flex items-center gap-2">
+                    <AlertCircle className="h-4 w-4 shrink-0 text-amber-600" />
+                    <span>{activeUnderweightFatLoss}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={openProfileModal}
+                    className="rounded-lg border border-amber-400 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-800 hover:bg-amber-100"
+                  >
+                    Switch Goal in Profile
+                  </button>
+                </div>
+              )}
+
               {weeklyPlan.error && (
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
                   <div className="flex items-center gap-2">
@@ -1520,16 +1556,23 @@ export default function App() {
                       <div className="mt-1 text-2xl font-bold">
                         ₹{Number(weeklyPlan.plan.total_cost_inr || 0).toFixed(0)}
                       </div>
-                      <div className="mt-1 flex items-center gap-1.5 text-xs">
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs">
                         <span
-                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium ${weeklyPlan.plan.within_budget_tolerance
+                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium ${weeklyPlan.plan.budget_status === 'in_band' || weeklyPlan.plan.within_budget_tolerance
                             ? 'bg-emerald-50 text-emerald-700'
                             : 'bg-amber-50 text-amber-700'
                             }`}
                         >
                           <CheckCircle2 className="h-3 w-3" />
-                          {weeklyPlan.plan.budget_delta_pct >= 0 ? '+' : ''}
-                          {weeklyPlan.plan.budget_delta_pct}%
+                          {weeklyPlan.plan.budget_status === 'below_band'
+                            ? weeklyPlan.plan.below_band_after_rebalance
+                              ? 'Below Band (Rebalanced)'
+                              : 'Below -10%'
+                            : weeklyPlan.plan.budget_status === 'above_band'
+                              ? 'Above +10%'
+                              : 'In ±10% Band'}{' '}
+                          ({weeklyPlan.plan.budget_delta_pct >= 0 ? '+' : ''}
+                          {weeklyPlan.plan.budget_delta_pct}%)
                         </span>
                         <span className="text-stone-400">
                           [₹{Number(weeklyPlan.plan.budget_min_inr || 0).toFixed(0)}–₹
@@ -1546,8 +1589,20 @@ export default function App() {
                       <div className="mt-1 text-2xl font-bold">
                         {Number(weeklyPlan.plan.total_protein_g || 0).toFixed(0)}g
                       </div>
-                      <div className="mt-1 text-xs text-stone-500">
-                        Target {(weeklyPlan.plan.targets?.weekly_protein_g ?? weeklyPlan.targets?.weekly_protein_g ?? 0).toFixed(0)}g ({weeklyPlan.plan.protein_attainment_pct}%)
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-stone-500">
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${weeklyPlan.plan.macro_status?.protein_met ?? weeklyPlan.plan.protein_attainment_pct >= 90
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : 'bg-amber-50 text-amber-700'
+                            }`}
+                        >
+                          {weeklyPlan.plan.macro_status?.protein_met ?? weeklyPlan.plan.protein_attainment_pct >= 90
+                            ? 'Protein Met'
+                            : 'Partial Protein'}
+                        </span>
+                        <span>
+                          Target {(weeklyPlan.plan.targets?.weekly_protein_g ?? weeklyPlan.targets?.weekly_protein_g ?? 0).toFixed(0)}g ({weeklyPlan.plan.protein_attainment_pct}%)
+                        </span>
                       </div>
                     </div>
 
@@ -1559,11 +1614,29 @@ export default function App() {
                       <div className="mt-1 text-2xl font-bold">
                         {Number(weeklyPlan.plan.total_calories_kcal || 0).toFixed(0)}
                       </div>
-                      <div className="mt-1 text-xs text-stone-500">
-                        Target {(weeklyPlan.plan.targets?.weekly_calories_kcal ?? weeklyPlan.targets?.weekly_calories_kcal ?? 0).toFixed(0)} kcal ({weeklyPlan.plan.calorie_attainment_pct}%)
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-stone-500">
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${weeklyPlan.plan.macro_status?.calories_met ?? weeklyPlan.plan.calorie_attainment_pct >= 88
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : 'bg-sky-50 text-sky-700'
+                            }`}
+                        >
+                          {weeklyPlan.plan.macro_status?.calories_met ?? weeklyPlan.plan.calorie_attainment_pct >= 88
+                            ? 'Calories Met'
+                            : 'Budget-Limited Kcal'}
+                        </span>
+                        <span>
+                          Target {(weeklyPlan.plan.targets?.weekly_calories_kcal ?? weeklyPlan.targets?.weekly_calories_kcal ?? 0).toFixed(0)} kcal ({weeklyPlan.plan.calorie_attainment_pct}%)
+                        </span>
                       </div>
                     </div>
                   </div>
+
+                  {weeklyPlan.plan.macro_status?.calorie_gap_reason && (
+                    <div className="rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2.5 text-xs text-sky-900">
+                      <strong>Calorie note:</strong> {weeklyPlan.plan.macro_status.calorie_gap_reason}
+                    </div>
+                  )}
 
                   {weeklyPlan.plan.reroll_message && (
                     <div className="rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2.5 text-xs text-sky-900">
@@ -2311,6 +2384,28 @@ export default function App() {
                   </select>
                 </label>
               </div>
+
+              {draftUnderweightFatLoss && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
+                  <div>{draftUnderweightFatLoss}</div>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setDraftProfile({ ...draftProfile, goal: 'maintenance' })}
+                      className="rounded-lg border border-amber-400 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+                    >
+                      Switch to Maintenance
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDraftProfile({ ...draftProfile, goal: 'muscle_gain' })}
+                      className="rounded-lg border border-amber-400 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+                    >
+                      Switch to Muscle Gain
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Diet */}
               <div>
