@@ -12,8 +12,19 @@ import {
   RefreshCw,
   ShoppingBag,
   Sparkles,
+  User,
   Utensils,
+  X,
 } from 'lucide-react'
+import {
+  INITIAL_PROFILE,
+  extractProfileFields,
+  validateProfileDraft,
+  createGuestId,
+  loadGuestDraft,
+  clearGuestDraft,
+  commitProfileDraft,
+} from './profileDraft'
 
 const API_BASE = import.meta.env.VITE_API_URL || '/api'
 const AUTH_BASE = import.meta.env.VITE_AUTH_BASE_URL || 'http://localhost:8000'
@@ -78,19 +89,6 @@ const CHANNEL_MODES = [
   { id: 'hybrid', label: 'Hybrid Mix', desc: 'Groceries + Cooked Meals' },
 ]
 
-const INITIAL_PROFILE = {
-  height_cm: 175,
-  weight_kg: 70,
-  age: 21,
-  sex: 'male',
-  activity_level: 'moderate',
-  goal: 'muscle_gain',
-  dietary_preference: 'veg',
-  allergies: [],
-  appliances: ['kettle', 'fridge'],
-  max_cook_time_min: 15,
-}
-
 const INITIAL_INTAKE = {
   ...INITIAL_PROFILE,
   weekly_budget_inr: 1800,
@@ -103,66 +101,6 @@ const INITIAL_INTAKE = {
   single_restaurant_food: false,
 }
 
-const GUEST_DRAFT_KEY = 'swiggy_fft_guest_draft_v1'
-
-function extractProfileFields(src) {
-  return {
-    height_cm: Number(src.height_cm) || INITIAL_PROFILE.height_cm,
-    weight_kg: Number(src.weight_kg) || INITIAL_PROFILE.weight_kg,
-    age: Number(src.age) || INITIAL_PROFILE.age,
-    sex: src.sex || INITIAL_PROFILE.sex,
-    activity_level: src.activity_level || INITIAL_PROFILE.activity_level,
-    goal: src.goal || INITIAL_PROFILE.goal,
-    dietary_preference: src.dietary_preference || INITIAL_PROFILE.dietary_preference,
-    allergies: Array.isArray(src.allergies) ? src.allergies : [],
-    appliances: Array.isArray(src.appliances) ? src.appliances : ['kettle'],
-    max_cook_time_min:
-      src.max_cook_time_min === '' || src.max_cook_time_min == null
-        ? INITIAL_PROFILE.max_cook_time_min
-        : Number(src.max_cook_time_min),
-  }
-}
-
-function createGuestId() {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return `guest_${crypto.randomUUID()}`
-  }
-  return `guest_${Math.random().toString(36).slice(2, 12)}`
-}
-
-function loadGuestDraft() {
-  try {
-    const raw = window.localStorage.getItem(GUEST_DRAFT_KEY)
-    if (!raw) return null
-    const parsed = JSON.parse(raw)
-    if (!parsed || typeof parsed !== 'object' || !parsed.profile) return null
-    return {
-      guest_id: parsed.guest_id || createGuestId(),
-      updated_at: parsed.updated_at || new Date().toISOString(),
-      dirty: Boolean(parsed.dirty),
-      profile: extractProfileFields(parsed.profile),
-    }
-  } catch {
-    return null
-  }
-}
-
-function saveGuestDraft(draft) {
-  try {
-    window.localStorage.setItem(GUEST_DRAFT_KEY, JSON.stringify(draft))
-  } catch {
-    // ignore storage quota errors
-  }
-}
-
-function clearGuestDraft() {
-  try {
-    window.localStorage.removeItem(GUEST_DRAFT_KEY)
-  } catch {
-    // ignore storage errors
-  }
-}
-
 export default function App() {
   const initialDraft = typeof window !== 'undefined' ? loadGuestDraft() : null
   const [intake, setIntake] = useState(() =>
@@ -173,11 +111,17 @@ export default function App() {
       ? { guest_id: initialDraft.guest_id, updated_at: initialDraft.updated_at, dirty: initialDraft.dirty }
       : { guest_id: createGuestId(), updated_at: null, dirty: false }
   )
+  const [showProfileModal, setShowProfileModal] = useState(false)
+  const [draftProfile, setDraftProfile] = useState(() =>
+    initialDraft ? initialDraft.profile : { ...INITIAL_PROFILE }
+  )
+  const [profileFeedback, setProfileFeedback] = useState('')
+  const [savingProfile, setSavingProfile] = useState(false)
   const [customAllergy, setCustomAllergy] = useState('')
   const [phoneInput, setPhoneInput] = useState('')
   const [loggingInPhone, setLoggingInPhone] = useState(false)
   const [oauthStatus, setOauthStatus] = useState(null)
-  const [profileMeta, setProfileMeta] = useState({ source: 'guest', updated_at: null, saving: false })
+  const [profileMeta, setProfileMeta] = useState({ source: 'guest', updated_at: null })
   const [addresses, setAddresses] = useState([])
   const [addressPage, setAddressPage] = useState(1)
   const [hasMoreAddresses, setHasMoreAddresses] = useState(false)
@@ -195,10 +139,16 @@ export default function App() {
   const [error, setError] = useState('')
   const [needsAuth, setNeedsAuth] = useState(false)
   const hydratedAccountRef = React.useRef(null)
-  const skipNextAutoSaveRef = React.useRef(true)
 
   const isProfileSignedIn = Boolean(oauthStatus?.profile_authenticated || oauthStatus?.authenticated)
-  const profileDigest = JSON.stringify(extractProfileFields(intake))
+  const draftValidation = validateProfileDraft(draftProfile)
+
+  const openProfileModal = () => {
+    setDraftProfile(extractProfileFields(intake))
+    setCustomAllergy('')
+    setProfileFeedback('')
+    setShowProfileModal(true)
+  }
 
   const hydrateAccountProfile = async (accountKey, resetSessionState = true) => {
     if (resetSessionState) {
@@ -254,26 +204,25 @@ export default function App() {
       }
 
       if (resolved && resolved.profile) {
-        skipNextAutoSaveRef.current = true
+        const hydrated = extractProfileFields(resolved.profile)
         setIntake((prev) => ({
           ...prev,
-          ...extractProfileFields(resolved.profile),
+          ...hydrated,
         }))
+        setDraftProfile(hydrated)
         setProfileMeta({
           source: resolved.source,
           updated_at: resolved.updated_at,
-          saving: false,
         })
       } else {
-        skipNextAutoSaveRef.current = true
         setIntake((prev) => ({
           ...prev,
           ...INITIAL_PROFILE,
         }))
+        setDraftProfile({ ...INITIAL_PROFILE })
         setProfileMeta({
           source: resolved?.source || 'supabase',
           updated_at: null,
-          saving: false,
         })
       }
       hydratedAccountRef.current = accountKey
@@ -311,53 +260,6 @@ export default function App() {
       window.history.replaceState({}, '', window.location.pathname)
     }
   }, [])
-
-  // Persist guest edits to localStorage while logged out; debounce Supabase PUT while signed in
-  useEffect(() => {
-    if (skipNextAutoSaveRef.current) {
-      skipNextAutoSaveRef.current = false
-      return
-    }
-    const profilePayload = extractProfileFields(intake)
-    if (!isProfileSignedIn) {
-      const nowIso = new Date().toISOString()
-      const nextDraft = {
-        guest_id: guestMeta.guest_id,
-        updated_at: nowIso,
-        dirty: true,
-        profile: profilePayload,
-      }
-      setGuestMeta({ guest_id: nextDraft.guest_id, updated_at: nowIso, dirty: true })
-      saveGuestDraft(nextDraft)
-      setProfileMeta({ source: 'guest', updated_at: nowIso, saving: false })
-      return
-    }
-
-    const timer = window.setTimeout(async () => {
-      setProfileMeta((prev) => ({ ...prev, saving: true }))
-      try {
-        const res = await fetch(`${API_BASE}/profile`, {
-          method: 'PUT',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(profilePayload),
-        })
-        if (res.ok) {
-          const data = await res.json()
-          setProfileMeta({
-            source: data.source || 'supabase',
-            updated_at: data.updated_at,
-            saving: false,
-          })
-        } else {
-          setProfileMeta((prev) => ({ ...prev, saving: false }))
-        }
-      } catch {
-        setProfileMeta((prev) => ({ ...prev, saving: false }))
-      }
-    }, 450)
-    return () => window.clearTimeout(timer)
-  }, [profileDigest, isProfileSignedIn])
 
   const handleLoadAddresses = async (page = 1, append = false) => {
     setLoadingAddresses(true)
@@ -444,10 +346,12 @@ export default function App() {
     await fetch(`${API_BASE}/oauth/logout`, { method: 'POST', credentials: 'include' })
     clearGuestDraft()
     hydratedAccountRef.current = null
-    skipNextAutoSaveRef.current = true
     setGuestMeta({ guest_id: createGuestId(), updated_at: null, dirty: false })
-    setProfileMeta({ source: 'guest', updated_at: null, saving: false })
+    setProfileMeta({ source: 'guest', updated_at: null })
     setIntake((prev) => ({ ...prev, ...INITIAL_PROFILE, address_id: null }))
+    setDraftProfile({ ...INITIAL_PROFILE })
+    setProfileFeedback('')
+    setShowProfileModal(false)
     setAddresses([])
     setPlan(null)
     setTargets(null)
@@ -458,11 +362,11 @@ export default function App() {
     await refreshOAuthStatus()
   }
 
-  const handleResetDemoProfile = async () => {
+  const handleResetDemoProfile = () => {
     setError('')
     clearGuestDraft()
-    skipNextAutoSaveRef.current = true
     setGuestMeta({ guest_id: createGuestId(), updated_at: null, dirty: false })
+    setDraftProfile({ ...INITIAL_PROFILE })
     setIntake((prev) => ({ ...prev, ...INITIAL_PROFILE }))
     setPlan(null)
     setTargets(null)
@@ -471,40 +375,78 @@ export default function App() {
     setShowRecipes(false)
     setExcludedItems([])
     if (isProfileSignedIn) {
-      try {
-        await fetch(`${API_BASE}/profile`, { method: 'DELETE', credentials: 'include' })
-      } catch {
-        // ignore reset network failure
-      }
-      setProfileMeta({ source: oauthStatus?.auth_method ? 'supabase' : 'guest', updated_at: null, saving: false })
+      setProfileFeedback('Demo defaults loaded — click "Update Profile" to save to your account.')
     } else {
-      setProfileMeta({ source: 'guest', updated_at: null, saving: false })
+      setProfileMeta({ source: 'guest', updated_at: null })
+      setProfileFeedback('Demo defaults restored.')
     }
   }
 
-  const toggleListValue = (field, value) => {
-    setIntake((prev) => {
-      const exists = prev[field].includes(value)
+  const toggleDraftListValue = (field, value) => {
+    setDraftProfile((prev) => {
+      const list = Array.isArray(prev[field]) ? prev[field] : []
+      const exists = list.includes(value)
       return {
         ...prev,
-        [field]: exists
-          ? prev[field].filter((item) => item !== value)
-          : [...prev[field], value],
+        [field]: exists ? list.filter((item) => item !== value) : [...list, value],
       }
     })
   }
 
-  const addCustomAllergy = (e) => {
+  const addDraftCustomAllergy = (e) => {
     e.preventDefault()
     const normalized = customAllergy.trim().toLowerCase()
     if (!normalized) return
-    if (!intake.allergies.includes(normalized)) {
-      setIntake((prev) => ({
+    if (!draftProfile.allergies.includes(normalized)) {
+      setDraftProfile((prev) => ({
         ...prev,
         allergies: [...prev.allergies, normalized],
       }))
     }
     setCustomAllergy('')
+  }
+
+  const handleUpdateProfile = async (e) => {
+    e.preventDefault()
+    setProfileFeedback('')
+    if (!draftValidation.valid) {
+      setProfileFeedback(draftValidation.errors[0] || 'Please fix profile validation errors.')
+      return
+    }
+
+    setSavingProfile(true)
+    try {
+      const result = await commitProfileDraft({
+        draft: draftProfile,
+        isSignedIn: isProfileSignedIn,
+        guestId: guestMeta.guest_id,
+        apiBase: API_BASE,
+        parseJsonFn: parseJsonSafe,
+      })
+      if (!result.ok) {
+        if (result.needsAuth) setNeedsAuth(true)
+        setProfileFeedback(formatApiError(result.errors?.[0], 'Failed to update profile.'))
+        return
+      }
+      setIntake((prev) => ({ ...prev, ...result.profile }))
+      setDraftProfile(result.profile)
+      if (result.mode === 'guest') {
+        setGuestMeta({
+          guest_id: result.guestId,
+          updated_at: result.updated_at,
+          dirty: true,
+        })
+      }
+      setProfileMeta({
+        source: result.source,
+        updated_at: result.updated_at,
+      })
+      setShowProfileModal(false)
+    } catch (err) {
+      setProfileFeedback(err.message || 'Unable to save profile.')
+    } finally {
+      setSavingProfile(false)
+    }
   }
 
   const fetchRecipeAllocation = async (planData, intakeData) => {
@@ -792,6 +734,32 @@ export default function App() {
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={openProfileModal}
+              aria-label="Open profile settings"
+              className="inline-flex items-center gap-1.5 rounded-full border border-stone-200 bg-stone-50 px-3 py-1 text-xs font-medium text-stone-700 transition hover:border-orange-300 hover:bg-orange-50"
+            >
+              <User className="h-3.5 w-3.5 text-orange-500" />
+              <span>
+                {intake.height_cm}cm · {intake.weight_kg}kg ·{' '}
+                {DIET_OPTIONS.find((d) => d.id === intake.dietary_preference)?.label.split(' ')[0] || intake.dietary_preference}
+                {' · '}
+                {intake.max_cook_time_min}m
+              </span>
+              <span
+                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${isProfileSignedIn
+                  ? 'bg-emerald-100 text-emerald-700'
+                  : 'bg-stone-200 text-stone-600'
+                  }`}
+              >
+                {isProfileSignedIn
+                  ? profileMeta.source === 'supabase'
+                    ? 'Supabase'
+                    : 'Saved'
+                  : 'Guest'}
+              </span>
+            </button>
             <span
               className={`rounded-full px-3 py-1 text-xs font-medium ${oauthStatus?.mcp_mode === 'live' || plan?.mcp_mode === 'live'
                 ? oauthStatus?.authenticated
@@ -851,7 +819,7 @@ export default function App() {
       </header>
 
       <main className="mx-auto grid max-w-6xl gap-6 px-4 py-6 lg:grid-cols-12">
-        {/* Step 1 Student Intake Panel */}
+        {/* Weekly Plan, Budgets & Location Panel */}
         <section className="lg:col-span-5">
           <form
             onSubmit={handleSubmit}
@@ -859,254 +827,46 @@ export default function App() {
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-base font-semibold text-stone-900">
-                Step 1 · Student Profile & Constraints
+                Weekly Plan & Budgets
               </h2>
-              <div className="flex items-center gap-1.5">
-                <span className="rounded-md bg-stone-100 px-2 py-0.5 text-[11px] font-medium text-stone-600">
-                  {profileMeta.saving
-                    ? 'Saving...'
-                    : isProfileSignedIn
-                      ? `Synced (${profileMeta.source === 'supabase' ? 'Supabase' : 'Profile'})`
+              <span className="rounded-md bg-orange-50 px-2 py-0.5 text-xs font-medium text-orange-700">
+                7-Day Plan
+              </span>
+            </div>
+
+            {/* Compact Profile Summary Card (edits live inside dedicated Profile modal) */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-stone-200 bg-stone-50 p-3">
+              <div className="space-y-0.5 text-xs text-stone-600">
+                <div className="flex items-center gap-2 font-semibold text-stone-800">
+                  <span>
+                    {DIET_OPTIONS.find((d) => d.id === intake.dietary_preference)?.label} ·{' '}
+                    {intake.goal.replace('_', ' ')}
+                  </span>
+                  <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-medium text-stone-600 ring-1 ring-stone-200">
+                    {isProfileSignedIn
+                      ? profileMeta.source === 'supabase'
+                        ? 'Supabase'
+                        : 'Account'
                       : 'Guest Draft'}
-                </span>
-                <button
-                  type="button"
-                  onClick={handleResetDemoProfile}
-                  className="rounded-md border border-stone-200 bg-white px-2 py-0.5 text-[11px] font-medium text-stone-600 hover:bg-stone-100"
-                >
-                  Reset Demo Profile
-                </button>
-                <span className="rounded-md bg-orange-50 px-2 py-0.5 text-xs font-medium text-orange-700">
-                  7-Day Plan
-                </span>
+                  </span>
+                </div>
+                <div className="text-[11px] text-stone-500">
+                  {intake.height_cm} cm, {intake.weight_kg} kg, {intake.age}y ·{' '}
+                  {intake.appliances.length} utensil(s) · {intake.max_cook_time_min}m max
+                  {intake.allergies.length > 0 ? ` · No ${intake.allergies.join(', ')}` : ''}
+                </div>
               </div>
+              <button
+                type="button"
+                onClick={openProfileModal}
+                className="rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-xs font-medium text-stone-700 hover:border-orange-400 hover:bg-orange-50 hover:text-orange-700"
+              >
+                Edit Profile
+              </button>
             </div>
 
-            {/* Body Metrics */}
-            <div className="grid grid-cols-3 gap-3">
-              <label htmlFor="height_cm" className="text-xs font-medium text-stone-600">
-                Height (cm)
-                <input
-                  id="height_cm"
-                  name="height_cm"
-                  type="number"
-                  min={100}
-                  max={240}
-                  step="any"
-                  value={intake.height_cm}
-                  onChange={(e) =>
-                    setIntake({
-                      ...intake,
-                      height_cm: e.target.value === '' ? '' : Number(e.target.value),
-                    })
-                  }
-                  className="mt-1 w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm"
-                />
-              </label>
-              <label htmlFor="weight_kg" className="text-xs font-medium text-stone-600">
-                Weight (kg)
-                <input
-                  id="weight_kg"
-                  name="weight_kg"
-                  type="number"
-                  min={30}
-                  max={220}
-                  step="any"
-                  value={intake.weight_kg}
-                  onChange={(e) =>
-                    setIntake({
-                      ...intake,
-                      weight_kg: e.target.value === '' ? '' : Number(e.target.value),
-                    })
-                  }
-                  className="mt-1 w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm"
-                />
-              </label>
-              <label htmlFor="age" className="text-xs font-medium text-stone-600">
-                Age
-                <input
-                  id="age"
-                  name="age"
-                  type="number"
-                  min={15}
-                  max={90}
-                  value={intake.age}
-                  onChange={(e) =>
-                    setIntake({
-                      ...intake,
-                      age: e.target.value === '' ? '' : Number(e.target.value),
-                    })
-                  }
-                  className="mt-1 w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm"
-                />
-              </label>
-            </div>
-
-            <div className="grid grid-cols-3 gap-3">
-              <label htmlFor="sex" className="text-xs font-medium text-stone-600">
-                Sex
-                <select
-                  id="sex"
-                  name="sex"
-                  value={intake.sex}
-                  onChange={(e) => setIntake({ ...intake, sex: e.target.value })}
-                  className="mt-1 w-full rounded-lg border border-stone-300 px-2 py-1.5 text-sm"
-                >
-                  <option value="male">Male</option>
-                  <option value="female">Female</option>
-                  <option value="other">Other</option>
-                </select>
-              </label>
-              <label htmlFor="activity_level" className="text-xs font-medium text-stone-600">
-                Activity
-                <select
-                  id="activity_level"
-                  name="activity_level"
-                  value={intake.activity_level}
-                  onChange={(e) =>
-                    setIntake({ ...intake, activity_level: e.target.value })
-                  }
-                  className="mt-1 w-full rounded-lg border border-stone-300 px-2 py-1.5 text-sm"
-                >
-                  <option value="sedentary">Sedentary</option>
-                  <option value="light">Light</option>
-                  <option value="moderate">Moderate</option>
-                  <option value="active">Active</option>
-                  <option value="very_active">Very Active</option>
-                </select>
-              </label>
-              <label htmlFor="goal" className="text-xs font-medium text-stone-600">
-                Goal
-                <select
-                  id="goal"
-                  name="goal"
-                  value={intake.goal}
-                  onChange={(e) => setIntake({ ...intake, goal: e.target.value })}
-                  className="mt-1 w-full rounded-lg border border-stone-300 px-2 py-1.5 text-sm"
-                >
-                  <option value="fat_loss">Fat Loss</option>
-                  <option value="maintenance">Maintenance</option>
-                  <option value="muscle_gain">Muscle Gain</option>
-                </select>
-              </label>
-            </div>
-
-            {/* Diet */}
-            <div>
-              <p className="mb-1.5 text-xs font-medium text-stone-600">
-                Dietary Preference
-              </p>
-              <div className="grid grid-cols-2 gap-2">
-                {DIET_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    aria-pressed={intake.dietary_preference === opt.id}
-                    onClick={() =>
-                      setIntake({ ...intake, dietary_preference: opt.id })
-                    }
-                    className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${intake.dietary_preference === opt.id
-                      ? 'border-orange-500 bg-orange-50 text-orange-700'
-                      : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
-                      }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Allergies */}
-            <div>
-              <p className="mb-1.5 text-xs font-medium text-stone-600">
-                Allergies & Exclusions
-              </p>
-              <div className="flex flex-wrap gap-1.5">
-                {Array.from(new Set([...ALLERGY_CHIPS, ...intake.allergies])).map((allergy) => {
-                  const active = intake.allergies.includes(allergy)
-                  return (
-                    <button
-                      key={allergy}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => toggleListValue('allergies', allergy)}
-                      className={`rounded-full border px-3 py-1 text-xs capitalize transition ${active
-                        ? 'border-red-500 bg-red-50 font-medium text-red-700'
-                        : 'border-stone-200 bg-stone-50 text-stone-600'
-                        }`}
-                    >
-                      {allergy}
-                    </button>
-                  )
-                })}
-              </div>
-              <div className="mt-2 flex gap-2">
-                <input
-                  id="custom_allergy"
-                  name="custom_allergy"
-                  type="text"
-                  placeholder="Add custom allergy..."
-                  value={customAllergy}
-                  onChange={(e) => setCustomAllergy(e.target.value)}
-                  className="flex-1 rounded-lg border border-stone-300 px-2.5 py-1 text-xs"
-                />
-                <button
-                  type="button"
-                  onClick={addCustomAllergy}
-                  className="rounded-lg border border-stone-300 px-2.5 py-1 text-xs font-medium hover:bg-stone-100"
-                >
-                  Add
-                </button>
-              </div>
-            </div>
-
-            {/* Appliances */}
-            <div>
-              <p className="mb-1.5 text-xs font-medium text-stone-600">
-                Available Appliances & Utensils
-              </p>
-              <div className="flex flex-wrap gap-1.5">
-                {APPLIANCE_OPTIONS.map((appOpt) => {
-                  const active = intake.appliances.includes(appOpt.id)
-                  return (
-                    <button
-                      key={appOpt.id}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => toggleListValue('appliances', appOpt.id)}
-                      className={`rounded-lg border px-2.5 py-1 text-xs transition ${active
-                        ? 'border-emerald-600 bg-emerald-50 font-medium text-emerald-700'
-                        : 'border-stone-200 bg-white text-stone-600'
-                        }`}
-                    >
-                      {appOpt.label}
-                    </button>
-                  )
-                })}
-              </div>
-            </div>
-
-            {/* Cooking time & Budgets */}
-            <div className="grid gap-3 sm:grid-cols-3">
-              <label htmlFor="max_cook_time_min" className="text-xs font-medium text-stone-600">
-                Max Cook Time ({intake.max_cook_time_min} min/day)
-                <input
-                  id="max_cook_time_min"
-                  name="max_cook_time_min"
-                  type="range"
-                  min={0}
-                  max={60}
-                  step={5}
-                  value={intake.max_cook_time_min}
-                  onChange={(e) =>
-                    setIntake({
-                      ...intake,
-                      max_cook_time_min: Number(e.target.value),
-                    })
-                  }
-                  className="mt-2 w-full accent-orange-500"
-                />
-              </label>
+            {/* Weekly & Monthly Budgets (session-scoped, never overwritten by saved profile) */}
+            <div className="grid gap-3 sm:grid-cols-2">
               <label htmlFor="weekly_budget_inr" className="text-xs font-medium text-stone-600">
                 Weekly Food Budget (₹)
                 <input
@@ -1719,6 +1479,320 @@ export default function App() {
           )}
         </section>
       </main>
+
+      {/* Dedicated Profile Modal (explicit Update Profile saves to Supabase or local Guest Draft) */}
+      {showProfileModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-stone-950/40 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="profile-modal-title"
+        >
+          <div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl border border-stone-200 bg-white p-5 shadow-xl">
+            <div className="mb-4 flex items-center justify-between gap-3 border-b border-stone-100 pb-3">
+              <div>
+                <h2 id="profile-modal-title" className="text-base font-semibold text-stone-900">
+                  Student Profile & Dietary Constraints
+                </h2>
+                <p className="text-xs text-stone-500">
+                  {isProfileSignedIn
+                    ? 'Edits stay in a local draft until you click "Update Profile" to save to Supabase.'
+                    : 'Edits save locally to your browser guest draft when you click "Update Profile".'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowProfileModal(false)}
+                aria-label="Close profile dialog"
+                className="rounded-lg p-1.5 text-stone-500 hover:bg-stone-100 hover:text-stone-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {profileFeedback && (
+              <div className="mb-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                {profileFeedback}
+              </div>
+            )}
+
+            <form onSubmit={handleUpdateProfile} className="space-y-4">
+              {/* Body Metrics */}
+              <div className="grid grid-cols-3 gap-3">
+                <label htmlFor="profile_height_cm" className="text-xs font-medium text-stone-600">
+                  Height (cm)
+                  <input
+                    id="profile_height_cm"
+                    name="height_cm"
+                    type="number"
+                    min={100}
+                    max={240}
+                    step="any"
+                    value={draftProfile.height_cm}
+                    onChange={(e) =>
+                      setDraftProfile({
+                        ...draftProfile,
+                        height_cm: e.target.value === '' ? '' : Number(e.target.value),
+                      })
+                    }
+                    className="mt-1 w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm"
+                  />
+                  {draftValidation.fieldErrors.height_cm && (
+                    <span className="mt-0.5 block text-[11px] text-red-600">
+                      {draftValidation.fieldErrors.height_cm}
+                    </span>
+                  )}
+                </label>
+                <label htmlFor="profile_weight_kg" className="text-xs font-medium text-stone-600">
+                  Weight (kg)
+                  <input
+                    id="profile_weight_kg"
+                    name="weight_kg"
+                    type="number"
+                    min={30}
+                    max={220}
+                    step="any"
+                    value={draftProfile.weight_kg}
+                    onChange={(e) =>
+                      setDraftProfile({
+                        ...draftProfile,
+                        weight_kg: e.target.value === '' ? '' : Number(e.target.value),
+                      })
+                    }
+                    className="mt-1 w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm"
+                  />
+                  {draftValidation.fieldErrors.weight_kg && (
+                    <span className="mt-0.5 block text-[11px] text-red-600">
+                      {draftValidation.fieldErrors.weight_kg}
+                    </span>
+                  )}
+                </label>
+                <label htmlFor="profile_age" className="text-xs font-medium text-stone-600">
+                  Age
+                  <input
+                    id="profile_age"
+                    name="age"
+                    type="number"
+                    min={15}
+                    max={90}
+                    value={draftProfile.age}
+                    onChange={(e) =>
+                      setDraftProfile({
+                        ...draftProfile,
+                        age: e.target.value === '' ? '' : Number(e.target.value),
+                      })
+                    }
+                    className="mt-1 w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm"
+                  />
+                  {draftValidation.fieldErrors.age && (
+                    <span className="mt-0.5 block text-[11px] text-red-600">
+                      {draftValidation.fieldErrors.age}
+                    </span>
+                  )}
+                </label>
+              </div>
+
+              <div className="grid grid-cols-3 gap-3">
+                <label htmlFor="profile_sex" className="text-xs font-medium text-stone-600">
+                  Sex
+                  <select
+                    id="profile_sex"
+                    name="sex"
+                    value={draftProfile.sex}
+                    onChange={(e) => setDraftProfile({ ...draftProfile, sex: e.target.value })}
+                    className="mt-1 w-full rounded-lg border border-stone-300 px-2 py-1.5 text-sm"
+                  >
+                    <option value="male">Male</option>
+                    <option value="female">Female</option>
+                    <option value="other">Other</option>
+                  </select>
+                </label>
+                <label htmlFor="profile_activity_level" className="text-xs font-medium text-stone-600">
+                  Activity
+                  <select
+                    id="profile_activity_level"
+                    name="activity_level"
+                    value={draftProfile.activity_level}
+                    onChange={(e) =>
+                      setDraftProfile({ ...draftProfile, activity_level: e.target.value })
+                    }
+                    className="mt-1 w-full rounded-lg border border-stone-300 px-2 py-1.5 text-sm"
+                  >
+                    <option value="sedentary">Sedentary</option>
+                    <option value="light">Light</option>
+                    <option value="moderate">Moderate</option>
+                    <option value="active">Active</option>
+                    <option value="very_active">Very Active</option>
+                  </select>
+                </label>
+                <label htmlFor="profile_goal" className="text-xs font-medium text-stone-600">
+                  Goal
+                  <select
+                    id="profile_goal"
+                    name="goal"
+                    value={draftProfile.goal}
+                    onChange={(e) => setDraftProfile({ ...draftProfile, goal: e.target.value })}
+                    className="mt-1 w-full rounded-lg border border-stone-300 px-2 py-1.5 text-sm"
+                  >
+                    <option value="fat_loss">Fat Loss</option>
+                    <option value="maintenance">Maintenance</option>
+                    <option value="muscle_gain">Muscle Gain</option>
+                  </select>
+                </label>
+              </div>
+
+              {/* Diet */}
+              <div>
+                <p className="mb-1.5 text-xs font-medium text-stone-600">
+                  Dietary Preference
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  {DIET_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      aria-pressed={draftProfile.dietary_preference === opt.id}
+                      onClick={() =>
+                        setDraftProfile({ ...draftProfile, dietary_preference: opt.id })
+                      }
+                      className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition ${draftProfile.dietary_preference === opt.id
+                        ? 'border-orange-500 bg-orange-50 text-orange-700'
+                        : 'border-stone-200 bg-white text-stone-700 hover:bg-stone-50'
+                        }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Allergies */}
+              <div>
+                <p className="mb-1.5 text-xs font-medium text-stone-600">
+                  Allergies & Exclusions
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {Array.from(new Set([...ALLERGY_CHIPS, ...draftProfile.allergies])).map((allergy) => {
+                    const active = draftProfile.allergies.includes(allergy)
+                    return (
+                      <button
+                        key={allergy}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => toggleDraftListValue('allergies', allergy)}
+                        className={`rounded-full border px-3 py-1 text-xs capitalize transition ${active
+                          ? 'border-red-500 bg-red-50 font-medium text-red-700'
+                          : 'border-stone-200 bg-stone-50 text-stone-600'
+                          }`}
+                      >
+                        {allergy}
+                      </button>
+                    )
+                  })}
+                </div>
+                <div className="mt-2 flex gap-2">
+                  <input
+                    id="custom_allergy"
+                    name="custom_allergy"
+                    type="text"
+                    placeholder="Add custom allergy..."
+                    value={customAllergy}
+                    onChange={(e) => setCustomAllergy(e.target.value)}
+                    className="flex-1 rounded-lg border border-stone-300 px-2.5 py-1 text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={addDraftCustomAllergy}
+                    className="rounded-lg border border-stone-300 px-2.5 py-1 text-xs font-medium hover:bg-stone-100"
+                  >
+                    Add
+                  </button>
+                </div>
+              </div>
+
+              {/* Appliances */}
+              <div>
+                <p className="mb-1.5 text-xs font-medium text-stone-600">
+                  Available Appliances & Utensils
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {APPLIANCE_OPTIONS.map((appOpt) => {
+                    const active = draftProfile.appliances.includes(appOpt.id)
+                    return (
+                      <button
+                        key={appOpt.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => toggleDraftListValue('appliances', appOpt.id)}
+                        className={`rounded-lg border px-2.5 py-1 text-xs transition ${active
+                          ? 'border-emerald-600 bg-emerald-50 font-medium text-emerald-700'
+                          : 'border-stone-200 bg-white text-stone-600'
+                          }`}
+                      >
+                        {appOpt.label}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              {/* Max Cook Time */}
+              <div>
+                <label htmlFor="profile_max_cook_time_min" className="block text-xs font-medium text-stone-600">
+                  Max Cook Time ({draftProfile.max_cook_time_min === '' ? 0 : draftProfile.max_cook_time_min} min/day)
+                  <input
+                    id="profile_max_cook_time_min"
+                    name="max_cook_time_min"
+                    type="range"
+                    min={0}
+                    max={60}
+                    step={5}
+                    value={draftProfile.max_cook_time_min === '' ? 0 : draftProfile.max_cook_time_min}
+                    onChange={(e) =>
+                      setDraftProfile({
+                        ...draftProfile,
+                        max_cook_time_min: Number(e.target.value),
+                      })
+                    }
+                    className="mt-2 w-full accent-orange-500"
+                  />
+                </label>
+                {draftValidation.fieldErrors.max_cook_time_min && (
+                  <span className="mt-0.5 block text-[11px] text-red-600">
+                    {draftValidation.fieldErrors.max_cook_time_min}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-stone-100 pt-3">
+                <button
+                  type="button"
+                  onClick={handleResetDemoProfile}
+                  className="rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100"
+                >
+                  Reset Demo Profile
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowProfileModal(false)}
+                    className="rounded-lg border border-stone-300 px-3 py-1.5 text-xs font-medium text-stone-700 hover:bg-stone-100"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={!draftValidation.valid || savingProfile}
+                    className="rounded-lg bg-orange-500 px-4 py-1.5 text-xs font-semibold text-white hover:bg-orange-600 disabled:opacity-50"
+                  >
+                    {savingProfile ? 'Updating...' : 'Update Profile'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
