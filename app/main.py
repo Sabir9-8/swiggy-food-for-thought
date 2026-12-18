@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -45,6 +46,8 @@ from app.profile_store import (
     ProfileStoreProtocol,
     derive_phone_account_key,
     get_profile_store,
+    get_supabase_config_status,
+    inspect_supabase_key_warning,
     reconcile_guest_profile,
     sign_session_token,
     verify_session_token,
@@ -53,6 +56,7 @@ from app.recipes import allocate_recipes
 from data.seed_nutrition import DEFAULT_DB_PATH, seed_database
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 
 
 def _get_db_path() -> Path:
@@ -131,6 +135,9 @@ async def _cache_reaper_loop(interval_seconds: float) -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     seed_database(_get_db_path())
+    supa_warning = inspect_supabase_key_warning()
+    if supa_warning:
+        logger.warning(supa_warning)
     try:
         interval = float(os.getenv("CACHE_SWEEP_INTERVAL_SECONDS", "30"))
     except ValueError:
@@ -178,7 +185,17 @@ async def health_check() -> dict[str, Any]:
         "im_endpoint": gateway.instamart.endpoint_url,
         "food_endpoint": gateway.food.endpoint_url,
         "oauth": gateway.oauth.status_summary(),
+        "supabase": get_supabase_config_status(),
     }
+
+
+def _profile_store_error_response(exc: ProfileStoreError) -> JSONResponse:
+    payload: dict[str, Any] = {"detail": str(exc)}
+    if exc.status_code is not None:
+        payload["upstream_status"] = exc.status_code
+    if exc.code:
+        payload["code"] = exc.code
+    return JSONResponse(status_code=502, content=payload)
 
 
 @app.get("/oauth/status")
@@ -311,7 +328,7 @@ async def phone_login(body: PhoneLoginRequest):
     try:
         existing = await store.get_profile(account_key)
     except ProfileStoreError as exc:
-        return JSONResponse(status_code=502, content={"detail": str(exc)})
+        return _profile_store_error_response(exc)
 
     payload = PhoneLoginResponse(
         authenticated=True,
@@ -341,7 +358,7 @@ async def get_user_profile(request: Request):
     try:
         stored = await store.get_profile(account_key)
     except ProfileStoreError as exc:
-        return JSONResponse(status_code=502, content={"detail": str(exc)})
+        return _profile_store_error_response(exc)
 
     return ProfileResponse(
         authenticated=True,
@@ -366,7 +383,7 @@ async def save_user_profile(request: Request, profile: UserProfileData):
     try:
         stored = await store.upsert_profile(account_key, profile)
     except ProfileStoreError as exc:
-        return JSONResponse(status_code=502, content={"detail": str(exc)})
+        return _profile_store_error_response(exc)
 
     return ProfileResponse(
         authenticated=True,
@@ -397,7 +414,7 @@ async def merge_guest_profile(request: Request, payload: ProfileMergeRequest):
             guest_dirty=payload.guest_dirty,
         )
     except ProfileStoreError as exc:
-        return JSONResponse(status_code=502, content={"detail": str(exc)})
+        return _profile_store_error_response(exc)
 
 
 @app.delete("/profile")
@@ -414,7 +431,7 @@ async def delete_user_profile(request: Request):
     try:
         await store.delete_profile(account_key)
     except ProfileStoreError as exc:
-        return JSONResponse(status_code=502, content={"detail": str(exc)})
+        return _profile_store_error_response(exc)
 
     return {"ok": True, "account_key": account_key, "deleted": True}
 

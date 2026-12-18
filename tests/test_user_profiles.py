@@ -21,6 +21,7 @@ from app.profile_store import (
     derive_phone_account_key,
     derive_swiggy_account_key,
     get_profile_store,
+    inspect_supabase_key_warning,
     sign_session_token,
     verify_session_token,
 )
@@ -353,3 +354,104 @@ def test_oauth_callback_attaches_account_key_and_profile_cookie(
     assert put_res.status_code == 200
     assert put_res.json()["account_key"] == body["account_key"]
     assert client.get("/profile").json()["profile"]["dietary_preference"] == "eggetarian"
+
+
+def test_supabase_403_propagation_header_stripping_logging_and_health_warning(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    seen_headers: list[dict[str, str]] = []
+    secret_key = "sb_secret_super_secret_do_not_expose"
+
+    def permission_denied_handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(request.headers))
+        return httpx.Response(
+            403,
+            json={
+                "code": "42501",
+                "details": "role service_role lacks INSERT/UPDATE",
+                "hint": "Grant the required privileges to the current role with: GRANT SELECT, INSERT, UPDATE ON public.user_profiles TO service_role;",
+                "message": "permission denied for table user_profiles",
+            },
+        )
+
+    monkeypatch.setenv("USE_MOCK_MCP", "true")
+    monkeypatch.setenv("PROFILE_HASH_SECRET", "403-test-secret")
+    monkeypatch.setenv("SUPABASE_URL", "  https://demo.supabase.co/  ")
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", f"  {secret_key}\n ")
+    monkeypatch.setattr(
+        main_mod,
+        "_get_oauth_client",
+        lambda: OAuth2PKCEClient(token_path=tmp_path / "tok.json"),
+    )
+
+    real_get_store = get_profile_store
+    monkeypatch.setattr(
+        main_mod,
+        "_get_profile_store",
+        lambda: real_get_store(http_transport=httpx.MockTransport(permission_denied_handler)),
+    )
+
+    client = TestClient(main_mod.app)
+
+    # First attach session cookie via Swiggy OAuth mock or direct cookie, avoiding GET /profile during phone auth
+    acct_key = derive_phone_account_key("+919876500099")
+    client.cookies.set(SESSION_COOKIE_NAME, sign_session_token(acct_key))
+
+    caplog.clear()
+    with caplog.at_level("ERROR", logger="app.profile_store"):
+        resp = client.put("/profile", json=UserProfileData(weight_kg=71).model_dump())
+
+    assert resp.status_code == 502
+    body = resp.json()
+    assert body["upstream_status"] == 403
+    assert body["code"] == "42501"
+    assert "403" in body["detail"]
+    assert "42501" in body["detail"]
+    assert "permission denied" in body["detail"].lower()
+    assert "service_role" in body["detail"]
+    assert secret_key not in body["detail"]
+
+    # Headers must be stripped of whitespace and carry both apikey + Authorization Bearer
+    assert len(seen_headers) == 1
+    assert seen_headers[0]["apikey"] == secret_key
+    assert seen_headers[0]["authorization"] == f"Bearer {secret_key}"
+
+    # Server log records PostgREST status, code, message, details without leaking the key
+    assert "http_status=403" in caplog.text
+    assert "42501" in caplog.text
+    assert "permission denied for table user_profiles" in caplog.text
+    assert "role service_role lacks INSERT/UPDATE" in caplog.text
+    assert secret_key not in caplog.text
+
+    # Anon JWT or sb_publishable_* key triggers clear warning in health check & RLS diagnostic
+    anon_jwt = _make_jwt({"role": "anon", "iss": "supabase"})
+    monkeypatch.setenv("SUPABASE_SERVICE_ROLE_KEY", anon_jwt)
+    assert "role='anon'" in (inspect_supabase_key_warning() or "")
+    health = client.get("/health").json()
+    assert health["supabase"]["warning"] is not None
+    assert "role='anon'" in health["supabase"]["warning"]
+    assert anon_jwt not in json.dumps(health)
+
+    def rls_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            403,
+            json={
+                "code": "42501",
+                "details": None,
+                "hint": None,
+                "message": 'new row violates row-level security policy for table "user_profiles"',
+            },
+        )
+
+    monkeypatch.setattr(
+        main_mod,
+        "_get_profile_store",
+        lambda: real_get_store(http_transport=httpx.MockTransport(rls_handler)),
+    )
+    rls_resp = client.put("/profile", json=UserProfileData(weight_kg=71).model_dump())
+    assert rls_resp.status_code == 502
+    assert "anon/publishable key" in rls_resp.json()["detail"].lower()
+    assert anon_jwt not in rls_resp.json()["detail"]
+
+    # sb_publishable_ prefix warning also detected
+    assert "sb_publishable_*" in (inspect_supabase_key_warning("sb_publishable_abc123") or "")

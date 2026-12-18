@@ -115,13 +115,17 @@ export default function App() {
   const [draftProfile, setDraftProfile] = useState(() =>
     initialDraft ? initialDraft.profile : { ...INITIAL_PROFILE }
   )
-  const [profileFeedback, setProfileFeedback] = useState('')
+  const [profileFeedback, setProfileFeedback] = useState(null)
   const [savingProfile, setSavingProfile] = useState(false)
   const [customAllergy, setCustomAllergy] = useState('')
   const [phoneInput, setPhoneInput] = useState('')
   const [loggingInPhone, setLoggingInPhone] = useState(false)
   const [oauthStatus, setOauthStatus] = useState(null)
-  const [profileMeta, setProfileMeta] = useState({ source: 'guest', updated_at: null })
+  const [profileMeta, setProfileMeta] = useState({
+    source: 'guest',
+    updated_at: null,
+    syncError: '',
+  })
   const [addresses, setAddresses] = useState([])
   const [addressPage, setAddressPage] = useState(1)
   const [hasMoreAddresses, setHasMoreAddresses] = useState(false)
@@ -146,7 +150,9 @@ export default function App() {
   const openProfileModal = () => {
     setDraftProfile(extractProfileFields(intake))
     setCustomAllergy('')
-    setProfileFeedback('')
+    setProfileFeedback(
+      profileMeta.syncError ? { kind: 'error', text: profileMeta.syncError } : null
+    )
     setShowProfileModal(true)
   }
 
@@ -169,6 +175,7 @@ export default function App() {
 
     try {
       let resolved = null
+      let syncErr = ''
       if (draft && draft.dirty) {
         const mergeRes = await fetch(`${API_BASE}/profile/merge`, {
           method: 'POST',
@@ -181,29 +188,39 @@ export default function App() {
             guest_dirty: true,
           }),
         })
+        const mergeData = await parseJsonSafe(mergeRes)
         if (mergeRes.ok) {
-          const merged = await mergeRes.json()
           resolved = {
-            profile: merged.profile,
-            source: merged.storage_backend || merged.source || 'supabase',
-            updated_at: merged.updated_at,
+            profile: mergeData.profile,
+            source: mergeData.storage_backend || mergeData.source || 'supabase',
+            updated_at: mergeData.updated_at,
           }
+        } else {
+          syncErr = formatApiError(mergeData.detail, 'Could not sync profile with Supabase.')
         }
       }
 
-      if (!resolved) {
+      if (!resolved && !syncErr) {
         const res = await fetch(`${API_BASE}/profile`, { credentials: 'include' })
+        const data = await parseJsonSafe(res)
         if (res.ok) {
-          const data = await res.json()
           resolved = {
             profile: data.profile,
             source: data.source || 'supabase',
             updated_at: data.updated_at || null,
           }
+        } else {
+          syncErr = formatApiError(data.detail, 'Could not load profile from Supabase.')
         }
       }
 
-      if (resolved && resolved.profile) {
+      if (syncErr) {
+        setProfileMeta({
+          source: 'error',
+          updated_at: null,
+          syncError: syncErr,
+        })
+      } else if (resolved && resolved.profile) {
         const hydrated = extractProfileFields(resolved.profile)
         setIntake((prev) => ({
           ...prev,
@@ -213,6 +230,7 @@ export default function App() {
         setProfileMeta({
           source: resolved.source,
           updated_at: resolved.updated_at,
+          syncError: '',
         })
       } else {
         setIntake((prev) => ({
@@ -223,11 +241,16 @@ export default function App() {
         setProfileMeta({
           source: resolved?.source || 'supabase',
           updated_at: null,
+          syncError: '',
         })
       }
       hydratedAccountRef.current = accountKey
-    } catch {
-      // Keep UI usable even if profile fetch fails transiently
+    } catch (err) {
+      setProfileMeta({
+        source: 'error',
+        updated_at: null,
+        syncError: err?.message || 'Unable to reach Supabase profile store.',
+      })
     }
   }
 
@@ -347,10 +370,10 @@ export default function App() {
     clearGuestDraft()
     hydratedAccountRef.current = null
     setGuestMeta({ guest_id: createGuestId(), updated_at: null, dirty: false })
-    setProfileMeta({ source: 'guest', updated_at: null })
+    setProfileMeta({ source: 'guest', updated_at: null, syncError: '' })
     setIntake((prev) => ({ ...prev, ...INITIAL_PROFILE, address_id: null }))
     setDraftProfile({ ...INITIAL_PROFILE })
-    setProfileFeedback('')
+    setProfileFeedback(null)
     setShowProfileModal(false)
     setAddresses([])
     setPlan(null)
@@ -375,10 +398,13 @@ export default function App() {
     setShowRecipes(false)
     setExcludedItems([])
     if (isProfileSignedIn) {
-      setProfileFeedback('Demo defaults loaded — click "Update Profile" to save to your account.')
+      setProfileFeedback({
+        kind: 'info',
+        text: 'Demo defaults loaded — click "Update Profile" to save to your account.',
+      })
     } else {
-      setProfileMeta({ source: 'guest', updated_at: null })
-      setProfileFeedback('Demo defaults restored.')
+      setProfileMeta({ source: 'guest', updated_at: null, syncError: '' })
+      setProfileFeedback({ kind: 'info', text: 'Demo defaults restored.' })
     }
   }
 
@@ -408,9 +434,12 @@ export default function App() {
 
   const handleUpdateProfile = async (e) => {
     e.preventDefault()
-    setProfileFeedback('')
+    setProfileFeedback(null)
     if (!draftValidation.valid) {
-      setProfileFeedback(draftValidation.errors[0] || 'Please fix profile validation errors.')
+      setProfileFeedback({
+        kind: 'error',
+        text: draftValidation.errors[0] || 'Please fix profile validation errors.',
+      })
       return
     }
 
@@ -425,7 +454,13 @@ export default function App() {
       })
       if (!result.ok) {
         if (result.needsAuth) setNeedsAuth(true)
-        setProfileFeedback(formatApiError(result.errors?.[0], 'Failed to update profile.'))
+        const errMsg = formatApiError(result.errors?.[0], 'Failed to update profile.')
+        setProfileFeedback({ kind: 'error', text: errMsg })
+        setProfileMeta((prev) => ({
+          ...prev,
+          source: 'error',
+          syncError: errMsg,
+        }))
         return
       }
       setIntake((prev) => ({ ...prev, ...result.profile }))
@@ -440,10 +475,17 @@ export default function App() {
       setProfileMeta({
         source: result.source,
         updated_at: result.updated_at,
+        syncError: '',
       })
       setShowProfileModal(false)
     } catch (err) {
-      setProfileFeedback(err.message || 'Unable to save profile.')
+      const errMsg = err.message || 'Unable to save profile.'
+      setProfileFeedback({ kind: 'error', text: errMsg })
+      setProfileMeta((prev) => ({
+        ...prev,
+        source: 'error',
+        syncError: errMsg,
+      }))
     } finally {
       setSavingProfile(false)
     }
@@ -738,9 +780,16 @@ export default function App() {
               type="button"
               onClick={openProfileModal}
               aria-label="Open profile settings"
-              className="inline-flex items-center gap-1.5 rounded-full border border-stone-200 bg-stone-50 px-3 py-1 text-xs font-medium text-stone-700 transition hover:border-orange-300 hover:bg-orange-50"
+              title={profileMeta.syncError || 'Edit student profile and dietary constraints'}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition ${profileMeta.syncError || profileMeta.source === 'error'
+                ? 'border-red-300 bg-red-50 text-red-800 hover:bg-red-100'
+                : 'border-stone-200 bg-stone-50 text-stone-700 hover:border-orange-300 hover:bg-orange-50'
+                }`}
             >
-              <User className="h-3.5 w-3.5 text-orange-500" />
+              <User
+                className={`h-3.5 w-3.5 ${profileMeta.syncError || profileMeta.source === 'error' ? 'text-red-600' : 'text-orange-500'
+                  }`}
+              />
               <span>
                 {intake.height_cm}cm · {intake.weight_kg}kg ·{' '}
                 {DIET_OPTIONS.find((d) => d.id === intake.dietary_preference)?.label.split(' ')[0] || intake.dietary_preference}
@@ -748,16 +797,20 @@ export default function App() {
                 {intake.max_cook_time_min}m
               </span>
               <span
-                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${isProfileSignedIn
-                  ? 'bg-emerald-100 text-emerald-700'
-                  : 'bg-stone-200 text-stone-600'
+                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${profileMeta.syncError || profileMeta.source === 'error'
+                  ? 'bg-red-100 text-red-700'
+                  : isProfileSignedIn
+                    ? 'bg-emerald-100 text-emerald-700'
+                    : 'bg-stone-200 text-stone-600'
                   }`}
               >
-                {isProfileSignedIn
-                  ? profileMeta.source === 'supabase'
-                    ? 'Supabase'
-                    : 'Saved'
-                  : 'Guest'}
+                {profileMeta.syncError || profileMeta.source === 'error'
+                  ? 'Save Failed'
+                  : isProfileSignedIn
+                    ? profileMeta.source === 'supabase'
+                      ? 'Supabase'
+                      : 'Saved'
+                    : 'Guest'}
               </span>
             </button>
             <span
@@ -842,12 +895,19 @@ export default function App() {
                     {DIET_OPTIONS.find((d) => d.id === intake.dietary_preference)?.label} ·{' '}
                     {intake.goal.replace('_', ' ')}
                   </span>
-                  <span className="rounded bg-white px-1.5 py-0.5 text-[10px] font-medium text-stone-600 ring-1 ring-stone-200">
-                    {isProfileSignedIn
-                      ? profileMeta.source === 'supabase'
-                        ? 'Supabase'
-                        : 'Account'
-                      : 'Guest Draft'}
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ${profileMeta.syncError || profileMeta.source === 'error'
+                      ? 'bg-red-50 text-red-700 ring-red-200'
+                      : 'bg-white text-stone-600 ring-stone-200'
+                      }`}
+                  >
+                    {profileMeta.syncError || profileMeta.source === 'error'
+                      ? 'Sync Failed'
+                      : isProfileSignedIn
+                        ? profileMeta.source === 'supabase'
+                          ? 'Supabase'
+                          : 'Account'
+                        : 'Guest Draft'}
                   </span>
                 </div>
                 <div className="text-[11px] text-stone-500">
@@ -855,6 +915,11 @@ export default function App() {
                   {intake.appliances.length} utensil(s) · {intake.max_cook_time_min}m max
                   {intake.allergies.length > 0 ? ` · No ${intake.allergies.join(', ')}` : ''}
                 </div>
+                {profileMeta.syncError && (
+                  <div className="text-[11px] font-medium text-red-600">
+                    {profileMeta.syncError}
+                  </div>
+                )}
               </div>
               <button
                 type="button"
@@ -1510,9 +1575,15 @@ export default function App() {
               </button>
             </div>
 
-            {profileFeedback && (
-              <div className="mb-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
-                {profileFeedback}
+            {profileFeedback && profileFeedback.text && (
+              <div
+                role={profileFeedback.kind === 'error' ? 'alert' : 'status'}
+                className={`mb-3 rounded-xl border px-3 py-2 text-xs ${profileFeedback.kind === 'error'
+                  ? 'border-red-200 bg-red-50 text-red-700'
+                  : 'border-amber-200 bg-amber-50 text-amber-800'
+                  }`}
+              >
+                {profileFeedback.text}
               </div>
             )}
 

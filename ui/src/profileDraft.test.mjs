@@ -118,3 +118,20 @@ test('signed-in Update Profile fires exactly one explicit PUT /profile with vali
   assert.deepEqual(calls[0].body.allergies, ['dairy', 'gluten'])
   assert.equal(calls[0].body.weekly_budget_inr, undefined)
 })
+
+test('failed signed-in PUT /profile surfaces Supabase error without reporting synced', async () => {
+  const errMsg = 'Supabase profile save failed (HTTP 403, code 42501): permission denied for table user_profiles.'
+  const res = await commitProfileDraft({
+    draft: { ...INITIAL_PROFILE, weight_kg: 79 },
+    isSignedIn: true,
+    apiBase: '/api',
+    fetchFn: async () => ({
+      ok: false,
+      status: 502,
+      json: async () => ({ detail: errMsg, upstream_status: 403, code: '42501' }),
+    }),
+  })
+  assert.equal(res.ok, false)
+  assert.equal(res.status, 502)
+  assert.equal(res.errors[0], errMsg)
+})

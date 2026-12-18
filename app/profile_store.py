@@ -4,17 +4,20 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, NoReturn, Protocol
 from urllib.parse import quote
 
 import httpx
 
 from app.models import ProfileMergeResponse, UserProfileData
+
+logger = logging.getLogger(__name__)
 
 SESSION_COOKIE_NAME = "fft_account_session"
 _DEFAULT_DEV_SECRET = "dev-local-profile-hash-secret"
@@ -22,6 +25,17 @@ _DEFAULT_DEV_SECRET = "dev-local-profile-hash-secret"
 
 class ProfileStoreError(RuntimeError):
     """Sanitized error raised when Supabase REST profile persistence fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        code: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -132,6 +146,71 @@ def verify_session_token(token: str | None, secret: str | None = None) -> str | 
         return None
 
 
+def _sanitize_secret(text: str | None, secret_key: str) -> str:
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return ""
+    trimmed_secret = (secret_key or "").strip()
+    if trimmed_secret:
+        cleaned = cleaned.replace(trimmed_secret, "[REDACTED]")
+    return cleaned
+
+
+def inspect_supabase_key_warning(key: str | None = None) -> str | None:
+    """
+    Detect common Supabase key misconfigurations (anon / publishable key used on backend)
+    without exposing or logging any secret value.
+    """
+    raw = (os.getenv("SUPABASE_SERVICE_ROLE_KEY", "") if key is None else key).strip()
+    if not raw:
+        return None
+    if raw.startswith("sb_publishable_"):
+        return (
+            "SUPABASE_SERVICE_ROLE_KEY looks like a publishable/anon key (sb_publishable_*); "
+            "RLS writes to public.user_profiles will fail with HTTP 403. "
+            "Configure the backend service_role or sb_secret_* key instead."
+        )
+    if raw.count(".") == 2:
+        try:
+            payload_b64 = raw.split(".")[1]
+            padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+            claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+            if isinstance(claims, dict):
+                role = str(claims.get("role") or "").strip().lower()
+                if role in {"anon", "authenticated"}:
+                    return (
+                        f"SUPABASE_SERVICE_ROLE_KEY is a JWT with role='{role}', not 'service_role'; "
+                        "Supabase RLS will reject backend profile writes with HTTP 403."
+                    )
+        except Exception:
+            return None
+    return None
+
+
+def get_supabase_config_status() -> dict[str, Any]:
+    """Return safe, secret-free Supabase configuration diagnostics for startup and /health."""
+    url = os.getenv("SUPABASE_URL", "").strip()
+    key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    configured = bool(url and key)
+    warning = inspect_supabase_key_warning(key) if key else None
+    key_kind = "unset"
+    if key:
+        if key.startswith("sb_secret_"):
+            key_kind = "sb_secret"
+        elif key.startswith("sb_publishable_"):
+            key_kind = "sb_publishable"
+        elif key.count(".") == 2:
+            key_kind = "jwt"
+        else:
+            key_kind = "custom"
+    return {
+        "backend": "supabase" if configured else "stub",
+        "configured": configured,
+        "key_kind": key_kind,
+        "warning": warning,
+    }
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -147,8 +226,8 @@ class SupabaseProfileStore:
         service_role_key: str,
         http_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        self.base_url = supabase_url.rstrip("/")
-        self.service_role_key = service_role_key
+        self.base_url = supabase_url.strip().rstrip("/")
+        self.service_role_key = service_role_key.strip()
         self.http_transport = http_transport
         self.table_url = f"{self.base_url}/rest/v1/user_profiles"
 
@@ -169,6 +248,79 @@ class SupabaseProfileStore:
             kwargs["transport"] = self.http_transport
         return httpx.AsyncClient(**kwargs)
 
+    def _raise_postgrest_error(self, operation: str, resp: httpx.Response) -> NoReturn:
+        pg_code: str | None = None
+        pg_message = ""
+        pg_details = ""
+        pg_hint = ""
+        try:
+            payload = resp.json()
+        except Exception:
+            payload = None
+
+        if isinstance(payload, dict):
+            raw_code = payload.get("code")
+            pg_code = _sanitize_secret(str(raw_code), self.service_role_key) if raw_code else None
+            pg_message = _sanitize_secret(payload.get("message") or payload.get("error"), self.service_role_key)
+            pg_details = _sanitize_secret(payload.get("details"), self.service_role_key)
+            pg_hint = _sanitize_secret(payload.get("hint"), self.service_role_key)
+        else:
+            pg_message = _sanitize_secret(resp.text[:240], self.service_role_key)
+
+        logger.error(
+            "Supabase profile %s failed: http_status=%s code=%s message=%r details=%r hint=%r",
+            operation,
+            resp.status_code,
+            pg_code,
+            pg_message,
+            pg_details,
+            pg_hint,
+        )
+
+        msg_lower = pg_message.lower()
+        hint_lower = pg_hint.lower()
+        code_suffix = f", code {pg_code}" if pg_code else ""
+        key_warning = inspect_supabase_key_warning(self.service_role_key)
+
+        if resp.status_code == 401:
+            client_msg = (
+                f"Supabase profile {operation} failed (HTTP 401{code_suffix}): "
+                "Invalid Supabase API key or unauthorized credentials."
+            )
+        elif resp.status_code == 403:
+            if key_warning:
+                client_msg = (
+                    f"Supabase profile {operation} failed (HTTP 403{code_suffix}): "
+                    "Backend is configured with an anon/publishable key instead of the service_role/sb_secret key."
+                )
+            elif "permission denied" in msg_lower or "grant " in hint_lower:
+                client_msg = (
+                    f"Supabase profile {operation} failed (HTTP 403{code_suffix}): "
+                    f"{pg_message or 'Permission denied for table public.user_profiles.'} "
+                    "Grant schema/table privileges to service_role (see sql/supabase_user_profiles.sql)."
+                )
+            elif "row-level security" in msg_lower or pg_code == "42501":
+                client_msg = (
+                    f"Supabase profile {operation} failed (HTTP 403{code_suffix}): "
+                    "Row-level security rejected access — verify SUPABASE_SERVICE_ROLE_KEY is your server-side "
+                    "service_role / sb_secret key and service_role grants are applied."
+                )
+            else:
+                client_msg = (
+                    f"Supabase profile {operation} failed (HTTP 403{code_suffix}): "
+                    f"{pg_message or 'Forbidden — verify SUPABASE_SERVICE_ROLE_KEY and public.user_profiles permissions.'}"
+                )
+        elif resp.status_code == 404 or pg_code == "PGRST205":
+            client_msg = (
+                f"Supabase profile {operation} failed (HTTP {resp.status_code}{code_suffix}): "
+                "Table public.user_profiles was not found — run sql/supabase_user_profiles.sql in Supabase."
+            )
+        else:
+            detail_part = pg_message or pg_details or "Unexpected Supabase PostgREST error."
+            client_msg = f"Supabase profile {operation} failed (HTTP {resp.status_code}{code_suffix}): {detail_part}"
+
+        raise ProfileStoreError(client_msg, status_code=resp.status_code, code=pg_code)
+
     async def get_profile(self, account_key: str) -> StoredUserProfile | None:
         encoded_key = quote(account_key, safe="")
         url = f"{self.table_url}?account_key=eq.{encoded_key}&select=account_key,profile_json,updated_at"
@@ -176,10 +328,11 @@ class SupabaseProfileStore:
             async with self._client() as client:
                 resp = await client.get(url, headers=self._headers())
         except httpx.HTTPError as exc:
+            logger.error("Supabase profile lookup HTTP error: %s", type(exc).__name__)
             raise ProfileStoreError(f"Supabase profile lookup failed: {type(exc).__name__}") from exc
 
         if resp.status_code >= 400:
-            raise ProfileStoreError(f"Supabase profile lookup failed with HTTP {resp.status_code}.")
+            self._raise_postgrest_error("lookup", resp)
 
         rows = resp.json()
         if not isinstance(rows, list) or not rows:
@@ -208,10 +361,11 @@ class SupabaseProfileStore:
             async with self._client() as client:
                 resp = await client.post(url, headers=headers, json=body)
         except httpx.HTTPError as exc:
+            logger.error("Supabase profile save HTTP error: %s", type(exc).__name__)
             raise ProfileStoreError(f"Supabase profile save failed: {type(exc).__name__}") from exc
 
         if resp.status_code >= 400:
-            raise ProfileStoreError(f"Supabase profile save failed with HTTP {resp.status_code}.")
+            self._raise_postgrest_error("save", resp)
 
         returned_updated = now_iso
         returned_profile = profile
@@ -237,9 +391,10 @@ class SupabaseProfileStore:
             async with self._client() as client:
                 resp = await client.delete(url, headers=self._headers())
         except httpx.HTTPError as exc:
+            logger.error("Supabase profile delete HTTP error: %s", type(exc).__name__)
             raise ProfileStoreError(f"Supabase profile delete failed: {type(exc).__name__}") from exc
         if resp.status_code >= 400:
-            raise ProfileStoreError(f"Supabase profile delete failed with HTTP {resp.status_code}.")
+            self._raise_postgrest_error("delete", resp)
 
 
 class InMemoryProfileStore:
