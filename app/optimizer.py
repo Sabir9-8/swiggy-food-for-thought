@@ -10,6 +10,8 @@ from app.models import (
     CartPlan,
     DietClassification,
     MacroTargets,
+    MonthlyEssentialsPlan,
+    MonthlyEssentialsRequest,
     PlannedCartItem,
     StudentIntake,
 )
@@ -159,6 +161,25 @@ def _is_cooking_essential(item: CandidateItem) -> bool:
     if item.category == "cooking_essential":
         return True
     return _is_salt_essential(item) or _is_fat_essential(item)
+
+
+def _is_spread_item(item: CandidateItem) -> bool:
+    if _is_fat_essential(item):
+        return True
+    if item.category.lower() == "spreads":
+        return True
+    name_l = item.name.lower()
+    return any(
+        kw in name_l
+        for kw in (
+            *_NON_DAIRY_BUTTERS,
+            "cheese spread",
+            "chocolate spread",
+            "hazelnut spread",
+            "mayonnaise",
+            "spread",
+        )
+    )
 
 
 def get_compatible_recipe_ingredients(intake: StudentIntake) -> list[list[str]]:
@@ -358,6 +379,51 @@ def _build_planned_item(item: CandidateItem, qty: int) -> PlannedCartItem:
     )
 
 
+def _select_salt_and_fat_essentials(
+    budget: float,
+    appliances: Iterable[Appliance],
+    allergies: Iterable[str],
+    all_eligible: list[CandidateItem],
+) -> list[PlannedCartItem]:
+    """Select at most 1 cooking salt and 1 cooking fat/oil within `budget`."""
+    if budget <= 0:
+        return []
+    chosen: list[PlannedCartItem] = []
+    spent = 0.0
+
+    salt_pool = sorted(
+        (it for it in all_eligible if _is_salt_essential(it) and it.price_inr <= budget),
+        key=lambda it: it.price_inr,
+    )
+    if salt_pool:
+        salt_item = salt_pool[0]
+        chosen.append(_build_planned_item(salt_item, 1))
+        spent = round(spent + salt_item.price_inr, 2)
+
+    remaining = round(budget - spent, 2)
+    avail = set(appliances)
+    stove_pan = bool(avail & {"induction", "gas_stove"}) and bool(avail & {"pan", "pot"})
+    dairy_allergic = "dairy" in {a.lower() for a in allergies}
+
+    def _fat_rank(it: CandidateItem) -> tuple[int, int, float]:
+        nl = it.name.lower()
+        is_niche_vegan = (
+            any(k in nl for k in ("vegan", "plant based", "plant-based", "avocado", "buttery spread"))
+            and not dairy_allergic
+        )
+        prefers_oil = stove_pan and "oil" in nl
+        return (0 if is_niche_vegan else 1, 1 if prefers_oil else 0, -it.price_inr)
+
+    fat_pool = [
+        it for it in all_eligible if _is_fat_essential(it) and it.price_inr <= remaining
+    ]
+    if fat_pool:
+        fat_item = max(fat_pool, key=_fat_rank)
+        chosen.append(_build_planned_item(fat_item, 1))
+
+    return chosen
+
+
 def _allocate_monthly_essentials(
     intake: StudentIntake,
     all_eligible: list[CandidateItem],
@@ -377,43 +443,12 @@ def _allocate_monthly_essentials(
     )
     if not has_cookable_groceries:
         return []
-
-    chosen: list[PlannedCartItem] = []
-    spent = 0.0
-
-    salt_pool = sorted(
-        (it for it in all_eligible if _is_salt_essential(it) and it.price_inr <= budget),
-        key=lambda it: it.price_inr,
+    return _select_salt_and_fat_essentials(
+        budget=budget,
+        appliances=intake.appliances,
+        allergies=intake.allergies,
+        all_eligible=all_eligible,
     )
-    if salt_pool:
-        salt_item = salt_pool[0]
-        chosen.append(_build_planned_item(salt_item, 1))
-        spent = round(spent + salt_item.price_inr, 2)
-
-    remaining = round(budget - spent, 2)
-    stove_pan = ("induction" in intake.appliances or "gas_stove" in intake.appliances) and (
-        "pan" in intake.appliances or "pot" in intake.appliances
-    )
-    dairy_allergic = "dairy" in {a.lower() for a in intake.allergies}
-
-    def _fat_rank(it: CandidateItem) -> tuple[int, int, float]:
-        nl = it.name.lower()
-        is_niche_vegan = (
-            any(k in nl for k in ("vegan", "plant based", "plant-based", "avocado", "buttery spread"))
-            and not dairy_allergic
-        )
-        prefers_oil = stove_pan and "oil" in nl
-        # Prefer standard cooking oil / dairy butter first, then lowest price (practical student pack)
-        return (0 if is_niche_vegan else 1, 1 if prefers_oil else 0, -it.price_inr)
-
-    fat_pool = [
-        it for it in all_eligible if _is_fat_essential(it) and it.price_inr <= remaining
-    ]
-    if fat_pool:
-        fat_item = max(fat_pool, key=_fat_rank)
-        chosen.append(_build_planned_item(fat_item, 1))
-
-    return chosen
 
 
 def optimize_cart(
@@ -483,7 +518,11 @@ def optimize_cart(
             calorie_attainment_pct=0.0,
             monthly_essentials=[],
             monthly_essentials_cost_inr=0.0,
-            monthly_essentials_budget_inr=round(float(intake.monthly_essentials_budget_inr), 2),
+            monthly_essentials_budget_inr=(
+                round(float(intake.monthly_essentials_budget_inr), 2)
+                if intake.include_monthly_essentials
+                else 0.0
+            ),
             warnings=warnings,
             mcp_mode=mcp_mode,  # type: ignore[arg-type]
         )
@@ -627,6 +666,30 @@ def optimize_cart(
                 return False
             return qty == 0
         if qty == 0:
+            # Consolidate whole eggs into a single Instamart egg SKU (scale quantity instead of duplicate lines)
+            if (
+                n_eligible >= 4
+                and item.channel == "instamart"
+                and _anchor_type(item) == "egg"
+                and any(
+                    counts[x.item_id] > 0 and x.item_id != item.item_id
+                    for x in eligible
+                    if x.channel == "instamart" and _anchor_type(x) == "egg"
+                )
+            ):
+                return False
+            # Consolidate Instamart spreads (peanut/nut butter, cheese/fat spreads) to 1 SKU
+            if (
+                n_eligible >= 4
+                and item.channel == "instamart"
+                and _is_spread_item(item)
+                and any(
+                    counts[x.item_id] > 0 and x.item_id != item.item_id
+                    for x in eligible
+                    if x.channel == "instamart" and _is_spread_item(x)
+                )
+            ):
+                return False
             # Cap saturated ingredient families (e.g. multiple nearly identical Oats SKUs)
             # during Pass A when diverse alternatives exist so carts aren't all-oats.
             if n_eligible >= 6 and item.channel == "instamart" and any(
@@ -782,12 +845,16 @@ def optimize_cart(
                         continue
                     new_p = total_protein - rem_p + add_p
                     new_cost = round(total_cost - rem.price_inr + add.price_inr, 2)
+                    new_cals = total_calories - rem_c + add_c
                     if new_p < protein_floor or not (budget_min <= new_cost <= budget_max):
                         continue
-                    # Score how close new_p gets to target (100%) + calorie/meal balance
+                    if total_calories >= targets.weekly_calories_kcal * 0.90 and new_cals < targets.weekly_calories_kcal * 0.90:
+                        continue
+                    # Score how close new_p gets to target (100%) while preserving >=90% calories
                     dist_before = abs(total_protein - targets.weekly_protein_g)
                     dist_after = abs(new_p - targets.weekly_protein_g)
-                    improvement = (dist_before - dist_after) + (0.05 * (add_c - rem_c) if total_calories < targets.weekly_calories_kcal else 0.0)
+                    cal_penalty = 0.02 * max(0.0, targets.weekly_calories_kcal * 0.92 - new_cals)
+                    improvement = (dist_before - dist_after) - cal_penalty
                     if improvement > 0 and (best_rebalance is None or improvement > best_rebalance[0]):
                         best_rebalance = (improvement, rem, add)
 
@@ -796,7 +863,12 @@ def optimize_cart(
                     continue
                 trim_p = total_protein - rem_p
                 trim_cost = round(total_cost - rem.price_inr, 2)
-                if trim_p >= targets.weekly_protein_g * 0.92 and trim_cost >= budget_min:
+                trim_cals = total_calories - rem_c
+                if (
+                    trim_p >= targets.weekly_protein_g * 0.92
+                    and trim_cost >= budget_min
+                    and trim_cals >= targets.weekly_calories_kcal * 0.90
+                ):
                     dist_before = abs(total_protein - targets.weekly_protein_g)
                     dist_after = abs(trim_p - targets.weekly_protein_g)
                     improvement = dist_before - dist_after
@@ -810,9 +882,15 @@ def optimize_cart(
             if add_item is not None:
                 add_unit(add_item)
 
-    # Separate 1-month cooking essentials allocation (does not consume weekly protein budget)
-    monthly_essentials = _allocate_monthly_essentials(intake, all_eligible)
-    monthly_essentials_cost = round(sum(p.line_total_inr for p in monthly_essentials), 2)
+    # Separate 1-month cooking essentials allocation only when explicitly enabled on /plan
+    if intake.include_monthly_essentials:
+        monthly_essentials = _allocate_monthly_essentials(intake, all_eligible)
+        monthly_essentials_cost = round(sum(p.line_total_inr for p in monthly_essentials), 2)
+        monthly_essentials_budget = round(float(intake.monthly_essentials_budget_inr), 2)
+    else:
+        monthly_essentials = []
+        monthly_essentials_cost = 0.0
+        monthly_essentials_budget = 0.0
 
     # Phase 4: Build final response
     planned_items: list[PlannedCartItem] = []
@@ -882,7 +960,7 @@ def optimize_cart(
         calorie_attainment_pct=cal_pct,
         monthly_essentials=monthly_essentials,
         monthly_essentials_cost_inr=monthly_essentials_cost,
-        monthly_essentials_budget_inr=round(float(intake.monthly_essentials_budget_inr), 2),
+        monthly_essentials_budget_inr=monthly_essentials_budget,
         warnings=warnings,
         mcp_mode=mcp_mode,  # type: ignore[arg-type]
     )
@@ -1203,5 +1281,233 @@ def reroll_cart_item(
         reroll_message=(
             f"Swapped {target_item.name} → {chosen_qty}x {chosen_cand.name} (same {line_label} line)."
         ),
+        mcp_mode=plan.mcp_mode,
+    )
+
+
+def filter_monthly_candidates(
+    candidates: list[CandidateItem], request: MonthlyEssentialsRequest
+) -> list[CandidateItem]:
+    """Filter Instamart catalog items for the independent monthly essentials planner."""
+    excluded = {eid.strip() for eid in request.excluded_item_ids if eid.strip()}
+    eligible: list[CandidateItem] = []
+    for item in candidates:
+        if item.channel != "instamart" or item.item_id in excluded:
+            continue
+        if not is_diet_compatible(item.diet_classification, request.dietary_preference):
+            continue
+        if not is_allergy_safe(item.allergens, request.allergies):
+            continue
+        if item.prep_time_min > request.max_cook_time_min:
+            continue
+        if not is_appliance_compatible(
+            item.appliance_options, item.requires_fridge, request.appliances
+        ):
+            continue
+        eligible.append(item)
+    return eligible
+
+
+def _is_pantry_staple(item: CandidateItem) -> bool:
+    """Identify dry, shelf-friendly 1-month pantry staples (excludes fresh meat/eggs/curd)."""
+    if _is_cooking_essential(item) or _anchor_type(item) is not None:
+        return False
+    if item.requires_fridge:
+        return False
+    cat = item.category.lower()
+    if cat in {"spreads", "grains", "breakfast_grains", "pulses", "flour", "supplements"}:
+        return True
+    name_l = item.name.lower()
+    return any(
+        kw in name_l
+        for kw in (
+            "oats",
+            "quinoa",
+            "poha",
+            "sattu",
+            "chana",
+            "besan",
+            "dal",
+            "peanut butter",
+            "almond butter",
+            "whey",
+            "honey",
+            "masala",
+            "spice",
+            "turmeric",
+            "pepper",
+            "jeera",
+        )
+    )
+
+
+def optimize_monthly_essentials(
+    request: MonthlyEssentialsRequest,
+    candidates: list[CandidateItem],
+    mcp_mode: str = "mock",
+) -> MonthlyEssentialsPlan:
+    """
+    Independently build a 1-month cooking & pantry essentials cart strictly
+    within `request.monthly_budget_inr`, decoupled from the weekly ±10% plan.
+    """
+    budget = round(float(request.monthly_budget_inr), 2)
+    eligible = filter_monthly_candidates(candidates, request)
+    warnings: list[str] = []
+
+    chosen = _select_salt_and_fat_essentials(
+        budget=budget,
+        appliances=request.appliances,
+        allergies=request.allergies,
+        all_eligible=eligible,
+    )
+    chosen_ids = {p.item.item_id for p in chosen}
+    has_spread = any(_is_spread_item(p.item) for p in chosen)
+    spent = round(sum(p.line_total_inr for p in chosen), 2)
+    remaining = round(max(0.0, budget - spent), 2)
+
+    if request.scope == "pantry_staples" and remaining > 0:
+        pantry_pool = sorted(
+            (
+                it
+                for it in eligible
+                if it.item_id not in chosen_ids and _is_pantry_staple(it) and it.price_inr <= remaining
+            ),
+            key=lambda it: (
+                1 if _is_spread_item(it) else 0,
+                _item_macros(it)[0] / max(1.0, it.price_inr),
+                -it.price_inr,
+            ),
+            reverse=True,
+        )
+        for cand in pantry_pool:
+            if cand.price_inr > remaining:
+                continue
+            if _is_spread_item(cand) and has_spread:
+                continue
+            chosen.append(_build_planned_item(cand, 1))
+            chosen_ids.add(cand.item_id)
+            if _is_spread_item(cand):
+                has_spread = True
+            spent = round(spent + cand.price_inr, 2)
+            remaining = round(max(0.0, budget - spent), 2)
+
+    if not chosen:
+        if eligible:
+            warnings.append(
+                f"No eligible 1-month essentials fit within ₹{budget:.0f} under your appliance/allergy settings."
+            )
+        else:
+            warnings.append(
+                "No Instamart essentials matched your dietary, allergy, appliance, and cook-time constraints."
+            )
+    elif not _has_cooking_appliances(request.appliances) and request.scope == "cooking_basics":
+        warnings.append(
+            "No cooking appliances selected — showing only zero-prep essentials matching your setup."
+        )
+
+    return MonthlyEssentialsPlan(
+        plan_id=f"ess_{uuid.uuid4().hex[:10]}",
+        request=request,
+        items=chosen,
+        total_cost_inr=spent,
+        monthly_budget_inr=budget,
+        remaining_budget_inr=round(max(0.0, budget - spent), 2),
+        within_budget=spent <= budget,
+        scope=request.scope,
+        warnings=warnings,
+        mcp_mode=mcp_mode,  # type: ignore[arg-type]
+    )
+
+
+def reroll_monthly_essential(
+    plan: MonthlyEssentialsPlan,
+    target_item_id: str,
+    candidates: list[CandidateItem],
+    excluded_item_ids: list[str] | None = None,
+) -> MonthlyEssentialsPlan:
+    """Swap a single disliked monthly essential cleanly within `plan.monthly_budget_inr`."""
+    target_row = next((p for p in plan.items if p.item.item_id == target_item_id), None)
+    if target_row is None:
+        kept = plan.model_copy(deep=True)
+        kept.reroll_message = "Selected item was not found in the current monthly essentials list."
+        return kept
+
+    merged_excluded = sorted(
+        {
+            *(eid.strip() for eid in plan.request.excluded_item_ids if eid.strip()),
+            *(eid.strip() for eid in (excluded_item_ids or []) if eid.strip()),
+            target_item_id,
+        }
+    )
+    updated_req = plan.request.model_copy(update={"excluded_item_ids": merged_excluded})
+    eligible = filter_monthly_candidates(candidates, updated_req)
+
+    other_rows = [p for p in plan.items if p.item.item_id != target_item_id]
+    other_ids = {p.item.item_id for p in other_rows}
+    has_other_salt = any(_is_salt_essential(p.item) for p in other_rows)
+    has_other_fat = any(_is_fat_essential(p.item) for p in other_rows)
+    has_other_spread = any(_is_spread_item(p.item) for p in other_rows)
+
+    budget = round(float(plan.monthly_budget_inr), 2)
+    spent_other = round(sum(p.line_total_inr for p in other_rows), 2)
+    remaining = round(max(0.0, budget - spent_other), 2)
+
+    target_item = target_row.item
+    target_is_salt = _is_salt_essential(target_item)
+    target_is_fat = _is_fat_essential(target_item)
+
+    if target_is_salt:
+        pool = [
+            it
+            for it in eligible
+            if it.item_id not in other_ids and _is_salt_essential(it) and it.price_inr <= remaining
+        ]
+        kind_lbl = "salt"
+    elif target_is_fat:
+        pool = [
+            it
+            for it in eligible
+            if it.item_id not in other_ids and _is_fat_essential(it) and it.price_inr <= remaining
+        ]
+        kind_lbl = "cooking fat/oil"
+    else:
+        pool = [
+            it
+            for it in eligible
+            if it.item_id not in other_ids
+            and _is_pantry_staple(it)
+            and not (_is_salt_essential(it) and has_other_salt)
+            and not (_is_fat_essential(it) and has_other_fat)
+            and not (_is_spread_item(it) and has_other_spread)
+            and it.price_inr <= remaining
+        ]
+        kind_lbl = "pantry staple"
+
+    if not pool:
+        kept = plan.model_copy(deep=True)
+        kept.request = updated_req
+        kept.reroll_message = (
+            f"No other {kind_lbl} essential fits inside your ₹{budget:.0f} monthly budget."
+        )
+        return kept
+
+    replacement = (
+        min(pool, key=lambda it: it.price_inr)
+        if (target_is_salt or target_is_fat)
+        else max(pool, key=lambda it: (_item_macros(it)[0] / max(1.0, it.price_inr), -it.price_inr))
+    )
+    new_items = [*other_rows, _build_planned_item(replacement, 1)]
+    new_total = round(sum(p.line_total_inr for p in new_items), 2)
+    return MonthlyEssentialsPlan(
+        plan_id=f"ess_{uuid.uuid4().hex[:10]}",
+        request=updated_req,
+        items=new_items,
+        total_cost_inr=new_total,
+        monthly_budget_inr=budget,
+        remaining_budget_inr=round(max(0.0, budget - new_total), 2),
+        within_budget=new_total <= budget,
+        scope=plan.scope,
+        warnings=[],
+        reroll_message=f"Swapped 1-month essential {target_item.name} → 1x {replacement.name}.",
         mcp_mode=plan.mcp_mode,
     )

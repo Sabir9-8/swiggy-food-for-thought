@@ -20,6 +20,8 @@ Appliance = Literal[
 ChannelMode = Literal["instamart_only", "food_only", "hybrid"]
 ItemChannel = Literal["instamart", "food"]
 DietClassification = Literal["jain", "veg", "eggetarian", "non_veg"]
+EssentialsScope = Literal["cooking_basics", "pantry_staples"]
+SyncSourcePlan = Literal["weekly", "monthly"]
 
 
 class StudentIntake(BaseModel):
@@ -57,6 +59,10 @@ class StudentIntake(BaseModel):
         ge=0,
         le=5000,
         description="Separate monthly budget in INR for 1-month cooking essentials (salt, butter, oil, ghee).",
+    )
+    include_monthly_essentials: bool = Field(
+        default=True,
+        description="When False, /plan computes only the ±10% weekly macro plan and leaves monthly essentials empty.",
     )
     channel_mode: ChannelMode = "hybrid"
     city: str = "Bengaluru"
@@ -215,6 +221,54 @@ class RerollItemRequest(BaseModel):
     excluded_item_ids: list[str] = Field(default_factory=list)
 
 
+class MonthlyEssentialsRequest(BaseModel):
+    """Independent intake parameters for 1-month cooking & pantry essentials planning."""
+
+    dietary_preference: DietaryPreference = "veg"
+    allergies: list[str] = Field(default_factory=list)
+    appliances: list[Appliance] = Field(default_factory=lambda: ["kettle"])
+    max_cook_time_min: int = Field(default=20, ge=0, le=180)
+    monthly_budget_inr: float = Field(default=300.0, gt=0, le=5000)
+    scope: EssentialsScope = "cooking_basics"
+    city: str = "Bengaluru"
+    address_id: str | None = None
+    latitude: float | None = Field(default=None, ge=-90, le=90)
+    longitude: float | None = Field(default=None, ge=-180, le=180)
+    force_refresh: bool = False
+    excluded_item_ids: list[str] = Field(default_factory=list)
+
+    @field_validator("allergies", mode="before")
+    @classmethod
+    def normalize_essentials_allergies(cls, value: list[str] | None) -> list[str]:
+        if not value:
+            return []
+        return sorted({str(a).strip().lower() for a in value if str(a).strip()})
+
+
+class MonthlyEssentialsPlan(BaseModel):
+    """Independent 1-month essentials plan separate from the 7-day ±10% weekly plan."""
+
+    plan_id: str
+    request: MonthlyEssentialsRequest
+    items: list[PlannedCartItem] = Field(default_factory=list)
+    total_cost_inr: float = 0.0
+    monthly_budget_inr: float = 300.0
+    remaining_budget_inr: float = 300.0
+    within_budget: bool = True
+    scope: EssentialsScope = "cooking_basics"
+    warnings: list[str] = Field(default_factory=list)
+    reroll_message: str | None = None
+    mcp_mode: Literal["mock", "live"] = "mock"
+
+
+class RerollEssentialsRequest(BaseModel):
+    """Request to swap a disliked monthly essential within the independent monthly budget."""
+
+    plan: MonthlyEssentialsPlan
+    target_item_id: str
+    excluded_item_ids: list[str] = Field(default_factory=list)
+
+
 class CartSyncItem(BaseModel):
     item_id: str
     name: str
@@ -222,6 +276,7 @@ class CartSyncItem(BaseModel):
     quantity: int = Field(..., ge=1)
     unit_price_inr: float = Field(..., gt=0)
     protein_g: float | None = Field(default=None, ge=0)
+    source_plan: SyncSourcePlan = "weekly"
     spin_id: str | None = None
     restaurant_id: str | None = None
     restaurant_name: str | None = None
@@ -231,7 +286,11 @@ class CartSyncItem(BaseModel):
 
 class CartSyncRequest(BaseModel):
     plan_id: str | None = None
-    items: list[CartSyncItem]
+    items: list[CartSyncItem] = Field(default_factory=list)
+    weekly_items: list[CartSyncItem] | None = None
+    monthly_items: list[CartSyncItem] | None = None
+    include_weekly: bool = True
+    include_monthly: bool = False
     verify_checkout: bool = True
     weekly_budget_inr: float | None = Field(default=None, gt=0)
     monthly_essentials_budget_inr: float = Field(default=0.0, ge=0, le=5000)
@@ -244,6 +303,10 @@ class CartSyncRequest(BaseModel):
 class CartSyncResponse(BaseModel):
     synced: bool
     mcp_mode: Literal["mock", "live"]
+    included_weekly: bool = True
+    included_monthly: bool = False
+    weekly_planned_total_inr: float = 0.0
+    monthly_planned_total_inr: float = 0.0
     instamart_cart_id: str | None = None
     food_cart_id: str | None = None
     instamart_verified_total_inr: float
@@ -253,6 +316,8 @@ class CartSyncResponse(BaseModel):
     live_mutation_executed: bool = False
     resynced: bool = False
     trimmed_items: list[str] = Field(default_factory=list)
+    weekly_trimmed_items: list[str] = Field(default_factory=list)
+    monthly_trimmed_items: list[str] = Field(default_factory=list)
     within_budget_tolerance: bool = True
     details: list[str] = Field(default_factory=list)
 

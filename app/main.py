@@ -21,6 +21,8 @@ from app.models import (
     CartSyncRequest,
     CartSyncResponse,
     MacroTargets,
+    MonthlyEssentialsPlan,
+    MonthlyEssentialsRequest,
     PhoneLoginRequest,
     PhoneLoginResponse,
     ProfileMergeRequest,
@@ -28,6 +30,7 @@ from app.models import (
     ProfileResponse,
     RecipeAllocationRequest,
     RecipeAllocationResponse,
+    RerollEssentialsRequest,
     RerollItemRequest,
     StudentIntake,
     UserProfileData,
@@ -38,7 +41,9 @@ from app.optimizer import (
     filter_candidates,
     item_reroll_group,
     optimize_cart,
+    optimize_monthly_essentials,
     reroll_cart_item,
+    reroll_monthly_essential,
 )
 from app.profile_store import (
     SESSION_COOKIE_NAME,
@@ -614,11 +619,114 @@ async def reroll_plan_item(request: RerollItemRequest):
     )
 
 
+@app.post("/essentials/plan", response_model=MonthlyEssentialsPlan)
+async def create_monthly_essentials_plan(request: MonthlyEssentialsRequest):
+    """Independently compute 1-month cooking & pantry essentials within monthly_budget_inr."""
+    gateway = _get_gateway()
+    try:
+        candidates = await gateway.fetch_candidates(
+            channel_mode="instamart_only",
+            city=request.city,
+            address_id=request.address_id,
+            latitude=request.latitude,
+            longitude=request.longitude,
+            dietary_preference=request.dietary_preference,
+            force_refresh=request.force_refresh,
+        )
+    except OAuthError as exc:
+        return JSONResponse(
+            status_code=401,
+            content={"needs_auth": True, "detail": str(exc)},
+        )
+    except LiveMCPError as exc:
+        status = 429 if "429" in str(exc) else 502
+        return JSONResponse(status_code=status, content={"detail": str(exc)})
+    return optimize_monthly_essentials(
+        request=request,
+        candidates=candidates,
+        mcp_mode=gateway.mode,
+    )
+
+
+@app.post("/essentials/reroll", response_model=MonthlyEssentialsPlan)
+async def reroll_monthly_essentials_item(request: RerollEssentialsRequest):
+    """Swap a disliked 1-month essential independently of the weekly plan."""
+    req = request.plan.request
+    gateway = _get_gateway()
+    try:
+        candidates = await gateway.fetch_candidates(
+            channel_mode="instamart_only",
+            city=req.city,
+            address_id=req.address_id,
+            latitude=req.latitude,
+            longitude=req.longitude,
+            dietary_preference=req.dietary_preference,
+            force_refresh=False,
+        )
+    except OAuthError as exc:
+        return JSONResponse(
+            status_code=401,
+            content={"needs_auth": True, "detail": str(exc)},
+        )
+    except LiveMCPError as exc:
+        status = 429 if "429" in str(exc) else 502
+        return JSONResponse(status_code=status, content={"detail": str(exc)})
+    return reroll_monthly_essential(
+        plan=request.plan,
+        target_item_id=request.target_item_id,
+        candidates=candidates,
+        excluded_item_ids=request.excluded_item_ids,
+    )
+
+
 @app.post("/cart/sync", response_model=CartSyncResponse)
 async def sync_cart(request: CartSyncRequest):
-    """Syncs planned cart items to /im and/or /food MCP, trimming lowest protein/rupee if fees exceed +10%."""
+    """Syncs selected Weekly Plan and/or Monthly Essentials items to /im and/or /food MCP."""
     gateway = _get_gateway()
-    working_items = [it.model_copy() for it in request.items]
+
+    if request.weekly_items is not None or request.monthly_items is not None:
+        selected_weekly = (
+            [it.model_copy(update={"source_plan": "weekly"}) for it in (request.weekly_items or [])]
+            if request.include_weekly
+            else []
+        )
+        selected_monthly = (
+            [it.model_copy(update={"source_plan": "monthly"}) for it in (request.monthly_items or [])]
+            if request.include_monthly
+            else []
+        )
+    else:
+        selected_weekly = (
+            [it.model_copy() for it in request.items if it.source_plan != "monthly"]
+            if request.include_weekly
+            else []
+        )
+        selected_monthly = (
+            [it.model_copy() for it in request.items if it.source_plan == "monthly"]
+            if request.include_monthly
+            else []
+        )
+
+    working_items = [*selected_weekly, *selected_monthly]
+    weekly_planned_total = round(sum(it.unit_price_inr * it.quantity for it in selected_weekly), 2)
+    monthly_planned_total = round(sum(it.unit_price_inr * it.quantity for it in selected_monthly), 2)
+
+    if not working_items:
+        return CartSyncResponse(
+            synced=False,
+            mcp_mode=gateway.mode,  # type: ignore[arg-type]
+            included_weekly=False,
+            included_monthly=False,
+            weekly_planned_total_inr=0.0,
+            monthly_planned_total_inr=0.0,
+            instamart_verified_total_inr=0.0,
+            food_verified_total_inr=0.0,
+            grand_verified_total_inr=0.0,
+            checkout_ready=False,
+            within_budget_tolerance=True,
+            details=["No items selected for sync. Enable include_weekly and/or include_monthly with planned items."],
+        )
+
     try:
         response = await gateway.sync_and_verify(
             items=working_items,
@@ -637,15 +745,46 @@ async def sync_cart(request: CartSyncRequest):
         status = 429 if "429" in str(exc) else 502
         return JSONResponse(status_code=status, content={"detail": str(exc)})
 
-    if request.weekly_budget_inr is None:
+    weekly_cap = (
+        round(request.weekly_budget_inr * 1.10, 2)
+        if (request.include_weekly and selected_weekly and request.weekly_budget_inr is not None)
+        else 0.0
+    )
+    monthly_cap = (
+        round(request.monthly_essentials_budget_inr, 2)
+        if (request.include_monthly and selected_monthly and request.monthly_essentials_budget_inr > 0)
+        else 0.0
+    )
+
+    response.included_weekly = bool(request.include_weekly and selected_weekly)
+    response.included_monthly = bool(request.include_monthly and selected_monthly)
+    response.weekly_planned_total_inr = weekly_planned_total
+    response.monthly_planned_total_inr = monthly_planned_total
+
+    scope_parts: list[str] = []
+    if response.included_weekly:
+        scope_parts.append(f"Weekly Plan ({len(selected_weekly)} items, planned ₹{weekly_planned_total:.2f})")
+    if response.included_monthly:
+        scope_parts.append(f"Monthly Essentials ({len(selected_monthly)} items, planned ₹{monthly_planned_total:.2f})")
+    if scope_parts:
+        response.details.insert(0, f"Sync scope: {' + '.join(scope_parts)}.")
+
+    if weekly_cap <= 0 and monthly_cap <= 0:
         return response
 
-    budget_max = round(
-        request.weekly_budget_inr * 1.10 + request.monthly_essentials_budget_inr, 2
-    )
-    trimmed_items: list[str] = []
+    # Preserve full budget allowance for whichever portion has an explicit cap (if only one side has cap, allow the other side's planned subtotal too)
+    unbounded_part = 0.0
+    if response.included_weekly and weekly_cap <= 0:
+        unbounded_part += weekly_planned_total
+    if response.included_monthly and monthly_cap <= 0:
+        unbounded_part += monthly_planned_total
+    budget_max = round(weekly_cap + monthly_cap + unbounded_part, 2)
 
-    def _trim_one_lowest_value_unit() -> str | None:
+    trimmed_items: list[str] = []
+    weekly_trimmed: list[str] = []
+    monthly_trimmed: list[str] = []
+
+    def _trim_one_lowest_value_unit() -> tuple[str, str] | None:
         if not working_items:
             return None
         worst_idx = min(
@@ -659,11 +798,12 @@ async def sync_cart(request: CartSyncRequest):
         )
         target = working_items[worst_idx]
         name = target.name
+        src = target.source_plan
         if target.quantity > 1:
             target.quantity -= 1
         else:
             working_items.pop(worst_idx)
-        return name
+        return name, src
 
     max_rounds = 12
     rounds = 0
@@ -683,9 +823,14 @@ async def sync_cart(request: CartSyncRequest):
                 ),
             )
             removed_price += working_items[worst_idx].unit_price_inr
-            name = _trim_one_lowest_value_unit()
-            if name:
-                trimmed_items.append(name)
+            trimmed = _trim_one_lowest_value_unit()
+            if trimmed:
+                t_name, t_src = trimmed
+                trimmed_items.append(t_name)
+                if t_src == "monthly":
+                    monthly_trimmed.append(t_name)
+                else:
+                    weekly_trimmed.append(t_name)
             if removed_price >= excess:
                 break
 
@@ -698,12 +843,32 @@ async def sync_cart(request: CartSyncRequest):
             longitude=request.longitude,
         )
 
+    response.included_weekly = bool(request.include_weekly and selected_weekly)
+    response.included_monthly = bool(request.include_monthly and selected_monthly)
+    response.weekly_planned_total_inr = round(
+        sum(it.unit_price_inr * it.quantity for it in working_items if it.source_plan != "monthly"),
+        2,
+    )
+    response.monthly_planned_total_inr = round(
+        sum(it.unit_price_inr * it.quantity for it in working_items if it.source_plan == "monthly"),
+        2,
+    )
+    response.weekly_trimmed_items = weekly_trimmed
+    response.monthly_trimmed_items = monthly_trimmed
+    if scope_parts and not any(d.startswith("Sync scope:") for d in response.details):
+        response.details.insert(0, f"Sync scope: {' + '.join(scope_parts)}.")
+
     if trimmed_items:
         response.resynced = True
         response.trimmed_items = trimmed_items
+        trim_notes: list[str] = []
+        if weekly_trimmed:
+            trim_notes.append(f"Weekly trimmed: {', '.join(weekly_trimmed)}")
+        if monthly_trimmed:
+            trim_notes.append(f"Monthly trimmed: {', '.join(monthly_trimmed)}")
         response.details.append(
-            f"Trimmed {len(trimmed_items)} unit(s) ({', '.join(trimmed_items)}) "
-            f"to stay within +10% cap (INR {budget_max:.2f}) and re-synced."
+            f"Trimmed {len(trimmed_items)} unit(s) ({'; '.join(trim_notes)}) "
+            f"to stay within budget cap (INR {budget_max:.2f}) and re-synced."
         )
 
     response.within_budget_tolerance = response.grand_verified_total_inr <= budget_max
@@ -711,7 +876,7 @@ async def sync_cart(request: CartSyncRequest):
         response.checkout_ready = False
         response.details.append(
             f"Verified total INR {response.grand_verified_total_inr:.2f} still exceeds "
-            f"+10% budget cap INR {budget_max:.2f} after trimming all items."
+            f"budget cap INR {budget_max:.2f} after trimming all items."
         )
     return response
 
