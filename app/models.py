@@ -313,3 +313,62 @@ class RecipeAllocationResponse(BaseModel):
     recipes: list[ScoredRecipe]
     weekly_burn_down_coverage_pct: float
     notes: list[str] = Field(default_factory=list)
+
+
+class UserProfileData(BaseModel):
+    """Persistent user profile fields stored in Supabase (excludes session-only budget/mode/address)."""
+
+    height_cm: float = Field(default=175, ge=100, le=240)
+    weight_kg: float = Field(default=70, ge=30, le=220)
+    age: int = Field(default=21, ge=15, le=90)
+    sex: Sex = "male"
+    activity_level: ActivityLevel = "moderate"
+    goal: FitnessGoal = "muscle_gain"
+    dietary_preference: DietaryPreference = "veg"
+    allergies: list[str] = Field(default_factory=list)
+    appliances: list[Appliance] = Field(default_factory=lambda: ["kettle", "fridge"])
+    max_cook_time_min: int = Field(default=15, ge=0, le=180)
+
+    @field_validator("allergies", mode="before")
+    @classmethod
+    def normalize_profile_allergies(cls, value: list[str] | None) -> list[str]:
+        if not value:
+            return []
+        return sorted({str(a).strip().lower() for a in value if str(a).strip()})
+
+
+class ProfileResponse(BaseModel):
+    authenticated: bool
+    source: Literal["supabase", "stub", "guest"]
+    account_key: str | None = None
+    profile: UserProfileData | None = None
+    updated_at: str | None = None
+
+
+class ProfileMergeRequest(BaseModel):
+    guest_id: str | None = None
+    guest_profile: UserProfileData
+    guest_updated_at: str | None = None
+    guest_dirty: bool = True
+
+
+class ProfileMergeResponse(BaseModel):
+    authenticated: bool = True
+    merged: bool
+    source: Literal["account", "guest_promoted"]
+    storage_backend: Literal["supabase", "stub"]
+    account_key: str
+    profile: UserProfileData
+    updated_at: str
+
+
+class PhoneLoginRequest(BaseModel):
+    phone: str = Field(..., min_length=6, max_length=32)
+
+
+class PhoneLoginResponse(BaseModel):
+    authenticated: bool = True
+    auth_method: Literal["phone"] = "phone"
+    account_key: str
+    has_saved_profile: bool = False
+

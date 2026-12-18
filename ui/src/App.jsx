@@ -78,7 +78,7 @@ const CHANNEL_MODES = [
   { id: 'hybrid', label: 'Hybrid Mix', desc: 'Groceries + Cooked Meals' },
 ]
 
-const INITIAL_INTAKE = {
+const INITIAL_PROFILE = {
   height_cm: 175,
   weight_kg: 70,
   age: 21,
@@ -89,6 +89,10 @@ const INITIAL_INTAKE = {
   allergies: [],
   appliances: ['kettle', 'fridge'],
   max_cook_time_min: 15,
+}
+
+const INITIAL_INTAKE = {
+  ...INITIAL_PROFILE,
   weekly_budget_inr: 1800,
   monthly_essentials_budget_inr: 300,
   channel_mode: 'hybrid',
@@ -99,10 +103,81 @@ const INITIAL_INTAKE = {
   single_restaurant_food: false,
 }
 
+const GUEST_DRAFT_KEY = 'swiggy_fft_guest_draft_v1'
+
+function extractProfileFields(src) {
+  return {
+    height_cm: Number(src.height_cm) || INITIAL_PROFILE.height_cm,
+    weight_kg: Number(src.weight_kg) || INITIAL_PROFILE.weight_kg,
+    age: Number(src.age) || INITIAL_PROFILE.age,
+    sex: src.sex || INITIAL_PROFILE.sex,
+    activity_level: src.activity_level || INITIAL_PROFILE.activity_level,
+    goal: src.goal || INITIAL_PROFILE.goal,
+    dietary_preference: src.dietary_preference || INITIAL_PROFILE.dietary_preference,
+    allergies: Array.isArray(src.allergies) ? src.allergies : [],
+    appliances: Array.isArray(src.appliances) ? src.appliances : ['kettle'],
+    max_cook_time_min:
+      src.max_cook_time_min === '' || src.max_cook_time_min == null
+        ? INITIAL_PROFILE.max_cook_time_min
+        : Number(src.max_cook_time_min),
+  }
+}
+
+function createGuestId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `guest_${crypto.randomUUID()}`
+  }
+  return `guest_${Math.random().toString(36).slice(2, 12)}`
+}
+
+function loadGuestDraft() {
+  try {
+    const raw = window.localStorage.getItem(GUEST_DRAFT_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || !parsed.profile) return null
+    return {
+      guest_id: parsed.guest_id || createGuestId(),
+      updated_at: parsed.updated_at || new Date().toISOString(),
+      dirty: Boolean(parsed.dirty),
+      profile: extractProfileFields(parsed.profile),
+    }
+  } catch {
+    return null
+  }
+}
+
+function saveGuestDraft(draft) {
+  try {
+    window.localStorage.setItem(GUEST_DRAFT_KEY, JSON.stringify(draft))
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function clearGuestDraft() {
+  try {
+    window.localStorage.removeItem(GUEST_DRAFT_KEY)
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export default function App() {
-  const [intake, setIntake] = useState(INITIAL_INTAKE)
+  const initialDraft = typeof window !== 'undefined' ? loadGuestDraft() : null
+  const [intake, setIntake] = useState(() =>
+    initialDraft ? { ...INITIAL_INTAKE, ...initialDraft.profile } : INITIAL_INTAKE
+  )
+  const [guestMeta, setGuestMeta] = useState(() =>
+    initialDraft
+      ? { guest_id: initialDraft.guest_id, updated_at: initialDraft.updated_at, dirty: initialDraft.dirty }
+      : { guest_id: createGuestId(), updated_at: null, dirty: false }
+  )
   const [customAllergy, setCustomAllergy] = useState('')
+  const [phoneInput, setPhoneInput] = useState('')
+  const [loggingInPhone, setLoggingInPhone] = useState(false)
   const [oauthStatus, setOauthStatus] = useState(null)
+  const [profileMeta, setProfileMeta] = useState({ source: 'guest', updated_at: null, saving: false })
   const [addresses, setAddresses] = useState([])
   const [addressPage, setAddressPage] = useState(1)
   const [hasMoreAddresses, setHasMoreAddresses] = useState(false)
@@ -119,14 +194,107 @@ export default function App() {
   const [includeEssentialsInSync, setIncludeEssentialsInSync] = useState(true)
   const [error, setError] = useState('')
   const [needsAuth, setNeedsAuth] = useState(false)
+  const hydratedAccountRef = React.useRef(null)
+  const skipNextAutoSaveRef = React.useRef(true)
+
+  const isProfileSignedIn = Boolean(oauthStatus?.profile_authenticated || oauthStatus?.authenticated)
+  const profileDigest = JSON.stringify(extractProfileFields(intake))
+
+  const hydrateAccountProfile = async (accountKey, resetSessionState = true) => {
+    if (resetSessionState) {
+      setPlan(null)
+      setTargets(null)
+      setSyncResult(null)
+      setRecipeResult(null)
+      setShowRecipes(false)
+      setExcludedItems([])
+      setAddresses([])
+      setIntake((prev) => ({ ...prev, address_id: null }))
+    }
+
+    const draft = loadGuestDraft()
+    // Clear guest draft immediately so subsequent evaluators never inherit stale local state
+    clearGuestDraft()
+    setGuestMeta({ guest_id: createGuestId(), updated_at: null, dirty: false })
+
+    try {
+      let resolved = null
+      if (draft && draft.dirty) {
+        const mergeRes = await fetch(`${API_BASE}/profile/merge`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            guest_id: draft.guest_id,
+            guest_profile: draft.profile,
+            guest_updated_at: draft.updated_at,
+            guest_dirty: true,
+          }),
+        })
+        if (mergeRes.ok) {
+          const merged = await mergeRes.json()
+          resolved = {
+            profile: merged.profile,
+            source: merged.storage_backend || merged.source || 'supabase',
+            updated_at: merged.updated_at,
+          }
+        }
+      }
+
+      if (!resolved) {
+        const res = await fetch(`${API_BASE}/profile`, { credentials: 'include' })
+        if (res.ok) {
+          const data = await res.json()
+          resolved = {
+            profile: data.profile,
+            source: data.source || 'supabase',
+            updated_at: data.updated_at || null,
+          }
+        }
+      }
+
+      if (resolved && resolved.profile) {
+        skipNextAutoSaveRef.current = true
+        setIntake((prev) => ({
+          ...prev,
+          ...extractProfileFields(resolved.profile),
+        }))
+        setProfileMeta({
+          source: resolved.source,
+          updated_at: resolved.updated_at,
+          saving: false,
+        })
+      } else {
+        skipNextAutoSaveRef.current = true
+        setIntake((prev) => ({
+          ...prev,
+          ...INITIAL_PROFILE,
+        }))
+        setProfileMeta({
+          source: resolved?.source || 'supabase',
+          updated_at: null,
+          saving: false,
+        })
+      }
+      hydratedAccountRef.current = accountKey
+    } catch {
+      // Keep UI usable even if profile fetch fails transiently
+    }
+  }
 
   const refreshOAuthStatus = async () => {
     try {
-      const res = await fetch(`${API_BASE}/oauth/status`)
+      const res = await fetch(`${API_BASE}/oauth/status`, { credentials: 'include' })
       if (res.ok) {
         const data = await res.json()
         setOauthStatus(data)
         if (data.authenticated) setNeedsAuth(false)
+        const activeKey = data.account_key || null
+        if (activeKey && hydratedAccountRef.current !== activeKey) {
+          await hydrateAccountProfile(activeKey, hydratedAccountRef.current !== null)
+        } else if (!activeKey) {
+          hydratedAccountRef.current = null
+        }
       }
     } catch {
       // ignore initial status error if backend is starting
@@ -143,6 +311,53 @@ export default function App() {
       window.history.replaceState({}, '', window.location.pathname)
     }
   }, [])
+
+  // Persist guest edits to localStorage while logged out; debounce Supabase PUT while signed in
+  useEffect(() => {
+    if (skipNextAutoSaveRef.current) {
+      skipNextAutoSaveRef.current = false
+      return
+    }
+    const profilePayload = extractProfileFields(intake)
+    if (!isProfileSignedIn) {
+      const nowIso = new Date().toISOString()
+      const nextDraft = {
+        guest_id: guestMeta.guest_id,
+        updated_at: nowIso,
+        dirty: true,
+        profile: profilePayload,
+      }
+      setGuestMeta({ guest_id: nextDraft.guest_id, updated_at: nowIso, dirty: true })
+      saveGuestDraft(nextDraft)
+      setProfileMeta({ source: 'guest', updated_at: nowIso, saving: false })
+      return
+    }
+
+    const timer = window.setTimeout(async () => {
+      setProfileMeta((prev) => ({ ...prev, saving: true }))
+      try {
+        const res = await fetch(`${API_BASE}/profile`, {
+          method: 'PUT',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(profilePayload),
+        })
+        if (res.ok) {
+          const data = await res.json()
+          setProfileMeta({
+            source: data.source || 'supabase',
+            updated_at: data.updated_at,
+            saving: false,
+          })
+        } else {
+          setProfileMeta((prev) => ({ ...prev, saving: false }))
+        }
+      } catch {
+        setProfileMeta((prev) => ({ ...prev, saving: false }))
+      }
+    }, 450)
+    return () => window.clearTimeout(timer)
+  }, [profileDigest, isProfileSignedIn])
 
   const handleLoadAddresses = async (page = 1, append = false) => {
     setLoadingAddresses(true)
@@ -198,10 +413,73 @@ export default function App() {
     )
   }
 
+  const handlePhoneLogin = async (e) => {
+    e.preventDefault()
+    const trimmed = phoneInput.trim()
+    if (!trimmed) return
+    setLoggingInPhone(true)
+    setError('')
+    try {
+      const res = await fetch(`${API_BASE}/auth/phone`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: trimmed }),
+      })
+      const data = await parseJsonSafe(res)
+      if (!res.ok) {
+        throw new Error(formatApiError(data.detail, 'Phone sign-in failed.'))
+      }
+      setPhoneInput('')
+      hydratedAccountRef.current = null
+      await refreshOAuthStatus()
+    } catch (err) {
+      setError(err.message || 'Phone sign-in failed.')
+    } finally {
+      setLoggingInPhone(false)
+    }
+  }
+
   const handleLogout = async () => {
-    await fetch(`${API_BASE}/oauth/logout`, { method: 'POST' })
+    await fetch(`${API_BASE}/oauth/logout`, { method: 'POST', credentials: 'include' })
+    clearGuestDraft()
+    hydratedAccountRef.current = null
+    skipNextAutoSaveRef.current = true
+    setGuestMeta({ guest_id: createGuestId(), updated_at: null, dirty: false })
+    setProfileMeta({ source: 'guest', updated_at: null, saving: false })
+    setIntake((prev) => ({ ...prev, ...INITIAL_PROFILE, address_id: null }))
     setAddresses([])
+    setPlan(null)
+    setTargets(null)
+    setSyncResult(null)
+    setRecipeResult(null)
+    setShowRecipes(false)
+    setExcludedItems([])
     await refreshOAuthStatus()
+  }
+
+  const handleResetDemoProfile = async () => {
+    setError('')
+    clearGuestDraft()
+    skipNextAutoSaveRef.current = true
+    setGuestMeta({ guest_id: createGuestId(), updated_at: null, dirty: false })
+    setIntake((prev) => ({ ...prev, ...INITIAL_PROFILE }))
+    setPlan(null)
+    setTargets(null)
+    setSyncResult(null)
+    setRecipeResult(null)
+    setShowRecipes(false)
+    setExcludedItems([])
+    if (isProfileSignedIn) {
+      try {
+        await fetch(`${API_BASE}/profile`, { method: 'DELETE', credentials: 'include' })
+      } catch {
+        // ignore reset network failure
+      }
+      setProfileMeta({ source: oauthStatus?.auth_method ? 'supabase' : 'guest', updated_at: null, saving: false })
+    } else {
+      setProfileMeta({ source: 'guest', updated_at: null, saving: false })
+    }
   }
 
   const toggleListValue = (field, value) => {
@@ -526,8 +804,29 @@ export default function App() {
               <strong className="uppercase">
                 {plan?.mcp_mode || oauthStatus?.mcp_mode || 'mock'}
               </strong>
-              {oauthStatus?.authenticated ? ' · Signed In' : ''}
+              {oauthStatus?.authenticated
+                ? ' · Swiggy Signed In'
+                : oauthStatus?.profile_authenticated
+                  ? ` · ${oauthStatus.auth_method === 'phone' ? 'Phone Profile' : 'Signed In'}`
+                  : ''}
             </span>
+            <form onSubmit={handlePhoneLogin} className="flex items-center gap-1.5">
+              <input
+                type="tel"
+                aria-label="Phone number for evaluator profile sign-in"
+                placeholder="Phone (+91...)"
+                value={phoneInput}
+                onChange={(e) => setPhoneInput(e.target.value)}
+                className="w-32 rounded-lg border border-stone-300 px-2 py-1 text-xs focus:border-orange-500 focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={loggingInPhone || !phoneInput.trim()}
+                className="rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-xs font-medium text-stone-700 hover:bg-stone-100 disabled:opacity-50"
+              >
+                {loggingInPhone ? 'Switching...' : isProfileSignedIn ? 'Switch Phone' : 'Phone Sign-In'}
+              </button>
+            </form>
             {oauthStatus && !oauthStatus.authenticated && (
               <a
                 href={`${AUTH_BASE}/oauth/login?redirect=true`}
@@ -537,7 +836,7 @@ export default function App() {
                 Sign in with Swiggy
               </a>
             )}
-            {oauthStatus?.authenticated && (
+            {isProfileSignedIn && (
               <button
                 type="button"
                 onClick={handleLogout}
@@ -558,13 +857,29 @@ export default function App() {
             onSubmit={handleSubmit}
             className="space-y-5 rounded-2xl border border-stone-200 bg-white p-5 shadow-sm"
           >
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-base font-semibold text-stone-900">
                 Step 1 · Student Profile & Constraints
               </h2>
-              <span className="rounded-md bg-orange-50 px-2 py-0.5 text-xs font-medium text-orange-700">
-                7-Day Plan
-              </span>
+              <div className="flex items-center gap-1.5">
+                <span className="rounded-md bg-stone-100 px-2 py-0.5 text-[11px] font-medium text-stone-600">
+                  {profileMeta.saving
+                    ? 'Saving...'
+                    : isProfileSignedIn
+                      ? `Synced (${profileMeta.source === 'supabase' ? 'Supabase' : 'Profile'})`
+                      : 'Guest Draft'}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleResetDemoProfile}
+                  className="rounded-md border border-stone-200 bg-white px-2 py-0.5 text-[11px] font-medium text-stone-600 hover:bg-stone-100"
+                >
+                  Reset Demo Profile
+                </button>
+                <span className="rounded-md bg-orange-50 px-2 py-0.5 text-xs font-medium text-orange-700">
+                  7-Day Plan
+                </span>
+              </div>
             </div>
 
             {/* Body Metrics */}

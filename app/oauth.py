@@ -12,6 +12,8 @@ from urllib.parse import urlencode, urlparse
 
 import httpx
 
+from app.profile_store import derive_swiggy_account_key
+
 
 class OAuthError(RuntimeError):
     """Sanitized OAuth 2.1 PKCE error (never includes raw tokens or verifiers)."""
@@ -286,6 +288,7 @@ class OAuth2PKCEClient:
             "scope": saved_record.get("scope"),
             "expires_at": saved_record.get("expires_at"),
             "has_refresh_token": bool(saved_record.get("refresh_token")),
+            "account_key": saved_record.get("account_key"),
         }
 
     def _persist_token_payload(
@@ -295,6 +298,29 @@ class OAuth2PKCEClient:
         token_endpoint: str | None = None,
         client_id: str | None = None,
     ) -> dict[str, Any]:
+        store = self._read_store()
+        tokens_map = store.get("tokens") or {}
+        existing_rec = tokens_map.get(channel) or tokens_map.get("default") or {}
+        existing_key = (
+            existing_rec.get("account_key") if isinstance(existing_rec, dict) else None
+        )
+        raw_user_id = (
+            payload.get("user_id")
+            or payload.get("sub")
+            or payload.get("phone_number")
+            or payload.get("mobile")
+        )
+        account_key = (
+            str(payload["account_key"])
+            if payload.get("account_key")
+            else str(existing_key)
+            if existing_key
+            else derive_swiggy_account_key(
+                user_id=str(raw_user_id) if raw_user_id else None,
+                access_token=str(payload["access_token"]),
+            )
+        )
+
         expires_in = payload.get("expires_in")
         expires_at = (
             round(time.time() + float(expires_in), 2)
@@ -309,9 +335,8 @@ class OAuth2PKCEClient:
             "expires_at": expires_at,
             "token_endpoint": token_endpoint,
             "client_id": client_id,
+            "account_key": account_key,
         }
-        store = self._read_store()
-        tokens_map = store.get("tokens") or {}
         tokens_map[channel] = record
         # Swiggy MCP servers (/im and /food) share a user OAuth session; mirror to "default"
         tokens_map["default"] = record
@@ -369,6 +394,9 @@ class OAuth2PKCEClient:
                 "has_refresh_token": False,
                 "expires_at": None,
                 "scope": self.scope,
+                "account_key": derive_swiggy_account_key(
+                    access_token=os.getenv("SWIGGY_MCP_BEARER_TOKEN", "").strip()
+                ),
             }
         if not rec or not rec.get("access_token"):
             return {
@@ -377,6 +405,7 @@ class OAuth2PKCEClient:
                 "has_refresh_token": False,
                 "expires_at": None,
                 "scope": None,
+                "account_key": None,
             }
         return {
             "authenticated": True,
@@ -384,6 +413,8 @@ class OAuth2PKCEClient:
             "has_refresh_token": bool(rec.get("refresh_token")),
             "expires_at": rec.get("expires_at"),
             "scope": rec.get("scope"),
+            "account_key": rec.get("account_key")
+            or derive_swiggy_account_key(access_token=str(rec["access_token"])),
         }
 
     # ---- refresh & access token retrieval ---------------------------------

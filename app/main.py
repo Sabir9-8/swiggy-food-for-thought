@@ -20,10 +20,16 @@ from app.models import (
     CartSyncRequest,
     CartSyncResponse,
     MacroTargets,
+    PhoneLoginRequest,
+    PhoneLoginResponse,
+    ProfileMergeRequest,
+    ProfileMergeResponse,
+    ProfileResponse,
     RecipeAllocationRequest,
     RecipeAllocationResponse,
     RerollItemRequest,
     StudentIntake,
+    UserProfileData,
 )
 from app.nutrition import NutritionExtractor, compute_macro_targets
 from app.oauth import OAuth2PKCEClient, OAuthError
@@ -32,6 +38,16 @@ from app.optimizer import (
     item_reroll_group,
     optimize_cart,
     reroll_cart_item,
+)
+from app.profile_store import (
+    SESSION_COOKIE_NAME,
+    ProfileStoreError,
+    ProfileStoreProtocol,
+    derive_phone_account_key,
+    get_profile_store,
+    reconcile_guest_profile,
+    sign_session_token,
+    verify_session_token,
 )
 from app.recipes import allocate_recipes
 from data.seed_nutrition import DEFAULT_DB_PATH, seed_database
@@ -45,6 +61,39 @@ def _get_db_path() -> Path:
 
 def _get_oauth_client() -> OAuth2PKCEClient:
     return OAuth2PKCEClient()
+
+
+def _get_profile_store() -> ProfileStoreProtocol:
+    return get_profile_store()
+
+
+def _resolve_active_account_key(
+    request: Request,
+    oauth: OAuth2PKCEClient | None = None,
+) -> str | None:
+    cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
+    from_cookie = verify_session_token(cookie_token)
+    if from_cookie:
+        return from_cookie
+    oauth_client = oauth or _get_oauth_client()
+    summary = oauth_client.status_summary()
+    if summary.get("authenticated") and summary.get("account_key"):
+        return str(summary["account_key"])
+    return None
+
+
+def _attach_session_cookie(response: JSONResponse | RedirectResponse, account_key: str) -> None:
+    token = sign_session_token(account_key)
+    secure = os.getenv("APP_ENV", "development").strip().lower() == "production"
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=secure,
+        max_age=60 * 60 * 24 * 30,
+        path="/",
+    )
 
 
 _GATEWAY_CACHE: dict[tuple[str, str], SwiggyMCPGateway] = {}
@@ -133,13 +182,21 @@ async def health_check() -> dict[str, Any]:
 
 
 @app.get("/oauth/status")
-async def oauth_status() -> dict[str, Any]:
-    """Return safe OAuth authentication status without exposing raw tokens."""
+async def oauth_status(request: Request) -> dict[str, Any]:
+    """Return safe OAuth + profile session status without exposing raw tokens or phones."""
     gateway = _get_gateway()
+    summary = gateway.oauth.status_summary()
+    active_key = _resolve_active_account_key(request, gateway.oauth)
+    auth_method: Literal["phone", "swiggy"] | None = None
+    if active_key:
+        auth_method = "phone" if active_key.startswith("phone:") else "swiggy"
     return {
         "mcp_mode": gateway.mode,
         "redirect_uri": gateway.oauth.redirect_uri,
-        **gateway.oauth.status_summary(),
+        **summary,
+        "profile_authenticated": bool(active_key),
+        "auth_method": auth_method,
+        "account_key": active_key,
     }
 
 
@@ -211,13 +268,19 @@ async def oauth_callback(
             content={"authenticated": False, "error": str(exc)},
         )
     if wants_html:
-        return RedirectResponse(url=f"{ui_url}/?auth=ok", status_code=302)
-    return JSONResponse(status_code=200, content=result)
+        resp = RedirectResponse(url=f"{ui_url}/?auth=ok", status_code=302)
+        if result.get("account_key"):
+            _attach_session_cookie(resp, str(result["account_key"]))
+        return resp
+    resp_json = JSONResponse(status_code=200, content=result)
+    if result.get("account_key"):
+        _attach_session_cookie(resp_json, str(result["account_key"]))
+    return resp_json
 
 
 @app.post("/oauth/logout")
-async def oauth_logout() -> dict[str, Any]:
-    """Best-effort revoke Swiggy MCP token and clear local token store."""
+async def oauth_logout() -> JSONResponse:
+    """Best-effort revoke Swiggy MCP token and clear local token store + session cookie."""
     oauth = _get_oauth_client()
     token = oauth.load_access_token()
     if token:
@@ -231,7 +294,129 @@ async def oauth_logout() -> dict[str, Any]:
             pass
     oauth.clear_tokens()
     _GATEWAY_CACHE.clear()
-    return {"ok": True, "authenticated": False}
+    resp = JSONResponse(status_code=200, content={"ok": True, "authenticated": False, "profile_authenticated": False})
+    resp.delete_cookie(SESSION_COOKIE_NAME, path="/")
+    return resp
+
+
+@app.post("/auth/phone", response_model=PhoneLoginResponse)
+async def phone_login(body: PhoneLoginRequest):
+    """Attach a signed HttpOnly session cookie keyed by HMAC-SHA256 phone hash."""
+    try:
+        account_key = derive_phone_account_key(body.phone)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    store = _get_profile_store()
+    try:
+        existing = await store.get_profile(account_key)
+    except ProfileStoreError as exc:
+        return JSONResponse(status_code=502, content={"detail": str(exc)})
+
+    payload = PhoneLoginResponse(
+        authenticated=True,
+        auth_method="phone",
+        account_key=account_key,
+        has_saved_profile=existing is not None,
+    )
+    resp = JSONResponse(status_code=200, content=payload.model_dump())
+    _attach_session_cookie(resp, account_key)
+    return resp
+
+
+@app.get("/profile", response_model=ProfileResponse)
+async def get_user_profile(request: Request):
+    """Fetch canonical saved profile from Supabase when signed in, else guest status."""
+    account_key = _resolve_active_account_key(request)
+    if not account_key:
+        return ProfileResponse(
+            authenticated=False,
+            source="guest",
+            account_key=None,
+            profile=None,
+            updated_at=None,
+        )
+
+    store = _get_profile_store()
+    try:
+        stored = await store.get_profile(account_key)
+    except ProfileStoreError as exc:
+        return JSONResponse(status_code=502, content={"detail": str(exc)})
+
+    return ProfileResponse(
+        authenticated=True,
+        source=store.backend,
+        account_key=account_key,
+        profile=stored.profile if stored else None,
+        updated_at=stored.updated_at if stored else None,
+    )
+
+
+@app.put("/profile", response_model=ProfileResponse)
+async def save_user_profile(request: Request, profile: UserProfileData):
+    """Upsert the signed-in user's profile in Supabase."""
+    account_key = _resolve_active_account_key(request)
+    if not account_key:
+        return JSONResponse(
+            status_code=401,
+            content={"needs_auth": True, "detail": "Sign in required to persist profile."},
+        )
+
+    store = _get_profile_store()
+    try:
+        stored = await store.upsert_profile(account_key, profile)
+    except ProfileStoreError as exc:
+        return JSONResponse(status_code=502, content={"detail": str(exc)})
+
+    return ProfileResponse(
+        authenticated=True,
+        source=store.backend,
+        account_key=account_key,
+        profile=stored.profile,
+        updated_at=stored.updated_at,
+    )
+
+
+@app.post("/profile/merge", response_model=ProfileMergeResponse)
+async def merge_guest_profile(request: Request, payload: ProfileMergeRequest):
+    """Reconcile a logged-out guest draft with Supabase on sign-in."""
+    account_key = _resolve_active_account_key(request)
+    if not account_key:
+        return JSONResponse(
+            status_code=401,
+            content={"needs_auth": True, "detail": "Sign in required to merge profile."},
+        )
+
+    store = _get_profile_store()
+    try:
+        return await reconcile_guest_profile(
+            store=store,
+            account_key=account_key,
+            guest_profile=payload.guest_profile,
+            guest_updated_at=payload.guest_updated_at,
+            guest_dirty=payload.guest_dirty,
+        )
+    except ProfileStoreError as exc:
+        return JSONResponse(status_code=502, content={"detail": str(exc)})
+
+
+@app.delete("/profile")
+async def delete_user_profile(request: Request):
+    """Reset/remove the signed-in user's persisted profile (useful for demo reset)."""
+    account_key = _resolve_active_account_key(request)
+    if not account_key:
+        return JSONResponse(
+            status_code=401,
+            content={"needs_auth": True, "detail": "Sign in required to reset profile."},
+        )
+
+    store = _get_profile_store()
+    try:
+        await store.delete_profile(account_key)
+    except ProfileStoreError as exc:
+        return JSONResponse(status_code=502, content={"detail": str(exc)})
+
+    return {"ok": True, "account_key": account_key, "deleted": True}
 
 
 @app.get("/locations/addresses", response_model=AddressListResponse)
