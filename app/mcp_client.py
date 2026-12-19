@@ -579,7 +579,7 @@ class BaseSwiggyMCPClient:
             if "soy" not in allergies_set:
                 if has_cook_heat:
                     _add("soya chunks")
-                if has_fridge and has_stove_pan and ("dairy" in allergies_set or dietary_preference in {"veg", "jain"}):
+                if has_fridge and has_stove_pan and "dairy" in allergies_set:
                     _add("tofu")
 
             # 2. Raw dry staples & carbs (oats / chana / dal / quinoa)
@@ -599,15 +599,25 @@ class BaseSwiggyMCPClient:
                 if has_stove_pan or appliances_set is None:
                     _add("dal")
 
-            # 3. Cooking essentials respecting dairy allergy & fridge
-            if "dairy" not in allergies_set and has_fridge:
-                _add("butter")
-            elif has_stove_pan:
-                _add("cooking oil")
-            _add("salt")
+            # 3. Always reserve cooking essentials (oil/butter + salt) so Cooking Basics never drops salt
+            essential_queries: list[str] = []
+            if has_stove_pan:
+                essential_queries.append("cooking oil")
+            elif "dairy" not in allergies_set and has_fridge:
+                essential_queries.append("butter")
+            essential_queries.append("salt")
+
+            combined: list[str] = []
+            max_food_slots = max(1, 6 - len(essential_queries))
+            for q in queries[:max_food_slots]:
+                if q not in combined:
+                    combined.append(q)
+            for q in essential_queries:
+                if q not in combined:
+                    combined.append(q)
 
             # Keep batch compact to avoid HTTP 429 rate-limits
-            return queries[:6]
+            return combined[:6]
 
         if self.channel == "food":
             if dietary_preference == "non_veg":

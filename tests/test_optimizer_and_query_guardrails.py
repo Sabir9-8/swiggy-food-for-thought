@@ -57,15 +57,15 @@ def test_dynamic_mcp_query_pruning_by_diet_allergies_and_appliances(
     assert "butter" not in q_egg_df
     assert "chicken" not in q_egg_df
 
-    # 4. Veg + gluten allergy -> injects chana/dal dry staples cleanly
+    # 4. Veg + gluten allergy -> injects chana/dal dry staples AND still reserves salt + oil/butter
     q_veg_gf = gw.instamart._default_live_queries(
         dietary_preference="veg",
         allergies=["gluten"],
-        appliances=["kettle", "induction", "pot", "fridge"],
+        appliances=["kettle", "induction", "pan", "fridge"],
     )
     assert "chana" in q_veg_gf
-    assert "dal" in q_veg_gf
-    assert "curd" in q_veg_gf
+    assert "salt" in q_veg_gf
+    assert "cooking oil" in q_veg_gf or "butter" in q_veg_gf
 
     # 5. Food queries respect allergies & diet
     f_veg_df = gw.food._default_live_queries(dietary_preference="veg", allergies=["dairy"])
@@ -296,6 +296,38 @@ def test_hybrid_single_restaurant_compatibility_and_post_rebalance_band_flag() -
     assert len(plan.instamart_items) > 0
     assert len(plan.food_items) > 0
     assert all(p.item.restaurant_id == "r_student" for p in plan.food_items)
+
+    # 1b. Consolidate multiple pack-size variants of the same product family (1 kg / 500 g / 250 g)
+    chana_1k = CandidateItem(
+        item_id="CHANA_1K", name="Supreme Harvest Brown Chana", channel="instamart",
+        category="pulses", pack_or_portion="1 kg", price_inr=119.0,
+        diet_classification="jain", allergens=[], max_weekly_units=2,
+        nutrition=NutritionBreakdown(calories_kcal=3600.0, protein_g=210.0, carbs_g=600.0, fat_g=50.0, source="ifct_indb_fuzzy"),
+    )
+    chana_500 = CandidateItem(
+        item_id="CHANA_500", name="Supreme Harvest Brown Chana", channel="instamart",
+        category="pulses", pack_or_portion="500 g", price_inr=62.0,
+        diet_classification="jain", allergens=[], max_weekly_units=2,
+        nutrition=NutritionBreakdown(calories_kcal=1800.0, protein_g=105.0, carbs_g=300.0, fat_g=25.0, source="ifct_indb_fuzzy"),
+    )
+    chana_250 = CandidateItem(
+        item_id="CHANA_250", name="Supreme Harvest Brown Chana", channel="instamart",
+        category="pulses", pack_or_portion="250 g", price_inr=43.0,
+        diet_classification="jain", allergens=[], max_weekly_units=2,
+        nutrition=NutritionBreakdown(calories_kcal=900.0, protein_g=52.5, carbs_g=150.0, fat_g=12.5, source="ifct_indb_fuzzy"),
+    )
+    dedupe_plan = optimize_cart(
+        StudentIntake(
+            height_cm=175, weight_kg=72, age=21, dietary_preference="veg",
+            appliances=["kettle"], weekly_budget_inr=700, include_monthly_essentials=False,
+            channel_mode="instamart_only",
+        ),
+        [chana_1k, chana_500, chana_250, im_oats, im_soya],
+        compute_macro_targets(StudentIntake(height_cm=175, weight_kg=72, age=21, weekly_budget_inr=700)),
+        mcp_mode="mock",
+    )
+    brown_chana_rows = [p for p in dedupe_plan.items if "brown chana" in p.item.name.lower()]
+    assert len(brown_chana_rows) <= 1
 
     # 2. Verify below_band_after_rebalance flag when excess protein rebalance leaves spend below 0.90 * budget
     huge_protein_item = CandidateItem(

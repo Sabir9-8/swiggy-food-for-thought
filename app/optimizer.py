@@ -201,6 +201,18 @@ def _item_macros(item: CandidateItem) -> tuple[float, float, float, float]:
     )
 
 
+def _product_family_key(item: CandidateItem) -> str:
+    """Normalize SKU name ignoring pack-size suffixes so 1kg/500g/250g variants consolidate."""
+    name_l = item.name.lower()
+    stripped = re.sub(
+        r"\b\d+(?:\.\d+)?\s*(kg|kgs|g|gm|gms|grams|l|ltr|ltrs|litre|liter|ml|pcs|pc|pieces|eggs|egg|pack|packs)\b",
+        " ",
+        name_l,
+    )
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", stripped)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def _anchor_type(item: CandidateItem) -> str | None:
     """Identify core whole-food protein anchors: eggs, chicken, or fish."""
     text = f"{item.name} {item.category}".lower()
@@ -812,6 +824,19 @@ def optimize_cart(
             return min(eff_max, 4, max(2, (eff_max + 1) // 2))
         return eff_max
 
+    def _has_selected_family_sibling(item: CandidateItem) -> bool:
+        """True when an Instamart item shares a product family with another SKU already in the cart."""
+        if n_eligible < 4 or item.channel != "instamart" or counts[item.item_id] > 0:
+            return False
+        fam = _product_family_key(item)
+        return any(
+            counts[x.item_id] > 0
+            and x.item_id != item.item_id
+            and x.channel == "instamart"
+            and _product_family_key(x) == fam
+            for x in eligible
+        )
+
     def _passes_variety_cap(item: CandidateItem) -> bool:
         qty = counts[item.item_id]
         if _is_cooking_essential(item):
@@ -845,6 +870,9 @@ def optimize_cart(
                     if x.channel == "instamart" and _is_spread_item(x)
                 )
             ):
+                return False
+            # Consolidate pack-size duplicates of the same Instamart product (e.g. Brown Chana 1kg / 500g / 250g)
+            if _has_selected_family_sibling(item):
                 return False
             # Cap saturated ingredient families (e.g. multiple nearly identical Oats SKUs)
             # during Pass A when diverse alternatives exist so carts aren't all-oats.
@@ -901,6 +929,16 @@ def optimize_cart(
             food_or_macro_candidates = [it for it in affordable if not _is_cooking_essential(it)]
             pool = food_or_macro_candidates if food_or_macro_candidates else affordable
 
+            # Avoid adding a second pack-size variant of the same Instamart product
+            if not enforce_variety and n_eligible >= 4:
+                non_dup_pack = [
+                    it for it in pool if not _has_selected_family_sibling(it)
+                ]
+                if non_dup_pack:
+                    pool = non_dup_pack
+                elif total_cost >= budget_min:
+                    break
+
             # Once weekly protein is near/at 100%, avoid crossing the 108% protein ceiling while topping up budget/calories
             if total_protein >= targets.weekly_protein_g * 0.96:
                 non_overshoot = [
@@ -949,7 +987,10 @@ def optimize_cart(
                 break
             in_cart = [by_id[iid] for iid, qty in counts.items() if qty > 0]
             candidates_up = [
-                it for it in eligible if counts[it.item_id] < _effective_max_units(it)
+                it
+                for it in eligible
+                if counts[it.item_id] < _effective_max_units(it)
+                and not _has_selected_family_sibling(it)
             ]
             best_swap: tuple[float, CandidateItem, CandidateItem] | None = None
             for rem in in_cart:
@@ -1007,6 +1048,7 @@ def optimize_cart(
                 for it in eligible
                 if counts[it.item_id] < _effective_max_units(it)
                 and not _is_cooking_essential(it)
+                and not _has_selected_family_sibling(it)
             ]
             best_rebalance: tuple[float, CandidateItem, CandidateItem | None] | None = None
             for rem in in_cart:
@@ -1670,6 +1712,7 @@ def optimize_monthly_essentials(
         all_eligible=eligible,
     )
     chosen_ids = {p.item.item_id for p in chosen}
+    chosen_families = {_product_family_key(p.item) for p in chosen}
     has_spread = any(_is_spread_item(p.item) for p in chosen)
     spent = round(sum(p.line_total_inr for p in chosen), 2)
     remaining = round(max(0.0, budget - spent), 2)
@@ -1693,8 +1736,12 @@ def optimize_monthly_essentials(
                 continue
             if _is_spread_item(cand) and has_spread:
                 continue
+            fam = _product_family_key(cand)
+            if fam in chosen_families:
+                continue
             chosen.append(_build_planned_item(cand, 1))
             chosen_ids.add(cand.item_id)
+            chosen_families.add(fam)
             if _is_spread_item(cand):
                 has_spread = True
             spent = round(spent + cand.price_inr, 2)

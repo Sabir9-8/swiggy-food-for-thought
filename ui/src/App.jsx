@@ -1293,6 +1293,8 @@ export default function App() {
             </span>
             <form onSubmit={handlePhoneLogin} className="flex items-center gap-1.5">
               <input
+                id="phone_login_input"
+                name="phone"
                 type="tel"
                 aria-label="Phone number for evaluator profile sign-in"
                 placeholder="Phone (+91...)"
@@ -1751,8 +1753,13 @@ export default function App() {
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
                         {monthlyEssentials.plan?.items?.length > 0 && (
-                          <label className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1 text-[11px] text-stone-700">
+                          <label
+                            htmlFor="include_monthly_in_sync"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1 text-[11px] text-stone-700"
+                          >
                             <input
+                              id="include_monthly_in_sync"
+                              name="include_monthly_in_sync"
                               type="checkbox"
                               checked={cartSync.includeMonthlyWithWeekly}
                               onChange={(e) =>
@@ -2097,8 +2104,13 @@ export default function App() {
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
                         {weeklyPlan.plan?.items?.length > 0 && (
-                          <label className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1 text-[11px] text-stone-700">
+                          <label
+                            htmlFor="include_weekly_in_sync"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-stone-200 bg-stone-50 px-2.5 py-1 text-[11px] text-stone-700"
+                          >
                             <input
+                              id="include_weekly_in_sync"
+                              name="include_weekly_in_sync"
                               type="checkbox"
                               checked={cartSync.includeWeeklyWithMonthly}
                               onChange={(e) =>
@@ -2260,7 +2272,7 @@ export default function App() {
               </div>
             )}
 
-            <form onSubmit={handleUpdateProfile} className="space-y-4">
+            <form onSubmit={handleUpdateProfile} noValidate className="space-y-4">
               {/* Body Metrics */}
               <div className="grid grid-cols-3 gap-3">
                 <label htmlFor="profile_height_cm" className="text-xs font-medium text-stone-600">
@@ -2268,16 +2280,14 @@ export default function App() {
                   <input
                     id="profile_height_cm"
                     name="height_cm"
-                    type="number"
-                    min={100}
-                    max={240}
-                    step="any"
+                    type="text"
+                    inputMode="decimal"
                     value={draftProfile.height_cm}
                     onChange={(e) =>
-                      setDraftProfile({
-                        ...draftProfile,
-                        height_cm: e.target.value === '' ? '' : Number(e.target.value),
-                      })
+                      setDraftProfile((prev) => ({
+                        ...prev,
+                        height_cm: e.target.value,
+                      }))
                     }
                     className="mt-1 w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm"
                   />
@@ -2292,16 +2302,14 @@ export default function App() {
                   <input
                     id="profile_weight_kg"
                     name="weight_kg"
-                    type="number"
-                    min={30}
-                    max={220}
-                    step="any"
+                    type="text"
+                    inputMode="decimal"
                     value={draftProfile.weight_kg}
                     onChange={(e) =>
-                      setDraftProfile({
-                        ...draftProfile,
-                        weight_kg: e.target.value === '' ? '' : Number(e.target.value),
-                      })
+                      setDraftProfile((prev) => ({
+                        ...prev,
+                        weight_kg: e.target.value,
+                      }))
                     }
                     className="mt-1 w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm"
                   />
@@ -2316,15 +2324,14 @@ export default function App() {
                   <input
                     id="profile_age"
                     name="age"
-                    type="number"
-                    min={15}
-                    max={90}
+                    type="text"
+                    inputMode="numeric"
                     value={draftProfile.age}
                     onChange={(e) =>
-                      setDraftProfile({
-                        ...draftProfile,
-                        age: e.target.value === '' ? '' : Number(e.target.value),
-                      })
+                      setDraftProfile((prev) => ({
+                        ...prev,
+                        age: e.target.value,
+                      }))
                     }
                     className="mt-1 w-full rounded-lg border border-stone-300 px-2.5 py-1.5 text-sm"
                   />
