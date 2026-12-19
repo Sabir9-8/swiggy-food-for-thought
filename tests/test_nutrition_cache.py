@@ -204,4 +204,59 @@ def test_real_swiggy_oats_and_declared_protein_claims(tmp_path: Path) -> None:
     assert drum.parsed_weight_g == pytest.approx(180.0, abs=10.0)
 
 
+def test_oil_calorie_sanity_bounds_and_stale_cache_invalidation(seeded_db: Path) -> None:
+    """Per-100g/100ml sanity caps prevent 500ml cooking oil from returning >4500 kcal
+    and auto-invalidate/recompute stale 13,260 kcal cache anomalies."""
+    import sqlite3
+    import time
+
+    extractor = NutritionExtractor(db_path=seeded_db)
+    cache_key = "v3|fortune sunlite refined sunflower oil|500 ml"
+    with sqlite3.connect(seeded_db) as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO nutrition_cache (
+                cache_key, item_name, pack_or_portion,
+                calories_kcal, protein_g, carbs_g, fat_g, fiber_g,
+                source, confidence, matched_reference_name,
+                parsed_weight_g, parsed_count, cached_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                cache_key,
+                "Fortune Sunlite Refined Sunflower Oil",
+                "500 ml",
+                13260.0,
+                0.0,
+                0.0,
+                1500.0,
+                0.0,
+                "ifct_indb_fuzzy",
+                0.9,
+                "Cooking Oil",
+                1500.0,
+                None,
+                time.time(),
+            ),
+        )
+        conn.commit()
+
+    oil = extractor.extract(
+        "Fortune Sunlite Refined Sunflower Oil",
+        "500 ml",
+        description="Refined oil pouch. Also available in 3 x 500 ml family pack.",
+    )
+    assert oil.source != "cache"
+    assert oil.parsed_weight_g == pytest.approx(500.0, abs=1.0)
+    assert oil.calories_kcal <= 4500.0
+    assert oil.calories_kcal == pytest.approx(4420.0, abs=5.0)
+    assert oil.protein_g <= 10.0
+
+    # Clean value is now cached safely
+    oil_cached = extractor.extract("Fortune Sunlite Refined Sunflower Oil", "500 ml")
+    assert oil_cached.source == "cache"
+    assert oil_cached.calories_kcal <= 4500.0
+
+
+
 

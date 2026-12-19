@@ -532,6 +532,7 @@ async def create_nutrition_plan(intake: StudentIntake):
             allergies=intake.allergies,
             appliances=intake.appliances,
             force_refresh=intake.force_refresh,
+            include_monthly_essentials=intake.include_monthly_essentials,
         )
     except OAuthError as exc:
         return JSONResponse(
@@ -568,6 +569,7 @@ async def reroll_plan_item(request: RerollItemRequest):
             allergies=intake.allergies,
             appliances=intake.appliances,
             force_refresh=False,
+            include_monthly_essentials=intake.include_monthly_essentials,
         )
     except OAuthError as exc:
         return JSONResponse(

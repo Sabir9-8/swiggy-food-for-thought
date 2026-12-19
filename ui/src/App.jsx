@@ -1439,7 +1439,7 @@ export default function App() {
                     >
                       Monthly Essentials
                     </button>{' '}
-                    tab so they never distort your weekly budget band.
+                    tab so they don&apos;t distort your weekly budget band.
                   </p>
                 </div>
 
@@ -1832,9 +1832,9 @@ export default function App() {
                       {weeklyPlan.plan.items.map((row) => (
                         <div
                           key={`${row.item.channel}:${row.item.item_id}`}
-                          className="flex flex-wrap items-center justify-between gap-3 py-3"
+                          className="flex items-start justify-between gap-4 py-3"
                         >
-                          <div>
+                          <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center gap-2">
                               <span
                                 className={`rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${row.item.channel === 'instamart'
@@ -1868,13 +1868,13 @@ export default function App() {
                               )}
                             </div>
                           </div>
-                          <div className="flex items-center gap-3 text-right">
-                            <div>
-                              <div className="text-sm font-semibold">
-                                ₹{Number(row.line_total_inr || 0).toFixed(0)}
+                          <div className="flex shrink-0 items-center gap-3 text-right">
+                            <div className="whitespace-nowrap tabular-nums">
+                              <div className="text-sm font-semibold text-stone-900">
+                                {`₹${Number(row.line_total_inr || 0).toFixed(0)}`}
                               </div>
                               <div className="text-[11px] text-stone-400">
-                                ₹{Number(row.item.price_inr || 0).toFixed(0)} / unit
+                                {`₹${Number(row.item.price_inr || 0).toFixed(0)} / unit`}
                               </div>
                             </div>
                             <button
@@ -2163,9 +2163,9 @@ export default function App() {
                       {monthlyEssentials.plan.items.map((row) => (
                         <div
                           key={`ess:${row.item.item_id}`}
-                          className="flex flex-wrap items-center justify-between gap-3 py-3"
+                          className="flex items-start justify-between gap-4 py-3"
                         >
-                          <div>
+                          <div className="min-w-0 flex-1">
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-emerald-700">
                                 1-mo pantry
@@ -2190,13 +2190,13 @@ export default function App() {
                               )}
                             </div>
                           </div>
-                          <div className="flex items-center gap-3 text-right">
-                            <div>
-                              <div className="text-sm font-semibold">
-                                ₹{Number(row.line_total_inr || 0).toFixed(0)}
+                          <div className="flex shrink-0 items-center gap-3 text-right">
+                            <div className="whitespace-nowrap tabular-nums">
+                              <div className="text-sm font-semibold text-stone-900">
+                                {`₹${Number(row.line_total_inr || 0).toFixed(0)}`}
                               </div>
                               <div className="text-[11px] text-stone-400">
-                                ₹{Number(row.item.price_inr || 0).toFixed(0)} / unit
+                                {`₹${Number(row.item.price_inr || 0).toFixed(0)} / unit`}
                               </div>
                             </div>
                             <button

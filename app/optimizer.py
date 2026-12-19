@@ -255,9 +255,32 @@ _FALSE_FAT_DISHES = ("buttermilk", "butter chicken", "butter paneer", "butter ma
 
 def _is_salt_essential(item: CandidateItem) -> bool:
     name_l = item.name.lower()
-    if any(w in name_l for w in ("salted", "chana", "peanut", "chips", "popcorn", "butter")):
+    if any(
+        w in name_l
+        for w in (
+            "salted",
+            "chana",
+            "peanut",
+            "almond",
+            "cashew",
+            "chips",
+            "popcorn",
+            "butter",
+            "namkeen",
+            "biscuit",
+            "cracker",
+            "lassi",
+            "buttermilk",
+        )
+    ):
         return False
-    return re.search(r"\bsalt\b", name_l) is not None
+    return (
+        re.search(
+            r"\b(salt|sendha\s+namak|kala\s+namak|black\s+salt|rock\s+salt|pink\s+salt|sea\s+salt|iodized\s+salt|namak)\b",
+            name_l,
+        )
+        is not None
+    )
 
 
 def _is_fat_essential(item: CandidateItem) -> bool:
@@ -266,7 +289,7 @@ def _is_fat_essential(item: CandidateItem) -> bool:
         return False
     return (
         re.search(
-            r"\b(butter|fat spread|margarine|table spread|cooking oil|sunflower oil|mustard oil|olive oil|groundnut oil|rice bran oil|ghee)\b",
+            r"\b(butter|fat spread|margarine|table spread|cheese spread|chocolate spread|hazelnut spread|mayonnaise|cooking oil|sunflower oil|mustard oil|olive oil|groundnut oil|rice bran oil|soyabean oil|soybean oil|canola oil|coconut oil|sesame oil|gingelly oil|til oil|corn oil|vegetable oil|refined oil|edible oil|palmolein|vanaspati|ghee)\b",
             name_l,
         )
         is not None
@@ -274,9 +297,61 @@ def _is_fat_essential(item: CandidateItem) -> bool:
 
 
 def _is_cooking_essential(item: CandidateItem) -> bool:
-    if item.category == "cooking_essential":
+    cat_l = item.category.lower()
+    name_l = item.name.lower()
+    if cat_l in {"cooking_essential", "oils", "ghee", "salt"}:
+        return True
+    if cat_l == "spreads" and not any(nb in name_l for nb in _NON_DAIRY_BUTTERS):
         return True
     return _is_salt_essential(item) or _is_fat_essential(item)
+
+
+def _grocery_family(item: CandidateItem) -> str | None:
+    """Group core Instamart grocery SKUs into culinary families for SKU-count consolidation."""
+    if item.channel != "instamart" or _is_cooking_essential(item):
+        return None
+    name_l = re.sub(r"[_-]+", " ", f"{item.name} {item.category}".lower())
+    if any(w in name_l for w in ("oats", "oatmeal", "muesli", "granola")):
+        return "oats_cereal"
+    if any(
+        w in name_l
+        for w in ("soya chunk", "soya mini", "soya granule", "soy chunk", "meal maker")
+    ) or (
+        re.search(r"\bsoy[a]?\b", name_l) is not None
+        and not any(x in name_l for x in ("sauce", "milk", "tofu"))
+    ):
+        return "soya"
+    if any(w in name_l for w in ("curd", "dahi", "yogurt", "yoghurt")):
+        return "curd_yogurt"
+    if "paneer" in name_l and "tofu" not in name_l:
+        return "paneer"
+    if "tofu" in name_l:
+        return "tofu"
+    if any(w in name_l for w in ("lassi", "buttermilk", "chaas")) or re.search(r"\bmilk\b", name_l):
+        return "dairy_drink"
+    if any(
+        w in name_l
+        for w in (
+            "chana",
+            "chickpea",
+            "besan",
+            "dal",
+            "moong",
+            "masoor",
+            "toor",
+            "urad",
+            "rajma",
+            "chole",
+            "lentil",
+        )
+    ):
+        return "pulses"
+    if any(
+        w in name_l
+        for w in ("bread", "poha", "rice", "quinoa", "pasta", "vermicelli", "atta", "flour")
+    ):
+        return "grains"
+    return None
 
 
 def _is_spread_item(item: CandidateItem) -> bool:
@@ -489,8 +564,20 @@ def _marginal_score(
                 channel_bonus = 1.25
 
     recipe_bonus = _recipe_synergy_bonus(item, compatible_recipes or [], cart_corpus)
+    family_efficiency_bonus = 1.0
+    if current_qty == 0 and _grocery_family(item) is not None:
+        g_per_rs = protein / max(1.0, item.price_inr)
+        family_efficiency_bonus = 1.0 + min(0.18, 0.08 * g_per_rs)
 
-    return value_per_rupee * anchor_bonus * cook_time_factor * diversity_factor * channel_bonus * recipe_bonus
+    return (
+        value_per_rupee
+        * anchor_bonus
+        * cook_time_factor
+        * diversity_factor
+        * channel_bonus
+        * recipe_bonus
+        * family_efficiency_bonus
+    )
 
 
 def _build_planned_item(item: CandidateItem, qty: int) -> PlannedCartItem:
@@ -588,7 +675,12 @@ def optimize_cart(
 ) -> CartPlan:
     """Select item quantities within [0.90 * budget, 1.10 * budget] targeting computed user macros."""
     all_eligible = filter_candidates(candidates, intake)
-    eligible = [it for it in all_eligible if not _is_cooking_essential(it)] or all_eligible
+    non_essentials = [it for it in all_eligible if not _is_cooking_essential(it)]
+    eligible = (
+        non_essentials
+        if not intake.include_monthly_essentials
+        else (non_essentials or all_eligible)
+    )
     budget_min = targets.budget_min_inr
     budget_max = targets.budget_max_inr
     warnings: list[str] = []
@@ -804,6 +896,12 @@ def optimize_cart(
     aim_budget = targets.weekly_budget_inr
     non_essential_eligible = [it for it in eligible if not _is_cooking_essential(it)]
     n_eligible = len(non_essential_eligible) or len(eligible)
+    distinct_families = len(
+        {
+            _grocery_family(it) or _product_family_key(it)
+            for it in non_essential_eligible
+        }
+    )
 
     if n_eligible >= 4:
         max_spend_share_inr = round(targets.weekly_budget_inr * 0.35, 2)
@@ -836,6 +934,25 @@ def optimize_cart(
             and _product_family_key(x) == fam
             for x in eligible
         )
+
+    def _has_reached_grocery_family_cap(item: CandidateItem, max_skus: int = 2) -> bool:
+        """Limit distinct Instamart SKUs per core grocery family when multiple families exist."""
+        if (
+            n_eligible < 4
+            or distinct_families < 3
+            or item.channel != "instamart"
+            or counts[item.item_id] > 0
+        ):
+            return False
+        gfam = _grocery_family(item)
+        if gfam is None:
+            return False
+        selected_in_fam = sum(
+            1
+            for x in eligible
+            if counts[x.item_id] > 0 and _grocery_family(x) == gfam
+        )
+        return selected_in_fam >= max_skus
 
     def _passes_variety_cap(item: CandidateItem) -> bool:
         qty = counts[item.item_id]
@@ -873,6 +990,9 @@ def optimize_cart(
                 return False
             # Consolidate pack-size duplicates of the same Instamart product (e.g. Brown Chana 1kg / 500g / 250g)
             if _has_selected_family_sibling(item):
+                return False
+            # Cap distinct SKUs per core grocery family (soya, curd/dahi, paneer, oats, pulses, etc.)
+            if _has_reached_grocery_family_cap(item, max_skus=2):
                 return False
             # Cap saturated ingredient families (e.g. multiple nearly identical Oats SKUs)
             # during Pass A when diverse alternatives exist so carts aren't all-oats.
@@ -929,15 +1049,24 @@ def optimize_cart(
             food_or_macro_candidates = [it for it in affordable if not _is_cooking_essential(it)]
             pool = food_or_macro_candidates if food_or_macro_candidates else affordable
 
-            # Avoid adding a second pack-size variant of the same Instamart product
+            # Avoid adding pack-size duplicates or >2 distinct SKUs per core grocery family
             if not enforce_variety and n_eligible >= 4:
-                non_dup_pack = [
-                    it for it in pool if not _has_selected_family_sibling(it)
+                non_dup_or_over_fam = [
+                    it
+                    for it in pool
+                    if not _has_selected_family_sibling(it)
+                    and not _has_reached_grocery_family_cap(it, max_skus=2)
                 ]
-                if non_dup_pack:
-                    pool = non_dup_pack
+                if non_dup_or_over_fam:
+                    pool = non_dup_or_over_fam
                 elif total_cost >= budget_min:
                     break
+                else:
+                    non_dup_pack = [
+                        it for it in pool if not _has_selected_family_sibling(it)
+                    ]
+                    if non_dup_pack:
+                        pool = non_dup_pack
 
             # Once weekly protein is near/at 100%, avoid crossing the 108% protein ceiling while topping up budget/calories
             if total_protein >= targets.weekly_protein_g * 0.96:
@@ -991,6 +1120,7 @@ def optimize_cart(
                 for it in eligible
                 if counts[it.item_id] < _effective_max_units(it)
                 and not _has_selected_family_sibling(it)
+                and not _has_reached_grocery_family_cap(it, max_skus=2)
             ]
             best_swap: tuple[float, CandidateItem, CandidateItem] | None = None
             for rem in in_cart:
@@ -1049,6 +1179,7 @@ def optimize_cart(
                 if counts[it.item_id] < _effective_max_units(it)
                 and not _is_cooking_essential(it)
                 and not _has_selected_family_sibling(it)
+                and not _has_reached_grocery_family_cap(it, max_skus=2)
             ]
             best_rebalance: tuple[float, CandidateItem, CandidateItem | None] | None = None
             for rem in in_cart:
@@ -1372,7 +1503,12 @@ def reroll_cart_item(
     assert target_row is not None
     target_item = target_row.item
     target_group = item_reroll_group(target_item)
-    eligible = [it for it in all_eligible if not _is_cooking_essential(it)] or all_eligible
+    non_ess_reroll = [it for it in all_eligible if not _is_cooking_essential(it)]
+    eligible = (
+        non_ess_reroll
+        if not updated_intake.include_monthly_essentials
+        else (non_ess_reroll or all_eligible)
+    )
     if updated_intake.single_restaurant_food and target_item.channel == "food":
         rest_key = target_item.restaurant_id or target_item.brand_or_restaurant
         if rest_key:

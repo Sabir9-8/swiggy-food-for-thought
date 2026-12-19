@@ -401,3 +401,109 @@ def test_underweight_fat_loss_guardrail_and_tight_budget_macro_status(
     assert "calories_met" in data["macro_status"]
     if not data["macro_status"]["calories_met"]:
         assert data["macro_status"]["calorie_gap_reason"]
+
+
+def test_weekly_plan_excludes_monthly_oils_ghee_spreads_and_salts_and_caps_families(
+    tmp_path: Path,
+) -> None:
+    """Weekly Plan excludes cooking oils/ghee/butter/spreads/salts (including sendha/black salt)
+    and consolidates repeated core grocery families (<=2 soya SKUs, <=2 curd SKUs, highest g/INR first)."""
+    db_file = tmp_path / "weekly_staples_caps.db"
+    seed_database(db_file, force=True)
+    gw = SwiggyMCPGateway(db_path=db_file, use_mock=True)
+
+    # 1. Weekly Plan live query list omits oil/butter/salt queries when include_monthly_essentials=False
+    q_weekly = gw.instamart._default_live_queries(
+        dietary_preference="veg",
+        allergies=[],
+        appliances=["kettle", "induction", "pan", "fridge"],
+        include_monthly_essentials=False,
+    )
+    assert "salt" not in q_weekly
+    assert "cooking oil" not in q_weekly
+    assert "butter" not in q_weekly
+
+    # 2. Optimizer excludes oil/ghee/butter/cheese spread/sendha namak/black salt from Weekly Plan
+    def _mk_im(
+        iid: str,
+        name: str,
+        cat: str,
+        pack: str,
+        price: float,
+        protein: float,
+        kcal: float,
+        fat: float = 10.0,
+        diet: str = "jain",
+        fridge: bool = False,
+        max_u: int = 3,
+    ) -> CandidateItem:
+        return CandidateItem(
+            item_id=iid,
+            name=name,
+            channel="instamart",
+            category=cat,
+            pack_or_portion=pack,
+            price_inr=price,
+            diet_classification=diet,  # type: ignore[arg-type]
+            allergens=[],
+            requires_fridge=fridge,
+            max_weekly_units=max_u,
+            nutrition=NutritionBreakdown(
+                calories_kcal=kcal,
+                protein_g=protein,
+                carbs_g=50.0,
+                fat_g=fat,
+                source="ifct_indb_fuzzy",
+            ),
+        )
+
+    candidates = [
+        # Monthly staples that MUST NOT enter Weekly Plan
+        _mk_im("ESS_OIL", "Fortune Sunlite Refined Sunflower Oil", "oils", "500 ml", 82.0, 0.0, 4420.0, fat=500.0),
+        _mk_im("ESS_GHEE", "Amul Pure Cow Ghee", "ghee", "500 ml", 310.0, 0.0, 4500.0, fat=500.0),
+        _mk_im("ESS_SENDHA", "Catch Sendha Namak", "pulses", "1 kg", 45.0, 0.0, 0.0, fat=0.0),
+        _mk_im("ESS_BLACK_SALT", "Keya Black Salt", "salt", "200 g", 35.0, 0.0, 0.0, fat=0.0),
+        _mk_im("ESS_BUTTER", "Amul Pasteurised Butter", "dairy", "100 g", 58.0, 0.8, 717.0, fat=81.0, fridge=True),
+        _mk_im("ESS_CHEESE_SPREAD", "Amul Cheese Spread", "spreads", "200 g", 99.0, 14.0, 520.0, fat=42.0, fridge=True),
+        # 4 soya SKUs with different g/INR
+        _mk_im("SOYA_BEST", "Nutrela Soya Chunks Value Pack", "pulses", "500 g", 95.0, 260.0, 1725.0, fat=2.5, max_u=1),   # 2.74 g/Rs
+        _mk_im("SOYA_2", "Fortune Soya Chunks", "pulses", "200 g", 48.0, 104.0, 690.0, fat=1.0, max_u=1),                # 2.17 g/Rs
+        _mk_im("SOYA_3", "Saffola Soya Mini Chunks", "pulses", "200 g", 75.0, 104.0, 690.0, fat=1.0, max_u=2),           # 1.39 g/Rs
+        _mk_im("SOYA_4", "Urban Gourmet Soya Granules", "pulses", "200 g", 115.0, 104.0, 690.0, fat=1.0, max_u=2),       # 0.90 g/Rs
+        # 3 curd/dahi SKUs with different g/INR
+        _mk_im("CURD_BEST", "Amul High Protein Curd", "dairy", "400 g", 45.0, 32.0, 280.0, fat=2.0, fridge=True, max_u=2), # 0.71 g/Rs
+        _mk_im("CURD_2", "Mother Dairy Classic Dahi", "dairy", "400 g", 38.0, 14.0, 240.0, fat=12.0, fridge=True, max_u=2), # 0.37 g/Rs
+        _mk_im("CURD_3", "Epigamia Dessert Yogurt", "dairy", "90 g", 45.0, 3.6, 110.0, fat=3.5, fridge=True, max_u=2),     # 0.08 g/Rs
+        # Other diverse staples
+        _mk_im("OATS_1", "Quaker Rolled Oats", "breakfast_grains", "1 kg", 180.0, 132.0, 3790.0, fat=70.0, max_u=1),
+        _mk_im("CHANA_1", "Roasted Brown Chana", "pulses", "500 g", 68.0, 105.0, 1800.0, fat=25.0, max_u=1),
+        _mk_im("PANEER_1", "Amul Malai Paneer", "dairy", "200 g", 92.0, 36.6, 530.0, fat=42.0, fridge=True, max_u=2),
+    ]
+    intake = StudentIntake(
+        height_cm=175,
+        weight_kg=72,
+        age=21,
+        dietary_preference="veg",
+        allergies=[],
+        appliances=["kettle", "induction", "pan", "fridge"],
+        max_cook_time_min=30,
+        weekly_budget_inr=680,
+        include_monthly_essentials=False,
+        channel_mode="instamart_only",
+    )
+    targets = compute_macro_targets(intake)
+    plan = optimize_cart(intake, candidates, targets, mcp_mode="mock")
+    chosen_ids = {p.item.item_id for p in plan.items}
+
+    assert chosen_ids.isdisjoint(
+        {"ESS_OIL", "ESS_GHEE", "ESS_SENDHA", "ESS_BLACK_SALT", "ESS_BUTTER", "ESS_CHEESE_SPREAD"}
+    )
+    soya_rows = [p for p in plan.items if "soya" in p.item.name.lower()]
+    curd_rows = [p for p in plan.items if any(w in p.item.name.lower() for w in ("curd", "dahi", "yogurt"))]
+    assert len(soya_rows) <= 2
+    assert len(curd_rows) <= 2
+    assert any(p.item.item_id == "SOYA_BEST" for p in soya_rows)
+    assert any(p.item.item_id == "CURD_BEST" for p in curd_rows)
+    assert "SOYA_4" not in chosen_ids
+    assert "CURD_3" not in chosen_ids
+

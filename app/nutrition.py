@@ -156,10 +156,8 @@ def evaluate_macro_status(
     }
 
 
-def parse_pack_or_portion(text: str, description: str = "") -> ParsedPackInfo:
-    """Extract total grams/ml and unit count from pack or dish portion strings."""
-    combined = f"{text} {description}".strip()
-    lower = combined.lower()
+def _parse_pack_text(raw_text: str, label: str) -> ParsedPackInfo:
+    lower = raw_text.lower()
 
     # Check multi-pack pattern: both "2 x 200 g" (count x weight) and "38 g x 2" (weight x count)
     unit_pat = r"(kg|kgs|g|gm|gms|grams|l|ltr|ltrs|litre|liter|ml)"
@@ -177,7 +175,7 @@ def parse_pack_or_portion(text: str, description: str = "") -> ParsedPackInfo:
             count = int(multipack_rev.group(3))
         unit_g = val * 1000.0 if unit in {"kg", "kgs", "l", "ltr", "ltrs", "litre", "liter"} else val
         return ParsedPackInfo(
-            raw_text=text,
+            raw_text=label,
             total_grams=round(count * unit_g, 2),
             unit_count=count,
             unit_grams=round(unit_g, 2),
@@ -227,12 +225,155 @@ def parse_pack_or_portion(text: str, description: str = "") -> ParsedPackInfo:
     )
 
     return ParsedPackInfo(
-        raw_text=text,
+        raw_text=label,
         total_grams=round(total_grams, 2) if total_grams is not None else None,
         unit_count=unit_count,
         unit_grams=unit_grams,
         is_liquid=is_liquid,
     )
+
+
+def parse_pack_or_portion(text: str, description: str = "") -> ParsedPackInfo:
+    """Extract total grams/ml and unit count from pack or dish portion strings."""
+    primary = _parse_pack_text(text.strip(), text)
+    if primary.total_grams is not None or not description.strip():
+        return primary
+    combined = f"{text} {description}".strip()
+    fallback = _parse_pack_text(combined, text)
+    if primary.unit_count is not None and fallback.unit_count is None:
+        return ParsedPackInfo(
+            raw_text=text,
+            total_grams=fallback.total_grams,
+            unit_count=primary.unit_count,
+            unit_grams=(
+                round(fallback.total_grams / primary.unit_count, 2)
+                if fallback.total_grams is not None and primary.unit_count > 0
+                else fallback.unit_grams
+            ),
+            is_liquid=fallback.is_liquid,
+        )
+    return fallback
+
+
+_OIL_GHEE_RE = re.compile(
+    r"\b(ghee|vanaspati|palmolein|(?:cooking|sunflower|mustard|olive|groundnut|rice\s+bran|soyabean|soybean|canola|coconut|sesame|gingelly|til|corn|vegetable|refined|edible|safflower)\s+oil)\b"
+)
+_SALT_NAME_RE = re.compile(
+    r"\b(salt|sendha\s+namak|kala\s+namak|black\s+salt|rock\s+salt|pink\s+salt|sea\s+salt|iodized\s+salt|namak)\b"
+)
+_FAT_SPREAD_RE = re.compile(r"\b(butter|fat spread|margarine|table spread|cheese spread)\b")
+_NON_DAIRY_NUT_BUTTERS = ("peanut butter", "almond butter", "cashew butter", "nut butter", "cocoa butter")
+_FALSE_FAT_WORDS = ("buttermilk", "butter chicken", "butter paneer", "butter masala", "butterscotch")
+_NON_OIL_CARRIER_WORDS = ("tuna", "sardine", "pickle", "achar", "achaar", "chips", "namkeen", "biscuit", "cracker")
+
+
+def _nutrition_bounds_per_100(name: str, description: str = "") -> tuple[float, float, float, float, float]:
+    """Return physical upper bounds (kcal, protein_g, carbs_g, fat_g, fiber_g) per 100g/100ml."""
+    text = _normalize_text(f"{name} {description}")
+    has_salt_exclusion = any(
+        w in text for w in ("salted", "chana", "peanut", "almond", "cashew", "chips", "popcorn", "butter", "namkeen", "lassi", "buttermilk")
+    )
+    if _SALT_NAME_RE.search(text) and not has_salt_exclusion:
+        return (5.0, 1.0, 1.0, 1.0, 0.5)
+    is_oil_product = (
+        _OIL_GHEE_RE.search(text) is not None
+        or (re.search(r"\boil\b", text) is not None and "oil free" not in text)
+    ) and not any(w in text for w in _NON_OIL_CARRIER_WORDS)
+    if is_oil_product:
+        return (900.0, 2.0, 2.0, 100.0, 0.5)
+    is_fat_spread = (
+        _FAT_SPREAD_RE.search(text) is not None
+        and not any(w in text for w in (*_NON_DAIRY_NUT_BUTTERS, *_FALSE_FAT_WORDS))
+    )
+    if is_fat_spread:
+        return (760.0, 15.0, 25.0, 85.0, 2.0)
+    return (900.0, 95.0, 100.0, 100.0, 90.0)
+
+
+def _is_breakdown_sane(
+    name: str,
+    pack_or_portion: str,
+    breakdown: NutritionBreakdown,
+    description: str = "",
+) -> bool:
+    """Validate cached or extracted nutrition against explicit pack weights and per-100g bounds."""
+    if (
+        breakdown.calories_kcal < 0
+        or breakdown.protein_g < 0
+        or breakdown.carbs_g < 0
+        or breakdown.fat_g < 0
+        or breakdown.fiber_g < 0
+    ):
+        return False
+    pack_parsed = parse_pack_or_portion(pack_or_portion)
+    if (
+        pack_parsed.total_grams is not None
+        and pack_parsed.total_grams > 0
+        and breakdown.parsed_weight_g is not None
+        and breakdown.parsed_weight_g > pack_parsed.total_grams * 1.35 + 5.0
+    ):
+        return False
+    check_g = pack_parsed.total_grams or breakdown.parsed_weight_g
+    if check_g is None or check_g <= 0:
+        return True
+    max_kcal_100, max_p_100, max_c_100, max_f_100, max_fib_100 = _nutrition_bounds_per_100(
+        name, description
+    )
+    factor = check_g / 100.0
+    if breakdown.calories_kcal > max_kcal_100 * factor + 2.0:
+        return False
+    if breakdown.protein_g > max_p_100 * factor + 0.5:
+        return False
+    if breakdown.carbs_g > max_c_100 * factor + 0.5:
+        return False
+    if breakdown.fat_g > max_f_100 * factor + 0.5:
+        return False
+    if breakdown.fiber_g > max_fib_100 * factor + 0.5:
+        return False
+    return True
+
+
+def _apply_nutrition_sanity_caps(
+    name: str,
+    pack_or_portion: str,
+    breakdown: NutritionBreakdown,
+    description: str = "",
+) -> NutritionBreakdown:
+    """Clamp nutrition values to physically valid per-100g/100ml bounds for the pack size."""
+    pack_parsed = parse_pack_or_portion(pack_or_portion)
+    effective_g = pack_parsed.total_grams or breakdown.parsed_weight_g
+    if effective_g is None or effective_g <= 0:
+        return breakdown
+    max_kcal_100, max_p_100, max_c_100, max_f_100, max_fib_100 = _nutrition_bounds_per_100(
+        name, description
+    )
+    factor = effective_g / 100.0
+    updates: dict[str, Any] = {}
+    if (
+        pack_parsed.total_grams is not None
+        and pack_parsed.total_grams > 0
+        and breakdown.parsed_weight_g is not None
+        and breakdown.parsed_weight_g > pack_parsed.total_grams * 1.35 + 5.0
+    ):
+        updates["parsed_weight_g"] = round(pack_parsed.total_grams, 2)
+    clamped_kcal = round(min(max(0.0, breakdown.calories_kcal), max_kcal_100 * factor), 1)
+    clamped_p = round(min(max(0.0, breakdown.protein_g), max_p_100 * factor), 1)
+    clamped_c = round(min(max(0.0, breakdown.carbs_g), max_c_100 * factor), 1)
+    clamped_f = round(min(max(0.0, breakdown.fat_g), max_f_100 * factor), 1)
+    clamped_fib = round(min(max(0.0, breakdown.fiber_g), max_fib_100 * factor), 1)
+    if clamped_kcal != breakdown.calories_kcal:
+        updates["calories_kcal"] = clamped_kcal
+    if clamped_p != breakdown.protein_g:
+        updates["protein_g"] = clamped_p
+    if clamped_c != breakdown.carbs_g:
+        updates["carbs_g"] = clamped_c
+    if clamped_f != breakdown.fat_g:
+        updates["fat_g"] = clamped_f
+    if clamped_fib != breakdown.fiber_g:
+        updates["fiber_g"] = clamped_fib
+    if not updates:
+        return breakdown
+    return breakdown.model_copy(update=updates)
 
 
 def _normalize_text(value: str) -> str:
@@ -292,12 +433,22 @@ class NutritionExtractor:
                 seed_database(self.db_path)
 
     def purge_expired_cache(self) -> int:
-        """Delete expired rows from SQLite nutrition_cache and return deleted count."""
+        """Delete expired or physically anomalous rows from SQLite nutrition_cache."""
         ttl = self._get_cache_ttl()
         cutoff = time.time() - ttl
         with self._connect() as conn:
             cur = conn.execute(
-                "DELETE FROM nutrition_cache WHERE cached_at IS NULL OR cached_at <= ?",
+                """
+                DELETE FROM nutrition_cache
+                WHERE cached_at IS NULL
+                   OR cached_at <= ?
+                   OR calories_kcal < 0
+                   OR (
+                        parsed_weight_g IS NOT NULL
+                        AND parsed_weight_g > 0
+                        AND calories_kcal > (parsed_weight_g * 9.0 + 2.0)
+                   )
+                """,
                 (cutoff,),
             )
             conn.commit()
@@ -325,7 +476,13 @@ class NutritionExtractor:
             )
         return entries
 
-    def _lookup_cache(self, cache_key: str) -> NutritionBreakdown | None:
+    def _lookup_cache(
+        self,
+        cache_key: str,
+        name: str = "",
+        pack_or_portion: str = "",
+        description: str = "",
+    ) -> NutritionBreakdown | None:
         self.purge_expired_cache()
         with self._connect() as conn:
             row = conn.execute(
@@ -334,7 +491,7 @@ class NutritionExtractor:
             ).fetchone()
         if row is None:
             return None
-        return NutritionBreakdown(
+        breakdown = NutritionBreakdown(
             calories_kcal=float(row["calories_kcal"]),
             protein_g=float(row["protein_g"]),
             carbs_g=float(row["carbs_g"]),
@@ -346,6 +503,17 @@ class NutritionExtractor:
             parsed_weight_g=row["parsed_weight_g"],
             parsed_count=row["parsed_count"],
         )
+        check_name = name or str(row["item_name"] or "")
+        check_pack = pack_or_portion or str(row["pack_or_portion"] or "")
+        if not _is_breakdown_sane(check_name, check_pack, breakdown, description):
+            with self._connect() as conn:
+                conn.execute(
+                    "DELETE FROM nutrition_cache WHERE cache_key = ?",
+                    (cache_key,),
+                )
+                conn.commit()
+            return None
+        return breakdown
 
     def _save_cache(
         self,
@@ -594,7 +762,12 @@ class NutritionExtractor:
         """Extract pack/portion macros via Cache -> IFCT/INDB RapidFuzz -> Structured Fallback."""
         cache_key = _make_cache_key(name, pack_or_portion)
         if use_cache:
-            cached = self._lookup_cache(cache_key)
+            cached = self._lookup_cache(
+                cache_key,
+                name=name,
+                pack_or_portion=pack_or_portion,
+                description=description,
+            )
             if cached is not None:
                 return cached
 
@@ -634,6 +807,12 @@ class NutritionExtractor:
             description=description,
             parsed=parsed,
             breakdown=breakdown,
+        )
+        breakdown = _apply_nutrition_sanity_caps(
+            name=name,
+            pack_or_portion=pack_or_portion,
+            breakdown=breakdown,
+            description=description,
         )
         self._save_cache(cache_key, name, pack_or_portion, breakdown)
         return breakdown

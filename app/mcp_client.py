@@ -538,6 +538,7 @@ class BaseSwiggyMCPClient:
         dietary_preference: str,
         allergies: list[str] | None = None,
         appliances: list[str] | None = None,
+        include_monthly_essentials: bool = True,
     ) -> list[str]:
         # Executed inside a single initialized MCP session; prune disallowed items by diet,
         # allergies, and fridge/appliances while injecting relevant hostel/home staples.
@@ -598,6 +599,9 @@ class BaseSwiggyMCPClient:
                     _add("soya chunks")
                 if has_stove_pan or appliances_set is None:
                     _add("dal")
+
+            if not include_monthly_essentials:
+                return queries[:6]
 
             # 3. Always reserve cooking essentials (oil/butter + salt) so Cooking Basics never drops salt
             essential_queries: list[str] = []
@@ -676,6 +680,7 @@ class BaseSwiggyMCPClient:
         allergies: list[str] | None = None,
         appliances: list[str] | None = None,
         force_refresh: bool = False,
+        include_monthly_essentials: bool = True,
     ) -> list[CandidateItem]:
         if self._is_live_ready():
             try:
@@ -703,7 +708,7 @@ class BaseSwiggyMCPClient:
                     if appliances is not None
                     else "*"
                 )
-                constraint_key = f"{dietary_preference}|{allergy_sig}|{app_sig}"
+                constraint_key = f"{dietary_preference}|{allergy_sig}|{app_sig}|ess={int(include_monthly_essentials)}"
                 cache_key = (loc_key, constraint_key)
                 if force_refresh:
                     self._catalog_cache.pop(cache_key, None)
@@ -717,6 +722,7 @@ class BaseSwiggyMCPClient:
                     dietary_preference,
                     allergies=allergies,
                     appliances=appliances,
+                    include_monthly_essentials=include_monthly_essentials,
                 ):
                     args = {"query": q, **loc_args}
                     if self.channel == "food" and dietary_preference in {"veg", "jain"}:
@@ -909,16 +915,23 @@ class BaseSwiggyMCPClient:
 
         non_dairy_butter_kw = ("peanut butter", "almond butter", "cashew butter", "nut butter", "cocoa butter")
         is_cooking_salt = (
-            re.search(r"\bsalt\b", text) is not None
-            and not any(k in text for k in ("salted", "chana", "peanut", "chips", "popcorn", "butter"))
-        )
-        is_cooking_fat = (
             re.search(
-                r"\b(butter|fat spread|margarine|table spread|cooking oil|sunflower oil|mustard oil|olive oil|groundnut oil|rice bran oil|ghee)\b",
+                r"\b(salt|sendha\s+namak|kala\s+namak|black\s+salt|rock\s+salt|pink\s+salt|sea\s+salt|iodized\s+salt|namak)\b",
                 text,
             )
             is not None
-            and not any(k in text for k in (*non_dairy_butter_kw, "buttermilk", "butter chicken", "butter paneer", "butter masala"))
+            and not any(
+                k in text
+                for k in ("salted", "chana", "peanut", "almond", "cashew", "chips", "popcorn", "butter", "namkeen", "lassi", "buttermilk")
+            )
+        )
+        is_cooking_fat = (
+            re.search(
+                r"\b(butter|fat spread|margarine|table spread|cheese spread|chocolate spread|hazelnut spread|mayonnaise|cooking oil|sunflower oil|mustard oil|olive oil|groundnut oil|rice bran oil|soyabean oil|soybean oil|canola oil|coconut oil|sesame oil|gingelly oil|til oil|corn oil|vegetable oil|refined oil|edible oil|palmolein|vanaspati|ghee)\b",
+                text,
+            )
+            is not None
+            and not any(k in text for k in (*non_dairy_butter_kw, "buttermilk", "butter chicken", "butter paneer", "butter masala", "butterscotch"))
         )
 
         if is_cooking_salt:
@@ -1538,6 +1551,7 @@ class SwiggyMCPGateway:
         allergies: list[str] | None = None,
         appliances: list[str] | None = None,
         force_refresh: bool = False,
+        include_monthly_essentials: bool = True,
     ) -> list[CandidateItem]:
         resolved_addr = address_id
         resolved_lat = latitude
@@ -1563,6 +1577,7 @@ class SwiggyMCPGateway:
                     allergies=allergies,
                     appliances=appliances,
                     force_refresh=force_refresh,
+                    include_monthly_essentials=include_monthly_essentials,
                 )
             )
         if channel_mode in {"food_only", "hybrid"}:
