@@ -455,3 +455,98 @@ def test_supabase_403_propagation_header_stripping_logging_and_health_warning(
 
     # sb_publishable_ prefix warning also detected
     assert "sb_publishable_*" in (inspect_supabase_key_warning("sb_publishable_abc123") or "")
+
+
+def test_session_cookie_flags_and_persistence_across_refresh_and_reload(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Verify persistent session cookie works on HTTP localhost and HTTPS cross-origin
+    deployments, and survives simulated browser refresh + server cache reset."""
+    monkeypatch.setenv("PROFILE_HASH_SECRET", "session-persist-secret")
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
+    monkeypatch.delenv("COOKIE_SECURE", raising=False)
+    monkeypatch.delenv("COOKIE_SAMESITE", raising=False)
+
+    token_file = tmp_path / "oauth_tokens.json"
+    store = InMemoryProfileStore()
+    monkeypatch.setattr(main_mod, "_get_profile_store", lambda: store)
+    monkeypatch.setattr(
+        main_mod,
+        "_get_oauth_client",
+        lambda: OAuth2PKCEClient(token_path=token_file),
+    )
+
+    # 1. Local HTTP localhost MUST NOT force Secure=True even if APP_ENV=production
+    monkeypatch.setenv("APP_ENV", "production")
+    local_client = TestClient(main_mod.app, base_url="http://localhost:8000")
+    login_resp = local_client.post("/auth/phone", json={"phone": "+919800011223"})
+    assert login_resp.status_code == 200
+    set_cookie_hdr = login_resp.headers.get("set-cookie", "")
+    assert f"{SESSION_COOKIE_NAME}=" in set_cookie_hdr
+    assert "Path=/" in set_cookie_hdr
+    assert "Max-Age=2592000" in set_cookie_hdr
+    assert "HttpOnly" in set_cookie_hdr
+    assert "SameSite=lax" in set_cookie_hdr
+    assert "; Secure" not in set_cookie_hdr
+
+    # Save profile while authenticated
+    put_resp = local_client.put(
+        "/profile",
+        json=UserProfileData(weight_kg=68, dietary_preference="jain").model_dump(),
+    )
+    assert put_resp.status_code == 200
+
+    # Simulate browser page refresh + server gateway cache clear with persisted cookie
+    saved_cookie = login_resp.cookies.get(SESSION_COOKIE_NAME)
+    assert saved_cookie
+    main_mod._GATEWAY_CACHE.clear()
+    refresh_client = TestClient(main_mod.app, base_url="http://localhost:8000")
+    refresh_client.cookies.set(SESSION_COOKIE_NAME, saved_cookie)
+
+    status_after_refresh = refresh_client.get("/oauth/status")
+    assert status_after_refresh.status_code == 200
+    st = status_after_refresh.json()
+    assert st["profile_authenticated"] is True
+    assert st["auth_method"] == "phone"
+    assert st["account_key"] == login_resp.json()["account_key"]
+
+    profile_after_refresh = refresh_client.get("/profile")
+    assert profile_after_refresh.status_code == 200
+    prof = profile_after_refresh.json()
+    assert prof["authenticated"] is True
+    assert prof["profile"]["weight_kg"] == 68.0
+    assert prof["profile"]["dietary_preference"] == "jain"
+
+    # 2. Cross-origin HTTPS (Vercel <-> Render behind x-forwarded-proto: https) -> SameSite=none; Secure
+    https_client = TestClient(main_mod.app, base_url="https://api.example.com")
+    https_login = https_client.post(
+        "/auth/phone",
+        json={"phone": "+919800011223"},
+        headers={"x-forwarded-proto": "https"},
+    )
+    assert https_login.status_code == 200
+    https_cookie_hdr = https_login.headers.get("set-cookie", "")
+    assert "SameSite=none" in https_cookie_hdr
+    assert "Secure" in https_cookie_hdr
+    assert "Path=/" in https_cookie_hdr
+
+    https_logout = https_client.post("/oauth/logout", headers={"x-forwarded-proto": "https"})
+    assert https_logout.status_code == 200
+    logout_cookie_hdr = https_logout.headers.get("set-cookie", "")
+    assert "SameSite=none" in logout_cookie_hdr
+    assert "Secure" in logout_cookie_hdr
+    assert "Max-Age=0" in logout_cookie_hdr
+
+    # 3. Persisted Swiggy OAuth token store self-heals missing cookie on /oauth/status refresh
+    oauth_mgr = OAuth2PKCEClient(token_path=token_file)
+    oauth_mgr.save_tokens("default", {"access_token": "tok_swiggy_persist_1"})
+    heal_client = TestClient(main_mod.app, base_url="http://localhost:8000")
+    heal_resp = heal_client.get("/oauth/status")
+    assert heal_resp.status_code == 200
+    heal_data = heal_resp.json()
+    assert heal_data["authenticated"] is True
+    assert heal_data["profile_authenticated"] is True
+    assert heal_data["auth_method"] == "swiggy"
+    assert f"{SESSION_COOKIE_NAME}=" in heal_resp.headers.get("set-cookie", "")
+

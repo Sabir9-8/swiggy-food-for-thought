@@ -5,8 +5,8 @@ import logging
 import os
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import httpx
 from dotenv import load_dotenv
@@ -91,17 +91,81 @@ def _resolve_active_account_key(
     return None
 
 
-def _attach_session_cookie(response: JSONResponse | RedirectResponse, account_key: str) -> None:
+def _resolve_cookie_settings(request: Request | None = None) -> tuple[bool, Literal["lax", "none", "strict"]]:
+    """Compute (secure, samesite) safely for plain HTTP localhost vs HTTPS cross-origin deployments."""
+    raw_secure = os.getenv("COOKIE_SECURE", "").strip().lower()
+    if raw_secure in {"1", "true", "yes", "on"}:
+        secure = True
+    elif raw_secure in {"0", "false", "no", "off"}:
+        secure = False
+    else:
+        proto = ""
+        host = ""
+        if request is not None:
+            proto = (
+                request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+                or request.url.scheme.lower()
+            )
+            host = (
+                request.headers.get("x-forwarded-host")
+                or request.headers.get("host")
+                or request.url.hostname
+                or ""
+            ).split(":")[0].strip().lower()
+        if proto == "https":
+            secure = True
+        elif host in {"localhost", "127.0.0.1", "0.0.0.0"} or proto == "http":
+            # Plain HTTP localhost silently drops Secure cookies; never set Secure=True on http://localhost
+            secure = False
+        else:
+            ui_url = os.getenv("UI_REDIRECT_URL", "").strip().lower()
+            if ui_url.startswith("https://"):
+                secure = True
+            elif ui_url.startswith("http://localhost") or ui_url.startswith("http://127.0.0.1"):
+                secure = False
+            else:
+                secure = os.getenv("APP_ENV", "development").strip().lower() == "production"
+
+    raw_samesite = os.getenv("COOKIE_SAMESITE", "").strip().lower()
+    if raw_samesite in {"lax", "none", "strict"}:
+        samesite: Literal["lax", "none", "strict"] = raw_samesite  # type: ignore[assignment]
+        if samesite == "none" and not secure:
+            samesite = "lax"
+    else:
+        # Cross-origin HTTPS (e.g., Vercel <-> Render) requires SameSite=None; Secure=True,
+        # while plain HTTP localhost requires SameSite=Lax; Secure=False.
+        samesite = "none" if secure else "lax"
+    return secure, samesite
+
+
+def _attach_session_cookie(
+    response: JSONResponse | RedirectResponse,
+    account_key: str,
+    request: Request | None = None,
+) -> None:
     token = sign_session_token(account_key)
-    secure = os.getenv("APP_ENV", "development").strip().lower() == "production"
+    secure, samesite = _resolve_cookie_settings(request)
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,
         httponly=True,
-        samesite="lax",
+        samesite=samesite,
         secure=secure,
         max_age=60 * 60 * 24 * 30,
         path="/",
+    )
+
+
+def _clear_session_cookie(
+    response: JSONResponse | RedirectResponse,
+    request: Request | None = None,
+) -> None:
+    secure, samesite = _resolve_cookie_settings(request)
+    response.delete_cookie(
+        SESSION_COOKIE_NAME,
+        path="/",
+        secure=secure,
+        samesite=samesite,
     )
 
 
@@ -165,12 +229,21 @@ app = FastAPI(
 )
 
 cors_origins = [
-    origin.strip()
+    origin.strip().rstrip("/")
     for origin in os.getenv(
         "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
     ).split(",")
-    if origin.strip()
+    if origin.strip() and origin.strip() != "*"
 ]
+ui_redirect_raw = os.getenv("UI_REDIRECT_URL", "").strip()
+if ui_redirect_raw:
+    parsed_ui = urlparse(ui_redirect_raw)
+    if parsed_ui.scheme in {"http", "https"} and parsed_ui.netloc:
+        ui_origin = f"{parsed_ui.scheme}://{parsed_ui.netloc}"
+        if ui_origin not in cors_origins:
+            cors_origins.append(ui_origin)
+if not cors_origins:
+    cors_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
 
 app.add_middleware(
     CORSMiddleware,
@@ -204,15 +277,16 @@ def _profile_store_error_response(exc: ProfileStoreError) -> JSONResponse:
 
 
 @app.get("/oauth/status")
-async def oauth_status(request: Request) -> dict[str, Any]:
+async def oauth_status(request: Request) -> JSONResponse:
     """Return safe OAuth + profile session status without exposing raw tokens or phones."""
     gateway = _get_gateway()
     summary = gateway.oauth.status_summary()
+    cookie_key = verify_session_token(request.cookies.get(SESSION_COOKIE_NAME))
     active_key = _resolve_active_account_key(request, gateway.oauth)
     auth_method: Literal["phone", "swiggy"] | None = None
     if active_key:
         auth_method = "phone" if active_key.startswith("phone:") else "swiggy"
-    return {
+    payload = {
         "mcp_mode": gateway.mode,
         "redirect_uri": gateway.oauth.redirect_uri,
         **summary,
@@ -220,6 +294,10 @@ async def oauth_status(request: Request) -> dict[str, Any]:
         "auth_method": auth_method,
         "account_key": active_key,
     }
+    resp = JSONResponse(status_code=200, content=payload, headers={"Cache-Control": "no-store"})
+    if active_key and cookie_key != active_key:
+        _attach_session_cookie(resp, active_key, request=request)
+    return resp
 
 
 @app.get("/oauth/login")
@@ -292,16 +370,16 @@ async def oauth_callback(
     if wants_html:
         resp = RedirectResponse(url=f"{ui_url}/?auth=ok", status_code=302)
         if result.get("account_key"):
-            _attach_session_cookie(resp, str(result["account_key"]))
+            _attach_session_cookie(resp, str(result["account_key"]), request=request)
         return resp
     resp_json = JSONResponse(status_code=200, content=result)
     if result.get("account_key"):
-        _attach_session_cookie(resp_json, str(result["account_key"]))
+        _attach_session_cookie(resp_json, str(result["account_key"]), request=request)
     return resp_json
 
 
 @app.post("/oauth/logout")
-async def oauth_logout() -> JSONResponse:
+async def oauth_logout(request: Request) -> JSONResponse:
     """Best-effort revoke Swiggy MCP token and clear local token store + session cookie."""
     oauth = _get_oauth_client()
     token = oauth.load_access_token()
@@ -317,12 +395,12 @@ async def oauth_logout() -> JSONResponse:
     oauth.clear_tokens()
     _GATEWAY_CACHE.clear()
     resp = JSONResponse(status_code=200, content={"ok": True, "authenticated": False, "profile_authenticated": False})
-    resp.delete_cookie(SESSION_COOKIE_NAME, path="/")
+    _clear_session_cookie(resp, request=request)
     return resp
 
 
 @app.post("/auth/phone", response_model=PhoneLoginResponse)
-async def phone_login(body: PhoneLoginRequest):
+async def phone_login(request: Request, body: PhoneLoginRequest):
     """Attach a signed HttpOnly session cookie keyed by HMAC-SHA256 phone hash."""
     try:
         account_key = derive_phone_account_key(body.phone)
@@ -342,7 +420,7 @@ async def phone_login(body: PhoneLoginRequest):
         has_saved_profile=existing is not None,
     )
     resp = JSONResponse(status_code=200, content=payload.model_dump())
-    _attach_session_cookie(resp, account_key)
+    _attach_session_cookie(resp, account_key, request=request)
     return resp
 
 

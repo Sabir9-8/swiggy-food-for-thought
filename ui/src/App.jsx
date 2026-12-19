@@ -28,8 +28,19 @@ import {
   commitProfileDraft,
 } from './profileDraft'
 
-const API_BASE = import.meta.env.VITE_API_URL || '/api'
-const AUTH_BASE = import.meta.env.VITE_AUTH_BASE_URL || 'http://localhost:8000'
+const API_BASE = (import.meta.env.VITE_API_URL || '/api').replace(/\/+$/, '')
+const AUTH_BASE = (
+  import.meta.env.VITE_AUTH_BASE_URL ||
+  import.meta.env.VITE_API_URL ||
+  'http://localhost:8000'
+).replace(/\/+$/, '')
+
+function apiFetch(path, options = {}) {
+  return fetch(`${API_BASE}${path}`, {
+    credentials: 'include',
+    ...options,
+  })
+}
 
 async function parseJsonSafe(res) {
   const text = await res.text()
@@ -182,6 +193,7 @@ export default function App() {
   const [monthlyEssentials, setMonthlyEssentials] = useState(INITIAL_MONTHLY_STATE)
   const [cartSync, setCartSync] = useState(INITIAL_SYNC_STATE)
   const hydratedAccountRef = React.useRef(null)
+  const hydratingAccountRef = React.useRef(null)
 
   const isProfileSignedIn = Boolean(oauthStatus?.profile_authenticated || oauthStatus?.authenticated)
   const draftValidation = validateProfileDraft(draftProfile)
@@ -217,6 +229,8 @@ export default function App() {
   }
 
   const hydrateAccountProfile = async (accountKey, resetSessionState = true) => {
+    if (hydratingAccountRef.current === accountKey) return
+    hydratingAccountRef.current = accountKey
     if (resetSessionState) {
       setWeeklyPlan((prev) => ({
         ...INITIAL_WEEKLY_STATE,
@@ -243,9 +257,8 @@ export default function App() {
       let resolved = null
       let syncErr = ''
       if (draft && draft.dirty) {
-        const mergeRes = await fetch(`${API_BASE}/profile/merge`, {
+        const mergeRes = await apiFetch('/profile/merge', {
           method: 'POST',
-          credentials: 'include',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             guest_id: draft.guest_id,
@@ -267,7 +280,7 @@ export default function App() {
       }
 
       if (!resolved && !syncErr) {
-        const res = await fetch(`${API_BASE}/profile`, { credentials: 'include' })
+        const res = await apiFetch('/profile', { cache: 'no-store' })
         const data = await parseJsonSafe(res)
         if (res.ok) {
           resolved = {
@@ -311,12 +324,16 @@ export default function App() {
         updated_at: null,
         syncError: err?.message || 'Unable to reach Supabase profile store.',
       })
+    } finally {
+      if (hydratingAccountRef.current === accountKey) {
+        hydratingAccountRef.current = null
+      }
     }
   }
 
   const refreshOAuthStatus = async () => {
     try {
-      const res = await fetch(`${API_BASE}/oauth/status`, { credentials: 'include' })
+      const res = await apiFetch('/oauth/status', { cache: 'no-store' })
       if (res.ok) {
         const data = await res.json()
         setOauthStatus(data)
@@ -330,14 +347,28 @@ export default function App() {
         } else if (!activeKey) {
           hydratedAccountRef.current = null
         }
+        return true
       }
+      return false
     } catch {
-      // ignore initial status error if backend is starting
+      return false
     }
   }
 
   useEffect(() => {
-    refreshOAuthStatus()
+    let cancelled = false
+    let retryTimer = null
+
+    const initSession = async (attempt = 0) => {
+      const ok = await refreshOAuthStatus()
+      if (!ok && !cancelled && attempt < 2) {
+        retryTimer = setTimeout(() => {
+          initSession(attempt + 1)
+        }, 1200)
+      }
+    }
+
+    initSession(0)
     const params = new URLSearchParams(window.location.search)
     if (params.get('auth') === 'error') {
       const msg = params.get('reason') || 'Swiggy sign-in failed.'
@@ -345,6 +376,11 @@ export default function App() {
     }
     if (params.has('auth') || params.has('reason')) {
       window.history.replaceState({}, '', window.location.pathname)
+    }
+
+    return () => {
+      cancelled = true
+      if (retryTimer) clearTimeout(retryTimer)
     }
   }, [])
 
@@ -357,7 +393,7 @@ export default function App() {
         qs.set('latitude', String(location.latitude))
         qs.set('longitude', String(location.longitude))
       }
-      const res = await fetch(`${API_BASE}/locations/addresses?${qs.toString()}`)
+      const res = await apiFetch(`/locations/addresses?${qs.toString()}`)
       const data = await parseJsonSafe(res)
       if (res.status === 401 || data.needs_auth) {
         setWeeklyPlan((p) => ({ ...p, needsAuth: true }))
@@ -410,9 +446,8 @@ export default function App() {
     setLoggingInPhone(true)
     setLocationError('')
     try {
-      const res = await fetch(`${API_BASE}/auth/phone`, {
+      const res = await apiFetch('/auth/phone', {
         method: 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ phone: trimmed }),
       })
@@ -431,7 +466,7 @@ export default function App() {
   }
 
   const handleLogout = async () => {
-    await fetch(`${API_BASE}/oauth/logout`, { method: 'POST', credentials: 'include' })
+    await apiFetch('/oauth/logout', { method: 'POST' })
     clearGuestDraft()
     hydratedAccountRef.current = null
     setGuestMeta({ guest_id: createGuestId(), updated_at: null, dirty: false })
@@ -569,7 +604,7 @@ export default function App() {
       return
     }
     try {
-      const res = await fetch(`${API_BASE}/recipes/allocate`, {
+      const res = await apiFetch('/recipes/allocate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -650,12 +685,12 @@ export default function App() {
 
     try {
       const [targetsRes, planRes] = await Promise.all([
-        fetch(`${API_BASE}/intake/targets`, {
+        apiFetch('/intake/targets', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
         }),
-        fetch(`${API_BASE}/plan`, {
+        apiFetch('/plan', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload),
@@ -721,7 +756,7 @@ export default function App() {
     setWeeklyPlan((p) => ({ ...p, rerollingId: targetId, error: '', recipeResult: null }))
     setCartSync((s) => ({ ...s, result: null, error: '' }))
     try {
-      const res = await fetch(`${API_BASE}/plan/reroll`, {
+      const res = await apiFetch('/plan/reroll', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -767,7 +802,7 @@ export default function App() {
     if (!weeklyPlan.plan) return
     setWeeklyPlan((p) => ({ ...p, showRecipes: true, error: '' }))
     try {
-      const res = await fetch(`${API_BASE}/recipes/allocate`, {
+      const res = await apiFetch('/recipes/allocate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -833,7 +868,7 @@ export default function App() {
     }
 
     try {
-      const res = await fetch(`${API_BASE}/essentials/plan`, {
+      const res = await apiFetch('/essentials/plan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -888,7 +923,7 @@ export default function App() {
     setMonthlyEssentials((p) => ({ ...p, rerollingId: targetId, error: '' }))
     setCartSync((s) => ({ ...s, result: null, error: '' }))
     try {
-      const res = await fetch(`${API_BASE}/essentials/reroll`, {
+      const res = await apiFetch('/essentials/reroll', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -952,7 +987,7 @@ export default function App() {
 
     setCartSync((s) => ({ ...s, syncing: true, error: '', needsAuth: false }))
     try {
-      const res = await fetch(`${API_BASE}/cart/sync`, {
+      const res = await apiFetch('/cart/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
