@@ -583,13 +583,19 @@ class BaseSwiggyMCPClient:
                 if has_fridge and has_stove_pan and "dairy" in allergies_set:
                     _add("tofu")
 
-            # 2. Raw dry staples & carbs (oats / chana / dal / quinoa)
+            # 2. Raw dry staples & carbs (oats / chana / dal / peanut butter / poha / quinoa)
             if "gluten" not in allergies_set:
                 _add("oats")
             else:
                 # Gluten-free users still get dry pulses/grains without wheat/bread bias
                 _add("chana")
                 _add("dal")
+                if "peanut" not in allergies_set and (
+                    "dairy" in allergies_set or "soy" in allergies_set
+                ):
+                    _add("peanut butter")
+                if dietary_preference == "jain":
+                    _add("poha")
                 if len(queries) < 4:
                     _add("oats")
 
@@ -599,9 +605,11 @@ class BaseSwiggyMCPClient:
                     _add("soya chunks")
                 if has_stove_pan or appliances_set is None:
                     _add("dal")
+                if "peanut" not in allergies_set:
+                    _add("peanut butter")
 
             if not include_monthly_essentials:
-                return queries[:6]
+                return queries[:5]
 
             # 3. Always reserve cooking essentials (oil/butter + salt) so Cooking Basics never drops salt
             essential_queries: list[str] = []
@@ -836,7 +844,8 @@ class BaseSwiggyMCPClient:
         jain_staple_kw = (
             "paneer", "whey", "oats", "quinoa", "poha", "tofu", "soya",
             "chana", "sattu", "besan", "dal", "moong", "toor", "masoor",
-            "rajma", "peanut", "almond",
+            "rajma", "peanut", "almond", "walnut", "cashew", "makhana",
+            "chia", "flax",
         )
         if is_explicit_veg and channel != "food":
             if any(k in text for k in jain_staple_kw) and not any(k in text for k in non_jain_kw):
@@ -878,6 +887,10 @@ class BaseSwiggyMCPClient:
             "semolina", "rava", "biscuit", "cookie", "bun", "wrap",
             "sandwich", "burger", "roll", "rolls", "kati", "kathi",
             "frankie", "shawarma", "momo", "momos", "puri", "bhature",
+            "pizza", "cheese burst", "thin crust", "crust", "calzone",
+            "garlic bread", "subwich", "croissant", "muffin", "brownie",
+            "cake", "waffle", "puff", "samosa", "kachori", "domino's",
+            "dominos", "pizza hut",
         )
         if not gluten_free and any(re.search(rf"\b{k}\b", text) for k in gluten_kw):
             allergens.append("gluten")

@@ -290,6 +290,32 @@ def _nutrition_bounds_per_100(name: str, description: str = "") -> tuple[float, 
     return (900.0, 95.0, 100.0, 100.0, 90.0)
 
 
+_RAW_SINGLE_ING_REFS = {
+    "Paneer (Cottage Cheese)",
+    "Chicken Breast (Raw / Skinless)",
+    "Whole Egg (Boiled)",
+    "Tofu (Firm Soy Paneer)",
+    "Toned Milk",
+}
+_BAKED_WRAPPED_HINTS = (
+    "pizza",
+    "cheese burst",
+    "calzone",
+    "garlic bread",
+    "burger",
+    "sandwich",
+    "wrap",
+    "roll",
+    "kati",
+    "kathi",
+    "frankie",
+    "shawarma",
+    "puff",
+    "samosa",
+    "kachori",
+)
+
+
 def _is_breakdown_sane(
     name: str,
     pack_or_portion: str,
@@ -303,6 +329,16 @@ def _is_breakdown_sane(
         or breakdown.carbs_g < 0
         or breakdown.fat_g < 0
         or breakdown.fiber_g < 0
+    ):
+        return False
+    norm_item = _normalize_text(f"{name} {description}")
+    ref_name = str(breakdown.matched_reference_name or "")
+    if ref_name in _RAW_SINGLE_ING_REFS and any(h in norm_item for h in _BAKED_WRAPPED_HINTS):
+        return False
+    if (
+        ref_name in {"Toned Milk", "Greek Yogurt / High Protein Curd"}
+        and any(w in norm_item for w in ("curd", "dahi"))
+        and not any(w in norm_item for w in ("greek", "protein", "epigamia", "skyr", "milk", "lassi"))
     ):
         return False
     pack_parsed = parse_pack_or_portion(pack_or_portion)
@@ -580,6 +616,7 @@ class NutritionExtractor:
             "biscuit", "cookie", "pancake", "lassi", "milk", "curd", "yogurt",
             "yoghurt", "shake", "smoothie", "bar", "chocolate", "butter",
             "sandwich", "bowl", "salad", "biryani", "wrap", "paratha", "khichdi",
+            "pizza", "calzone", "croissant", "puff", "samosa", "kachori",
         }
         condiment_tokens = {
             "sauce", "vinegar", "ketchup", "chutney", "pickle", "dressing", "seasoning",
@@ -588,7 +625,10 @@ class NutritionExtractor:
             "chicken", "mutton", "lamb", "fish", "rohu", "basa", "prawn", "shrimp",
             "tuna", "salmon", "meat", "kebab", "keema", "tandoori", "drumstick", "tangdi",
         }
-        wrapped_meal_tokens = {"roll", "rolls", "kati", "kathi", "frankie", "shawarma", "wrap", "sandwich", "burger"}
+        wrapped_meal_tokens = {
+            "roll", "rolls", "kati", "kathi", "frankie", "shawarma", "wrap",
+            "sandwich", "burger", "pizza", "burst", "crust", "calzone", "puff", "samosa", "kachori",
+        }
         has_food_carrier = bool(query_tokens & food_carriers)
         is_condiment_query = bool(query_tokens & condiment_tokens)
         has_meat_fish = bool(query_tokens & meat_fish_tokens)
@@ -601,7 +641,7 @@ class NutritionExtractor:
             ref_diet = str(entry.get("diet_classification", "")).lower()
             if not has_meat_fish and ref_diet == "non_veg":
                 continue
-            if is_wrapped_meal and cat in {"meat", "fish"}:
+            if is_wrapped_meal and cat in {"meat", "fish", "dairy", "soy", "pulses"}:
                 continue
             if (
                 is_condiment_query
@@ -666,7 +706,7 @@ class NutritionExtractor:
                 weight_g = parsed.unit_count * 55.0
             elif parsed.unit_count:
                 weight_g = parsed.unit_count * 150.0
-            elif any(k in text for k in ["bowl", "thali", "biryani", "meal"]):
+            elif any(k in text for k in ["pizza", "calzone", "bowl", "thali", "biryani", "meal"]):
                 weight_g = 350.0
             else:
                 weight_g = 200.0
@@ -678,6 +718,8 @@ class NutritionExtractor:
             cal_100, pro_100, carb_100, fat_100, fib_100 = 70.0, 2.5, 12.0, 0.5, 0.5
         elif any(k in text for k in ["protein shake", "protein drink"]):
             cal_100, pro_100, carb_100, fat_100, fib_100 = 85.0, 10.0, 6.5, 1.8, 0.5
+        elif any(k in text for k in ["pizza", "cheese burst", "calzone", "garlic bread"]):
+            cal_100, pro_100, carb_100, fat_100, fib_100 = 255.0, 9.5, 31.0, 10.0, 2.0
         elif any(k in text for k in ["roll", "kati", "kathi", "frankie", "shawarma", "wrap", "sandwich", "burger"]):
             if any(k in text for k in ["chicken", "egg", "paneer", "meat", "mutton"]):
                 cal_100, pro_100, carb_100, fat_100, fib_100 = 215.0, 11.5, 24.0, 8.0, 2.0

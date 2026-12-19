@@ -584,6 +584,8 @@ export default function App() {
         updated_at: result.updated_at,
         syncError: '',
       })
+      setWeeklyPlan((p) => ({ ...p, excludedItems: [] }))
+      setMonthlyEssentials((p) => ({ ...p, excludedItems: [] }))
       setShowProfileModal(false)
     } catch (err) {
       const errMsg = err.message || 'Unable to save profile.'
@@ -1331,6 +1333,7 @@ export default function App() {
                 id="phone_login_input"
                 name="phone"
                 type="tel"
+                autoComplete="tel"
                 aria-label="Phone number for evaluator profile sign-in"
                 placeholder="Phone (+91...)"
                 value={phoneInput}
@@ -1628,14 +1631,18 @@ export default function App() {
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-stone-500">
                         <span
-                          className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${weeklyPlan.plan.macro_status?.protein_met ?? weeklyPlan.plan.protein_attainment_pct >= 90
-                            ? 'bg-emerald-50 text-emerald-700'
-                            : 'bg-amber-50 text-amber-700'
+                          className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${weeklyPlan.plan.items.length === 0
+                            ? 'bg-stone-100 text-stone-600'
+                            : (weeklyPlan.plan.macro_status?.protein_met ?? weeklyPlan.plan.protein_attainment_pct >= 90)
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : 'bg-amber-50 text-amber-700'
                             }`}
                         >
-                          {weeklyPlan.plan.macro_status?.protein_met ?? weeklyPlan.plan.protein_attainment_pct >= 90
-                            ? 'Protein Met'
-                            : 'Partial Protein'}
+                          {weeklyPlan.plan.items.length === 0
+                            ? 'No Items'
+                            : (weeklyPlan.plan.macro_status?.protein_met ?? weeklyPlan.plan.protein_attainment_pct >= 90)
+                              ? 'Protein Met'
+                              : 'Partial Protein'}
                         </span>
                         <span>
                           Target {(weeklyPlan.plan.targets?.weekly_protein_g ?? weeklyPlan.targets?.weekly_protein_g ?? 0).toFixed(0)}g ({weeklyPlan.plan.protein_attainment_pct}%)
@@ -1653,14 +1660,18 @@ export default function App() {
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-stone-500">
                         <span
-                          className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${weeklyPlan.plan.macro_status?.calories_met ?? weeklyPlan.plan.calorie_attainment_pct >= 88
-                            ? 'bg-emerald-50 text-emerald-700'
-                            : 'bg-sky-50 text-sky-700'
+                          className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${weeklyPlan.plan.items.length === 0
+                            ? 'bg-stone-100 text-stone-600'
+                            : (weeklyPlan.plan.macro_status?.calories_met ?? weeklyPlan.plan.calorie_attainment_pct >= 88)
+                              ? 'bg-emerald-50 text-emerald-700'
+                              : 'bg-sky-50 text-sky-700'
                             }`}
                         >
-                          {weeklyPlan.plan.macro_status?.calories_met ?? weeklyPlan.plan.calorie_attainment_pct >= 88
-                            ? 'Calories Met'
-                            : 'Budget-Limited Kcal'}
+                          {weeklyPlan.plan.items.length === 0
+                            ? 'No Items'
+                            : (weeklyPlan.plan.macro_status?.calories_met ?? weeklyPlan.plan.calorie_attainment_pct >= 88)
+                              ? 'Calories Met'
+                              : 'Budget-Limited Kcal'}
                         </span>
                         <span>
                           Target {(weeklyPlan.plan.targets?.weekly_calories_kcal ?? weeklyPlan.targets?.weekly_calories_kcal ?? 0).toFixed(0)} kcal ({weeklyPlan.plan.calorie_attainment_pct}%)

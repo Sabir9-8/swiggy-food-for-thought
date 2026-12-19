@@ -258,5 +258,23 @@ def test_oil_calorie_sanity_bounds_and_stale_cache_invalidation(seeded_db: Path)
     assert oil_cached.calories_kcal <= 4500.0
 
 
+def test_pizza_and_regular_curd_nutrition_accuracy(seeded_db: Path) -> None:
+    """Pizza must not fuzzy-match raw paneer, and regular curd must not inflate to Greek Yogurt or Toned Milk."""
+    extractor = NutritionExtractor(db_path=seeded_db)
+
+    pizza = extractor.extract("Peppy Paneer Cheese Burst", "1 regular", description="Domino's Pizza")
+    assert pizza.matched_reference_name != "Paneer (Cottage Cheese)"
+    assert pizza.calories_kcal >= 600.0
+
+    curd = extractor.extract("Nandini Curd", "500 g")
+    assert curd.matched_reference_name == "Curd / Dahi (Regular)"
+    assert 14.0 <= curd.protein_g <= 20.0
+
+    noice_curd = extractor.extract("NOICE Homestyle Creamy Curd", "350 g")
+    assert noice_curd.matched_reference_name == "Curd / Dahi (Regular)"
+    assert 10.0 <= noice_curd.protein_g <= 14.0
+
+
+
 
 

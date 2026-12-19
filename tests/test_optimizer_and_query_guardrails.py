@@ -507,3 +507,90 @@ def test_weekly_plan_excludes_monthly_oils_ghee_spreads_and_salts_and_caps_famil
     assert "SOYA_4" not in chosen_ids
     assert "CURD_3" not in chosen_ids
 
+
+def test_pizza_gluten_exclusion_fried_gram_consolidation_and_jain_kettle_queries(
+    tmp_path: Path,
+) -> None:
+    """Pizza/cheese burst triggers gluten exclusion, fried gram consolidates under pulses (<=2),
+    and Jain + dairy/gluten/soy + kettle injects clean dry staples (roasted chana/peanut butter/poha)."""
+    from app.mcp_client import BaseSwiggyMCPClient
+
+    db_file = tmp_path / "e2e_regression.db"
+    seed_database(db_file, force=True)
+    gw = SwiggyMCPGateway(db_path=db_file, use_mock=True)
+
+    # 1. Domino's Peppy Paneer Cheese Burst flagged with gluten even if Swiggy only reports dairy
+    meta = BaseSwiggyMCPClient._infer_live_metadata(
+        name="Peppy Paneer Cheese Burst",
+        description="Hand tossed pizza loaded with paneer",
+        category="pizza",
+        channel="food",
+        price_inr=371.0,
+        weight_g=350.0,
+        diet_cls="veg",
+        brand_or_restaurant="Domino's Pizza",
+    )
+    assert "gluten" in meta["allergens"]
+
+    pizza_item = CandidateItem(
+        item_id="FD_PIZZA",
+        name="Peppy Paneer Cheese Burst",
+        channel="food",
+        category="pizza",
+        brand_or_restaurant="Domino's Pizza",
+        pack_or_portion="1 regular",
+        price_inr=371.0,
+        diet_classification="veg",
+        allergens=[],
+        nutrition=NutritionBreakdown(calories_kcal=890.0, protein_g=33.0, carbs_g=108.0, fat_g=35.0, source="structured_fallback"),
+    )
+    filtered = filter_candidates(
+        [pizza_item],
+        StudentIntake(
+            height_cm=170,
+            weight_kg=65,
+            age=21,
+            dietary_preference="veg",
+            allergies=["gluten"],
+            weekly_budget_inr=1000,
+        ),
+    )
+    assert filtered == []
+
+    # 2. Strict Jain + dairy/gluten/soy + kettle injects chana/dal/peanut butter/poha & marks poha Jain
+    q_strict_jain = gw.instamart._default_live_queries(
+        dietary_preference="jain",
+        allergies=["dairy", "gluten", "soy"],
+        appliances=["kettle"],
+        include_monthly_essentials=False,
+    )
+    assert "peanut butter" in q_strict_jain
+    assert "poha" in q_strict_jain
+    assert BaseSwiggyMCPClient._diet_from_row({"displayName": "Thick Rice Poha", "vegClassifier": "VEG"}) == "jain"
+
+    # 3. Fried gram + roasted chana + brown chana + moong dal consolidate under pulses (<=2 SKUs)
+    def _pulse(iid: str, name: str, price: float, protein: float) -> CandidateItem:
+        return CandidateItem(
+            item_id=iid, name=name, channel="instamart", category="pulses",
+            pack_or_portion="500 g", price_inr=price, diet_classification="jain",
+            allergens=[], max_weekly_units=2,
+            nutrition=NutritionBreakdown(calories_kcal=1750.0, protein_g=protein, carbs_g=300.0, fat_g=25.0, source="ifct_indb_fuzzy"),
+        )
+
+    plan = optimize_cart(
+        StudentIntake(height_cm=172, weight_kg=68, age=21, dietary_preference="veg", appliances=["kettle", "fridge"], weekly_budget_inr=700, include_monthly_essentials=False, channel_mode="instamart_only"),
+        [
+            _pulse("P1", "Supreme Harvest Brown Chana", 80.0, 110.0),
+            _pulse("P2", "Bhagyalakshmi Fried Gram", 72.0, 105.0),
+            _pulse("P3", "Udhaiyam Fried Grams", 85.0, 100.0),
+            _pulse("P4", "Modern Kitchens Roasted Chana", 95.0, 98.0),
+            CandidateItem(item_id="OATS", name="Quaker Rolled Oats", channel="instamart", category="breakfast_grains", pack_or_portion="1 kg", price_inr=180.0, diet_classification="jain", allergens=[], max_weekly_units=2, nutrition=NutritionBreakdown(calories_kcal=3790.0, protein_g=132.0, carbs_g=660.0, fat_g=70.0, source="ifct_indb_exact")),
+            CandidateItem(item_id="CURD", name="Nandini Curd", channel="instamart", category="dairy", pack_or_portion="500 g", price_inr=33.0, diet_classification="jain", allergens=["dairy"], requires_fridge=True, max_weekly_units=3, nutrition=NutritionBreakdown(calories_kcal=300.0, protein_g=16.5, carbs_g=22.5, fat_g=15.5, source="ifct_indb_fuzzy")),
+        ],
+        compute_macro_targets(StudentIntake(height_cm=172, weight_kg=68, age=21, weekly_budget_inr=700)),
+        mcp_mode="mock",
+    )
+    pulse_rows = [p for p in plan.items if any(w in p.item.name.lower() for w in ("chana", "gram"))]
+    assert len(pulse_rows) <= 2
+
+
