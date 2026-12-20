@@ -1,445 +1,513 @@
+"""Pydantic data models for Swiggy Food for Thought 2.0."""
+
 from __future__ import annotations
 
-from typing import Any, Literal
-from pydantic import BaseModel, Field, field_validator
+from typing import Any, Literal, Optional
+from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.taxonomy import ProteinBucket, normalize_protein_bucket
 
-Sex = Literal["male", "female", "other"]
+StorageKind = Literal["bulk_shelf_stable", "perishable", "food_topup"]
+MealSlot = Literal["breakfast", "lunch", "dinner"]
+PGMealPreset = Literal["none", "breakfast_only", "dinner_only", "breakfast_and_dinner", "custom"]
+DietType = Literal["veg", "egg", "non_veg", "vegan", "jain"]
+GoalType = Literal["muscle_gain", "fat_loss", "maintenance", "recomp"]
 ActivityLevel = Literal["sedentary", "light", "moderate", "active", "very_active"]
-FitnessGoal = Literal["fat_loss", "maintenance", "muscle_gain"]
-DietaryPreference = Literal["veg", "eggetarian", "non_veg", "jain"]
-Appliance = Literal[
-    "kettle",
-    "induction",
-    "gas_stove",
-    "pan",
-    "pot",
-    "microwave",
-    "fridge",
-]
-ChannelMode = Literal["instamart_only", "food_only", "hybrid"]
-ItemChannel = Literal["instamart", "food"]
-DietClassification = Literal["jain", "veg", "eggetarian", "non_veg"]
-EssentialsScope = Literal["cooking_basics", "pantry_staples"]
-SyncSourcePlan = Literal["weekly", "monthly"]
-BudgetStatus = Literal["in_band", "below_band", "above_band"]
+SexType = Literal["male", "female", "other"]
+PlannerMode = Literal["monthly_first_4week_split", "weekly_only"]
+ItemSource = Literal["instamart", "food"]
+CartSyncStatus = Literal["added", "skipped_stock", "failed_schema"]
+SKUStockStatus = Literal["in_stock", "substituted", "out_of_stock", "unmatched"]
+
+DEFAULT_APPLIANCES = ["kettle", "induction", "pan", "pot", "fridge"]
 
 
 class StudentIntake(BaseModel):
-    """Step 1 intake parameters collected before planning."""
+    """Low-friction student intake with smart defaults and synced weekly/monthly budgets."""
 
-    height_cm: float = Field(..., ge=100, le=240, description="Height in centimeters")
-    weight_kg: float = Field(..., ge=30, le=220, description="Weight in kilograms")
-    age: int = Field(..., ge=15, le=90, description="Age in years")
-    sex: Sex = "male"
+    # Core 3-tap inputs
+    weekly_budget_inr: Optional[float] = Field(default=None, gt=0)
+    monthly_budget_inr: Optional[float] = Field(default=None, gt=0)
+    diet: DietType = "non_veg"
+    allergies: list[str] = Field(default_factory=list)
+    pg_preset: PGMealPreset = "none"
+    pg_covered_slots: Optional[list[MealSlot]] = None
+    pg_included_in_rent: bool = True
+    pg_weekly_fee_inr: float = Field(default=0.0, ge=0)
+
+    # Expandable "Customize details" overrides
+    pg_custom_description: Optional[str] = None
+    pg_custom_daily_protein_g: Optional[float] = Field(default=None, ge=0)
+    pg_custom_daily_calories_kcal: Optional[float] = Field(default=None, ge=0)
+    pg_custom_daily_fiber_g: Optional[float] = Field(default=None, ge=0)
+    height_cm: Optional[float] = Field(default=None, gt=100, lt=250)
+    weight_kg: Optional[float] = Field(default=None, gt=25, lt=250)
+    age: Optional[int] = Field(default=None, ge=14, le=90)
+    sex: SexType = "male"
     activity_level: ActivityLevel = "moderate"
-    goal: FitnessGoal = "muscle_gain"
-    dietary_preference: DietaryPreference = "veg"
-    allergies: list[str] = Field(
-        default_factory=list,
-        description="Allergens to exclude, e.g. ['gluten', 'peanut', 'dairy']",
-    )
-    appliances: list[Appliance] = Field(
-        default_factory=lambda: ["kettle"],
-        description="Available hostel/home appliances and utensils",
-    )
-    max_cook_time_min: int = Field(
-        default=20,
-        ge=0,
-        le=180,
-        description="Daily maximum cooking time in minutes",
-    )
-    weekly_budget_inr: float = Field(
-        ...,
-        gt=0,
-        le=50000,
-        description="Weekly food + grocery budget in INR",
-    )
-    monthly_essentials_budget_inr: float = Field(
-        default=300.0,
-        ge=0,
-        le=5000,
-        description="Separate monthly budget in INR for 1-month cooking essentials (salt, butter, oil, ghee).",
-    )
-    include_monthly_essentials: bool = Field(
-        default=True,
-        description="When False, /plan computes only the ±10% weekly macro plan and leaves monthly essentials empty.",
-    )
-    channel_mode: ChannelMode = "hybrid"
-    city: str = "Bengaluru"
-    address_id: str | None = None
-    latitude: float | None = Field(default=None, ge=-90, le=90)
-    longitude: float | None = Field(default=None, ge=-180, le=180)
-    single_restaurant_food: bool = False
-    force_refresh: bool = False
-    excluded_item_ids: list[str] = Field(
-        default_factory=list,
-        description="Item IDs disliked/excluded by the user during planning or reroll.",
-    )
+    goal: GoalType = "maintenance"
+    max_cook_minutes_per_day: int = Field(default=20, ge=0, le=180)
+    appliances: list[str] = Field(default_factory=lambda: list(DEFAULT_APPLIANCES))
+    allow_food_topup: bool = True
+    planner_mode: PlannerMode = "monthly_first_4week_split"
 
-    @field_validator("allergies", mode="before")
-    @classmethod
-    def normalize_allergies(cls, value: list[str] | None) -> list[str]:
-        if not value:
-            return []
-        return sorted({str(a).strip().lower() for a in value if str(a).strip()})
+    # Explicit overrides (optional)
+    target_daily_protein_g: Optional[float] = Field(default=None, gt=0)
+    target_daily_calories_kcal: Optional[float] = Field(default=None, gt=0)
+    target_daily_fiber_g: Optional[float] = Field(default=None, gt=0)
 
+    # Live Swiggy MCP address selection
+    address_id: Optional[str] = None
+    addressId: Optional[str] = None
 
-class MacroTargets(BaseModel):
-    """Computed daily and 7-day macro + +/-10% budget targets."""
+    @model_validator(mode="after")
+    def reconcile_weekly_monthly_budgets(self) -> "StudentIntake":
+        """Sync weekly and monthly budgets (monthly = weekly * 4)."""
+        if self.weekly_budget_inr is None and self.monthly_budget_inr is None:
+            self.weekly_budget_inr = 1500.0
+            self.monthly_budget_inr = 6000.0
+        elif self.weekly_budget_inr is not None and self.monthly_budget_inr is None:
+            self.monthly_budget_inr = round(float(self.weekly_budget_inr) * 4.0, 2)
+        elif self.monthly_budget_inr is not None and self.weekly_budget_inr is None:
+            self.weekly_budget_inr = round(float(self.monthly_budget_inr) / 4.0, 2)
+        else:
+            # Keep both positive and rounded; trust monthly if provided together and drifted significantly
+            self.weekly_budget_inr = round(float(self.weekly_budget_inr), 2)
+            self.monthly_budget_inr = round(float(self.monthly_budget_inr), 2)
 
-    bmr_kcal: float
-    tdee_kcal: float
-    daily_calories_kcal: float
-    daily_protein_g: float
-    daily_carbs_g: float
-    daily_fat_g: float
-    weekly_calories_kcal: float
-    weekly_protein_g: float
-    weekly_carbs_g: float
-    weekly_fat_g: float
-    weekly_budget_inr: float
-    budget_min_inr: float
-    budget_max_inr: float
-    bmi: float | None = None
-    underweight_fat_loss_warning: str | None = None
+        # Normalize address alias
+        if not self.address_id and self.addressId:
+            self.address_id = self.addressId
+        elif self.address_id and not self.addressId:
+            self.addressId = self.address_id
+
+        # Normalize lowercase allergies and appliances
+        self.allergies = sorted({a.strip().lower() for a in self.allergies if a.strip()})
+        self.appliances = [a.strip().lower() for a in self.appliances if a.strip()]
+        return self
+
+    @property
+    def effective_weekly_budget(self) -> float:
+        base = float(self.weekly_budget_inr or 1500.0)
+        if not self.pg_included_in_rent and self.pg_weekly_fee_inr > 0:
+            return max(0.0, round(base - float(self.pg_weekly_fee_inr), 2))
+        return round(base, 2)
+
+    @property
+    def effective_monthly_budget(self) -> float:
+        base = float(self.monthly_budget_inr or (self.weekly_budget_inr or 1500.0) * 4.0)
+        if not self.pg_included_in_rent and self.pg_weekly_fee_inr > 0:
+            return max(0.0, round(base - float(self.pg_weekly_fee_inr) * 4.0, 2))
+        return round(base, 2)
 
 
-class ParsedPackInfo(BaseModel):
-    """Extracted weight/volume/count metadata from a product or dish string."""
-
-    raw_text: str
-    total_grams: float | None = None
-    unit_count: int | None = None
-    unit_grams: float | None = None
-    is_liquid: bool = False
+class MacroTotals(BaseModel):
+    protein_g: float = 0.0
+    calories_kcal: float = 0.0
+    carbs_g: float = 0.0
+    fat_g: float = 0.0
 
 
-class NutritionBreakdown(BaseModel):
-    """Macro breakdown for a full pack or restaurant dish portion."""
+class PGBaselineMacros(BaseModel):
+    preset: PGMealPreset = "none"
+    covered_slots: list[MealSlot] = Field(default_factory=list)
+    included_in_rent: bool = True
+    weekly_fee_deducted_inr: float = 0.0
+    daily_protein_g: float = 0.0
+    daily_calories_kcal: float = 0.0
+    daily_fiber_g: float = 0.0
+    weekly_protein_g: float = 0.0
+    weekly_calories_kcal: float = 0.0
+    weekly_fiber_g: float = 0.0
+    monthly_protein_g: float = 0.0
+    monthly_calories_kcal: float = 0.0
+    monthly_fiber_g: float = 0.0
+    target_daily_protein_g: float = 0.0
+    target_daily_calories_kcal: float = 0.0
+    target_daily_fiber_g: float = 0.0
+    remaining_daily_protein_g: float = 0.0
+    remaining_daily_calories_kcal: float = 0.0
+    remaining_daily_fiber_g: float = 0.0
+    remaining_weekly_protein_g: float = 0.0
+    remaining_weekly_calories_kcal: float = 0.0
+    remaining_weekly_fiber_g: float = 0.0
+    remaining_monthly_protein_g: float = 0.0
+    remaining_monthly_calories_kcal: float = 0.0
+    remaining_monthly_fiber_g: float = 0.0
+    notes: str = ""
 
-    calories_kcal: float = Field(..., ge=0)
-    protein_g: float = Field(..., ge=0)
-    carbs_g: float = Field(..., ge=0)
-    fat_g: float = Field(..., ge=0)
-    fiber_g: float = Field(default=0.0, ge=0)
-    source: Literal[
-        "ifct_indb_exact",
-        "ifct_indb_fuzzy",
-        "structured_fallback",
-        "cache",
-    ]
-    confidence: float = Field(default=0.8, ge=0.0, le=1.0)
-    matched_reference_name: str | None = None
-    parsed_weight_g: float | None = None
-    parsed_count: int | None = None
 
-
-class CandidateItem(BaseModel):
-    """Normalized catalog item from Swiggy Instamart or Swiggy Food MCP."""
-
+class CatalogItem(BaseModel):
     item_id: str
     name: str
-    channel: ItemChannel
-    category: str
-    brand_or_restaurant: str = ""
-    pack_or_portion: str
-    price_inr: float = Field(..., gt=0)
-    diet_classification: DietClassification
+    brand: str = ""
+    source: ItemSource = "instamart"
+    price_inr: float = Field(gt=0)
+    pack_size_text: str = ""
+    pack_grams: float = 0.0
+    unit_count: int = 1
+    in_stock: bool = True
+    storage_kind: StorageKind = "perishable"
+    protein_bucket: ProteinBucket = "plant_legume"
+    category_group: str = "staples"
+    required_appliances: list[str] = Field(default_factory=list)
+    active_cook_minutes: int = 0
+    is_raw_sku: bool = True
+    diet_tags: list[str] = Field(default_factory=list)
     allergens: list[str] = Field(default_factory=list)
-    prep_time_min: int = Field(default=0, ge=0)
-    appliance_options: list[list[Appliance]] = Field(
-        default_factory=list,
-        description="List of acceptable appliance/utensil combos; empty means ready-to-eat",
-    )
-    requires_fridge: bool = False
-    servings_per_unit: int = Field(default=1, ge=1)
-    max_weekly_units: int = Field(default=7, ge=1)
-    nutrition: NutritionBreakdown | None = None
-    description: str = ""
-    restaurant_id: str | None = None
-    spin_id: str | None = None
-    food_variants: list[dict[str, Any]] = Field(default_factory=list)
-    food_variants_v2: list[dict[str, Any]] = Field(default_factory=list)
+    aliases: list[str] = Field(default_factory=list)
+    restaurant_name: Optional[str] = None
+    step_multiple: int = 1
 
-    @field_validator("allergens", mode="before")
+    # Nutrition per pack (resolved by nutrition pipeline if None)
+    protein_g: float = 0.0
+    calories_kcal: float = 0.0
+    carbs_g: float = 0.0
+    fat_g: float = 0.0
+    nutrition_source: str = "reference_db"
+
+    # Real live Swiggy MCP metadata (optional)
+    spin_id: Optional[str] = None
+    sku_id: Optional[str] = None
+    menu_item_id: Optional[str] = None
+    restaurant_id: Optional[str] = None
+    image_url: Optional[str] = None
+    mrp_inr: Optional[float] = None
+    rating: Optional[str] = None
+    max_quantity: Optional[int] = None
+    is_veg: Optional[bool] = None
+    delivery_time: Optional[str] = None
+
+    @field_validator("protein_bucket", mode="before")
     @classmethod
-    def normalize_item_allergens(cls, value: list[str] | None) -> list[str]:
-        if not value:
-            return []
-        return sorted({str(a).strip().lower() for a in value if str(a).strip()})
+    def normalize_bucket(cls, value: Any) -> ProteinBucket:
+        return normalize_protein_bucket(value)
 
 
-class PlannedCartItem(BaseModel):
-    """Selected item and quantity in the weekly nutrition plan."""
+class PlanItem(BaseModel):
+    item_id: str
+    name: str
+    source: ItemSource
+    quantity: int = Field(ge=1)
+    unit_price_inr: float = Field(gt=0)
+    total_price_inr: float = Field(ge=0)
+    pack_size_text: str = ""
+    pack_grams: float = 0.0
+    storage_kind: StorageKind
+    protein_bucket: ProteinBucket
+    category_group: str
+    active_cook_minutes: int = 0
+    in_stock: bool = True
+    step_multiple: int = 1
+    restaurant_name: Optional[str] = None
+    protein_g_per_unit: float = 0.0
+    calories_kcal_per_unit: float = 0.0
+    carbs_g_per_unit: float = 0.0
+    fat_g_per_unit: float = 0.0
+    total_protein_g: float = 0.0
+    total_calories_kcal: float = 0.0
+    nutrition_source: str = "reference_db"
+    reason: str = ""
 
-    item: CandidateItem
-    quantity: int = Field(..., ge=1)
-    line_total_inr: float
-    total_protein_g: float
-    total_calories_kcal: float
-    total_carbs_g: float
-    total_fat_g: float
-    protein_per_rupee: float
+    # Real live Swiggy MCP metadata (optional)
+    spin_id: Optional[str] = None
+    sku_id: Optional[str] = None
+    menu_item_id: Optional[str] = None
+    restaurant_id: Optional[str] = None
+    image_url: Optional[str] = None
+    mrp_inr: Optional[float] = None
+    rating: Optional[str] = None
+    delivery_time: Optional[str] = None
+
+    @field_validator("protein_bucket", mode="before")
+    @classmethod
+    def normalize_bucket(cls, value: Any) -> ProteinBucket:
+        return normalize_protein_bucket(value)
+
+
+class WeeklyOrderSlice(BaseModel):
+    week_number: int = Field(ge=1, le=4)
+    label: str
+    items: list[PlanItem] = Field(default_factory=list)
+    bulk_items: list[PlanItem] = Field(default_factory=list)
+    perishable_items: list[PlanItem] = Field(default_factory=list)
+    instamart_items: list[PlanItem] = Field(default_factory=list)
+    food_items: list[PlanItem] = Field(default_factory=list)
+    total_cost_inr: float = 0.0
+    bulk_cost_inr: float = 0.0
+    perishable_cost_inr: float = 0.0
+    total_protein_g: float = 0.0
+    total_calories_kcal: float = 0.0
+    consumed_protein_g: float = 0.0
+    consumed_calories_kcal: float = 0.0
+    weekly_protein_pct: float = 0.0
+
+
+class BMIInfo(BaseModel):
+    bmi: Optional[float] = None
+    category: Optional[str] = None
+    warning: Optional[str] = None
+
+
+class CategoryDiversity(BaseModel):
+    protein_buckets: dict[str, int] = Field(default_factory=dict)
+    category_groups: dict[str, int] = Field(default_factory=dict)
+    unique_protein_buckets: int = 0
+    unique_category_groups: int = 0
 
 
 class CartPlan(BaseModel):
-    """Optimized 7-day plan across Instamart and/or Swiggy Food."""
-
     plan_id: str
-    intake: StudentIntake
-    targets: MacroTargets
-    items: list[PlannedCartItem]
-    instamart_items: list[PlannedCartItem]
-    food_items: list[PlannedCartItem]
-    total_cost_inr: float
-    instamart_cost_inr: float
-    food_cost_inr: float
-    budget_min_inr: float
-    budget_max_inr: float
-    within_budget_tolerance: bool
-    budget_status: BudgetStatus = "in_band"
-    below_band_after_rebalance: bool = False
-    budget_delta_pct: float
-    total_protein_g: float
-    total_calories_kcal: float
-    total_carbs_g: float
-    total_fat_g: float
-    protein_attainment_pct: float
-    calorie_attainment_pct: float
-    macro_status: dict[str, Any] = Field(default_factory=dict)
-    monthly_essentials: list[PlannedCartItem] = Field(
-        default_factory=list,
-        description="Separate 1-month cooking essentials (salt, butter/oil/ghee) budgeted apart from the weekly protein & meal cart.",
-    )
-    monthly_essentials_cost_inr: float = 0.0
-    monthly_essentials_budget_inr: float = 0.0
-    warnings: list[str] = Field(default_factory=list)
-    reroll_message: str | None = None
-    mcp_mode: Literal["mock", "live"] = "mock"
+    horizon_days: int = 28
+    planner_mode: PlannerMode = "monthly_first_4week_split"
 
-
-class RerollItemRequest(BaseModel):
-    """Request to reroll a single disliked item within the same nutritional/culinary line."""
-
-    plan: CartPlan
-    target_item_id: str
-    excluded_item_ids: list[str] = Field(default_factory=list)
-
-
-class MonthlyEssentialsRequest(BaseModel):
-    """Independent intake parameters for 1-month cooking & pantry essentials planning."""
-
-    dietary_preference: DietaryPreference = "veg"
-    allergies: list[str] = Field(default_factory=list)
-    appliances: list[Appliance] = Field(default_factory=lambda: ["kettle"])
-    max_cook_time_min: int = Field(default=20, ge=0, le=180)
-    monthly_budget_inr: float = Field(default=300.0, gt=0, le=5000)
-    scope: EssentialsScope = "cooking_basics"
-    city: str = "Bengaluru"
-    address_id: str | None = None
-    latitude: float | None = Field(default=None, ge=-90, le=90)
-    longitude: float | None = Field(default=None, ge=-180, le=180)
-    force_refresh: bool = False
-    excluded_item_ids: list[str] = Field(default_factory=list)
-
-    @field_validator("allergies", mode="before")
-    @classmethod
-    def normalize_essentials_allergies(cls, value: list[str] | None) -> list[str]:
-        if not value:
-            return []
-        return sorted({str(a).strip().lower() for a in value if str(a).strip()})
-
-
-class MonthlyEssentialsPlan(BaseModel):
-    """Independent 1-month essentials plan separate from the 7-day ±10% weekly plan."""
-
-    plan_id: str
-    request: MonthlyEssentialsRequest
-    items: list[PlannedCartItem] = Field(default_factory=list)
+    # Legacy 7-day fields (backward compatible with existing tests and /cart/sync)
+    items: list[PlanItem] = Field(default_factory=list)
     total_cost_inr: float = 0.0
-    monthly_budget_inr: float = 300.0
-    remaining_budget_inr: float = 300.0
-    within_budget: bool = True
-    scope: EssentialsScope = "cooking_basics"
-    warnings: list[str] = Field(default_factory=list)
-    reroll_message: str | None = None
-    mcp_mode: Literal["mock", "live"] = "mock"
+    weekly_budget_inr: float = 0.0
+    within_budget_tolerance: bool = True
+    below_band_after_rebalance: bool = False
+    total_protein_g: float = 0.0
+    total_calories_kcal: float = 0.0
+    protein_target_g: float = 0.0
+    calories_target_kcal: float = 0.0
+    protein_pct: float = 0.0
+    calories_pct: float = 0.0
+    macro_status: str = "on_target"
 
+    # Monthly-first 28-day fields
+    monthly_items: list[PlanItem] = Field(default_factory=list)
+    monthly_budget_inr: float = 0.0
+    monthly_total_cost_inr: float = 0.0
+    monthly_within_budget_tolerance: bool = True
+    monthly_below_band_after_rebalance: bool = False
+    monthly_total_protein_g: float = 0.0
+    monthly_total_calories_kcal: float = 0.0
+    monthly_protein_target_g: float = 0.0
+    monthly_calories_target_kcal: float = 0.0
+    monthly_protein_pct: float = 0.0
+    monthly_calories_pct: float = 0.0
+    monthly_macro_status: str = "on_target"
 
-class RerollEssentialsRequest(BaseModel):
-    """Request to swap a disliked monthly essential within the independent monthly budget."""
-
-    plan: MonthlyEssentialsPlan
-    target_item_id: str
+    weekly_splits: list[WeeklyOrderSlice] = Field(default_factory=list)
+    pg_baseline_macros: PGBaselineMacros = Field(default_factory=PGBaselineMacros)
+    category_diversity: CategoryDiversity = Field(default_factory=CategoryDiversity)
+    bmi_info: BMIInfo = Field(default_factory=BMIInfo)
     excluded_item_ids: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    queries_used: list[str] = Field(default_factory=list)
+    ai_curated: bool = False
+    ai_provider: Optional[str] = None
+    meal_schedule: list[dict[str, Any]] = Field(default_factory=list)
+    intake: StudentIntake = Field(default_factory=StudentIntake)
 
 
-class CartSyncItem(BaseModel):
+class RerollRequest(BaseModel):
+    plan: CartPlan
+    exclude_item_id: str
+    horizon: Literal["monthly", "weekly", "both"] = "both"
+
+
+class CartSyncItemResult(BaseModel):
     item_id: str
-    name: str
-    channel: ItemChannel
-    quantity: int = Field(..., ge=1)
-    unit_price_inr: float = Field(..., gt=0)
-    protein_g: float | None = Field(default=None, ge=0)
-    source_plan: SyncSourcePlan = "weekly"
-    spin_id: str | None = None
-    restaurant_id: str | None = None
-    restaurant_name: str | None = None
-    food_variants: list[dict[str, Any]] = Field(default_factory=list)
-    food_variants_v2: list[dict[str, Any]] = Field(default_factory=list)
+    name: str = ""
+    source: ItemSource = "instamart"
+    quantity: int = 0
+    status: CartSyncStatus
+    reason: str = ""
 
 
 class CartSyncRequest(BaseModel):
-    plan_id: str | None = None
-    items: list[CartSyncItem] = Field(default_factory=list)
-    weekly_items: list[CartSyncItem] | None = None
-    monthly_items: list[CartSyncItem] | None = None
-    include_weekly: bool = True
-    include_monthly: bool = False
-    verify_checkout: bool = True
-    weekly_budget_inr: float | None = Field(default=None, gt=0)
-    monthly_essentials_budget_inr: float = Field(default=0.0, ge=0, le=5000)
-    fees_and_taxes_inr: float = Field(default=0.0, ge=0.0)
-    address_id: str | None = None
-    latitude: float | None = Field(default=None, ge=-90, le=90)
-    longitude: float | None = Field(default=None, ge=-180, le=180)
+    items: list[PlanItem]
+    address_id: Optional[str] = None
+    addressId: Optional[str] = None
+    clear_existing: bool = False
+
+    @model_validator(mode="after")
+    def sync_address_field(self) -> "CartSyncRequest":
+        if not self.address_id and self.addressId:
+            self.address_id = self.addressId
+        elif self.address_id and not self.addressId:
+            self.addressId = self.address_id
+        return self
 
 
 class CartSyncResponse(BaseModel):
-    synced: bool
-    mcp_mode: Literal["mock", "live"]
-    included_weekly: bool = True
-    included_monthly: bool = False
-    weekly_planned_total_inr: float = 0.0
-    monthly_planned_total_inr: float = 0.0
-    instamart_cart_id: str | None = None
-    food_cart_id: str | None = None
-    instamart_verified_total_inr: float
-    food_verified_total_inr: float
-    grand_verified_total_inr: float
-    checkout_ready: bool
-    live_mutation_executed: bool = False
-    resynced: bool = False
-    trimmed_items: list[str] = Field(default_factory=list)
-    weekly_trimmed_items: list[str] = Field(default_factory=list)
-    monthly_trimmed_items: list[str] = Field(default_factory=list)
-    within_budget_tolerance: bool = True
-    details: list[str] = Field(default_factory=list)
+    address_id: Optional[str] = None
+    results: list[CartSyncItemResult] = Field(default_factory=list)
+    added_count: int = 0
+    skipped_stock_count: int = 0
+    failed_schema_count: int = 0
+    instamart_cart: Optional[dict[str, Any]] = None
+    food_cart: Optional[dict[str, Any]] = None
+    order_placed: bool = False
 
 
-class AddressOption(BaseModel):
-    id: str
-    label: str = ""
-    address_line: str = ""
-    category: str = ""
+# --- Recipe-First -> Reverse-BOM -> Cart Models ---
 
+class RecipeIngredient(BaseModel):
+    canonical_name: str
+    qty_grams: float = Field(ge=0)
+    unit_count: float = Field(default=0.0, ge=0)
+    storage_kind: StorageKind = "perishable"
+    category_group: str = "staples"
+    protein_bucket: ProteinBucket = "plant_legume"
+    is_essential: bool = False
+    search_query: str = ""
+    pack_grams: float = Field(default=500.0, gt=0)
+    unit_price_est_inr: float = Field(default=60.0, gt=0)
 
-class AddressListResponse(BaseModel):
-    mcp_mode: Literal["mock", "live"]
-    addresses: list[AddressOption] = Field(default_factory=list)
-    default_address_id: str | None = None
-    has_more: bool = False
-    page: int = 1
-
-
-class RecipeAllocationRequest(BaseModel):
-    """Future-scope request to rank recipes using current cart items."""
-
-    cart_items: list[PlannedCartItem]
-    appliances: list[Appliance] = Field(default_factory=lambda: ["kettle"])
-    max_cook_time_min: int = Field(default=20, ge=0, le=180)
-    dietary_preference: DietaryPreference = "veg"
-    allergies: list[str] = Field(default_factory=list)
-    top_k: int = Field(default=5, ge=1, le=20)
-
-    @field_validator("allergies", mode="before")
+    @field_validator("protein_bucket", mode="before")
     @classmethod
-    def normalize_req_allergies(cls, value: list[str] | None) -> list[str]:
-        if not value:
-            return []
-        return sorted({str(a).strip().lower() for a in value if str(a).strip()})
+    def normalize_bucket(cls, value: Any) -> ProteinBucket:
+        return normalize_protein_bucket(value)
 
 
-class ScoredRecipe(BaseModel):
+class MealSlotEntry(BaseModel):
+    day: str
+    day_index: int = Field(ge=0, le=6)
+    slot: MealSlot
+    is_pg_covered: bool = False
+    pg_extra_cost_inr: float = 0.0
     recipe_id: str
-    name: str
-    diet_classification: DietClassification
-    prep_time_min: int
-    appliance_options: list[list[Appliance]]
-    ingredients_used: list[str]
-    matched_cart_ingredients: list[str]
-    missing_ingredients: list[str]
-    cart_overlap_pct: float
-    estimated_protein_g: float
-    estimated_calories_kcal: float
-    estimated_cost_inr: float
-    protein_per_rupee: float
-    resource_allocation_score: float
-    burn_down_servings: int
-    instructions_summary: str
+    title: str
+    description: str = ""
+    calories_kcal: float = 0.0
+    protein_g: float = 0.0
+    fiber_g: float = 0.0
+    carbs_g: float = 0.0
+    fat_g: float = 0.0
+    est_cost_inr: float = 0.0
+    active_cook_minutes: int = 0
+    required_appliances: list[str] = Field(default_factory=list)
+    diet_tags: list[str] = Field(default_factory=list)
+    allergens: list[str] = Field(default_factory=list)
+    ingredients: list[RecipeIngredient] = Field(default_factory=list)
 
 
-class RecipeAllocationResponse(BaseModel):
-    recipes: list[ScoredRecipe]
-    weekly_burn_down_coverage_pct: float
-    notes: list[str] = Field(default_factory=list)
+class BOMItem(BaseModel):
+    bom_id: str
+    canonical_name: str
+    storage_kind: StorageKind
+    category_group: str
+    protein_bucket: ProteinBucket
+    is_essential: bool = False
+    required_grams: float = 0.0
+    required_units: float = 0.0
+    monthly_packs: int = 1
+    weekly_packs: int = 1
+    pack_grams: float = 500.0
+    recipe_refs: list[str] = Field(default_factory=list)
+    slot_count: int = 0
+    matched_sku: Optional[PlanItem] = None
+    nutrition_source: str = "reference_db"
+    stock_status: SKUStockStatus = "in_stock"
+    swap_suggestion: Optional[str] = None
+    est_weekly_cost_inr: float = 0.0
+    est_monthly_cost_inr: float = 0.0
 
-
-class UserProfileData(BaseModel):
-    """Persistent user profile fields stored in Supabase (excludes session-only budget/mode/address)."""
-
-    height_cm: float = Field(default=175, ge=100, le=240)
-    weight_kg: float = Field(default=70, ge=30, le=220)
-    age: int = Field(default=21, ge=15, le=90)
-    sex: Sex = "male"
-    activity_level: ActivityLevel = "moderate"
-    goal: FitnessGoal = "muscle_gain"
-    dietary_preference: DietaryPreference = "veg"
-    allergies: list[str] = Field(default_factory=list)
-    appliances: list[Appliance] = Field(default_factory=lambda: ["kettle", "fridge"])
-    max_cook_time_min: int = Field(default=15, ge=0, le=180)
-
-    @field_validator("allergies", mode="before")
+    @field_validator("protein_bucket", mode="before")
     @classmethod
-    def normalize_profile_allergies(cls, value: list[str] | None) -> list[str]:
-        if not value:
-            return []
-        return sorted({str(a).strip().lower() for a in value if str(a).strip()})
+    def normalize_bucket(cls, value: Any) -> ProteinBucket:
+        return normalize_protein_bucket(value)
 
 
-class ProfileResponse(BaseModel):
-    authenticated: bool
-    source: Literal["supabase", "stub", "guest"]
-    account_key: str | None = None
-    profile: UserProfileData | None = None
-    updated_at: str | None = None
+class RecipeSKUMapping(BaseModel):
+    bom_id: str
+    ingredient_name: str
+    recipe_refs: list[str] = Field(default_factory=list)
+    storage_kind: StorageKind
+    is_essential: bool = False
+    stock_status: SKUStockStatus = "in_stock"
+    sku: Optional[PlanItem] = None
+    swap_suggestion: Optional[str] = None
+    reason: str = ""
 
 
-class ProfileMergeRequest(BaseModel):
-    guest_id: str | None = None
-    guest_profile: UserProfileData
-    guest_updated_at: str | None = None
-    guest_dirty: bool = True
+class CartPreviewResponse(BaseModel):
+    plan_id: str
+    address_id: Optional[str] = None
+    horizon: Literal["weekly", "monthly"] = "weekly"
+    mappings: list[RecipeSKUMapping] = Field(default_factory=list)
+    items: list[PlanItem] = Field(default_factory=list)
+    total_cost_inr: float = 0.0
+    budget_inr: float = 0.0
+    within_budget_tolerance: bool = True
+    instamart_count: int = 0
+    food_count: int = 0
+    in_stock_count: int = 0
+    substituted_count: int = 0
+    out_of_stock_count: int = 0
+    unmatched_count: int = 0
+    order_placed: bool = False
 
 
-class ProfileMergeResponse(BaseModel):
-    authenticated: bool = True
-    merged: bool
-    source: Literal["account", "guest_promoted"]
-    storage_backend: Literal["supabase", "stub"]
-    account_key: str
-    profile: UserProfileData
-    updated_at: str
+class RecipePlan(BaseModel):
+    plan_id: str
+    planner_mode: Literal["recipe_first_reverse_bom"] = "recipe_first_reverse_bom"
+    intake: StudentIntake = Field(default_factory=StudentIntake)
+    bmi_info: BMIInfo = Field(default_factory=BMIInfo)
+    pg_baseline_macros: PGBaselineMacros = Field(default_factory=PGBaselineMacros)
+
+    # 7x3 Meal Matrix (21 entries: Mon..Sun x Breakfast/Lunch/Dinner)
+    meal_matrix: list[MealSlotEntry] = Field(default_factory=list)
+
+    # Unified Reverse-BOM & Split
+    bom_items: list[BOMItem] = Field(default_factory=list)
+    bulk_bom_items: list[BOMItem] = Field(default_factory=list)
+    perishable_bom_items: list[BOMItem] = Field(default_factory=list)
+    cart_items: list[PlanItem] = Field(default_factory=list)
+    monthly_cart_items: list[PlanItem] = Field(default_factory=list)
+
+    # Weekly Totals (PG + Recipes combined vs Remaining Gap)
+    weekly_budget_inr: float = 0.0
+    monthly_budget_inr: float = 0.0
+    weekly_recipe_cost_inr: float = 0.0
+    weekly_bom_cost_inr: float = 0.0
+    monthly_bom_cost_inr: float = 0.0
+    within_budget_tolerance: bool = True
+    rebalance_status: str = "balanced"
+    swaps_performed: int = 0
+
+    # Macro tracking (Recipes only = gap covered; Total = PG + Recipes)
+    recipe_weekly_calories_kcal: float = 0.0
+    recipe_weekly_protein_g: float = 0.0
+    recipe_weekly_fiber_g: float = 0.0
+    total_weekly_calories_kcal: float = 0.0
+    total_weekly_protein_g: float = 0.0
+    total_weekly_fiber_g: float = 0.0
+    target_weekly_calories_kcal: float = 0.0
+    target_weekly_protein_g: float = 0.0
+    target_weekly_fiber_g: float = 0.0
+    calories_pct: float = 0.0
+    protein_pct: float = 0.0
+    fiber_pct: float = 0.0
+    protein_in_band: bool = True
+    fiber_floor_met: bool = True
+
+    excluded_recipe_ids_by_slot: dict[str, list[str]] = Field(default_factory=dict)
+    queries_used: list[str] = Field(default_factory=list)
+    ai_curated: bool = False
+    warnings: list[str] = Field(default_factory=list)
 
 
-class PhoneLoginRequest(BaseModel):
-    phone: str = Field(..., min_length=6, max_length=32)
+class SlotRerollRequest(BaseModel):
+    plan: RecipePlan
+    day: str
+    slot: MealSlot
+    exclude_recipe_id: Optional[str] = None
 
 
-class PhoneLoginResponse(BaseModel):
-    authenticated: bool = True
-    auth_method: Literal["phone"] = "phone"
-    account_key: str
-    has_saved_profile: bool = False
+class CartPreviewRequest(BaseModel):
+    plan: RecipePlan
+    horizon: Literal["weekly", "monthly"] = "weekly"
+    address_id: Optional[str] = None
+    addressId: Optional[str] = None
 
+    @model_validator(mode="after")
+    def sync_address(self) -> "CartPreviewRequest":
+        if not self.address_id and self.addressId:
+            self.address_id = self.addressId
+        elif self.address_id and not self.addressId:
+            self.addressId = self.address_id
+        return self
