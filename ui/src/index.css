@@ -90,3 +90,42 @@ input[type='range'].swiggy-range::-moz-range-thumb {
 .animate-fade-up {
   animation: fadeUp 0.25s ease-out both;
 }
+
+/* ReactBits-inspired CTA sheen sweep */
+@keyframes sheenSweep {
+  0% {
+    transform: translateX(-120%) skewX(-18deg);
+  }
+  100% {
+    transform: translateX(220%) skewX(-18deg);
+  }
+}
+.btn-sheen {
+  position: relative;
+  overflow: hidden;
+}
+.btn-sheen::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.28), transparent);
+  transform: translateX(-120%) skewX(-18deg);
+  pointer-events: none;
+}
+.btn-sheen:hover::after {
+  animation: sheenSweep 0.75s ease-out;
+}
+
+/* Ambient aurora mesh drift */
+@keyframes auroraFloat {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(24px, -16px, 0) scale(1.06);
+  }
+}
+.aurora-blob {
+  animation: auroraFloat 11s ease-in-out infinite;
+}

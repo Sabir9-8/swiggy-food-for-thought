@@ -20,6 +20,15 @@ import { MacroRing, StorageBadge, SyncBadge } from './IconsAndBadges.jsx'
 const DAYS_ORDER = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
 const SLOTS_ORDER = ['breakfast', 'lunch', 'dinner']
 
+const REBALANCE_LABELS = {
+  balanced: 'Within ±10%',
+  below_band_no_upgrade_without_overshoot: 'Under budget (P safe)',
+  above_band_no_cheaper_swap: 'Slightly over',
+  below_band: 'Under budget',
+  above_band: 'Over budget',
+  pg_only: 'PG covered',
+}
+
 function StockBadge({ status }) {
   if (status === 'in_stock') {
     return (
@@ -143,6 +152,7 @@ export default function RecipeMatrixDashboard({
   syncSummary,
   onRerollSlot,
   onPreviewCart,
+  onOpenCartDrawer,
   onFillCartFromRecipes,
 }) {
   const [localSubTab, setLocalSubTab] = useState('matrix')
@@ -170,6 +180,7 @@ export default function RecipeMatrixDashboard({
   async function handleOpenPreview() {
     setSubTab('preview')
     await onPreviewCart(horizon)
+    if (onOpenCartDrawer) onOpenCartDrawer()
   }
 
   return (
@@ -187,11 +198,13 @@ export default function RecipeMatrixDashboard({
       )}
 
       {/* Hero Satiety Summary Card */}
-      <section className="rounded-3xl bg-white p-5 shadow-card ring-1 ring-line/80">
+      <section className="overflow-hidden rounded-3xl bg-white p-4 shadow-card ring-1 ring-line/80 sm:p-5">
         <div className="flex flex-col gap-5 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-center gap-4">
-            <MacroRing percent={protPct} sublabel="Protein" size={88} />
-            <MacroRing percent={calPct} sublabel="Calories" size={88} />
+          <div className="flex flex-col items-start gap-4 sm:flex-row sm:items-center">
+            <div className="flex items-center gap-3 shrink-0">
+              <MacroRing percent={protPct} sublabel="Protein" size={84} />
+              <MacroRing percent={calPct} sublabel="Calories" size={84} />
+            </div>
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="inline-flex items-center gap-1 rounded-full bg-swiggy-50 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-swiggy-700">
@@ -249,27 +262,27 @@ export default function RecipeMatrixDashboard({
 
         {/* Supporting Fiber Floor + Budget Fit strip */}
         <div className="mt-4 grid gap-2 border-t border-line pt-3.5 sm:grid-cols-3">
-          <div className="flex items-center justify-between rounded-xl bg-canvas/80 px-3 py-2 text-xs tabular-nums">
-            <span className="inline-flex items-center gap-1.5 font-semibold text-ink">
+          <div className="flex min-w-0 items-center justify-between gap-2 rounded-xl bg-canvas/80 px-3 py-2 text-xs tabular-nums">
+            <span className="inline-flex shrink-0 items-center gap-1.5 font-semibold text-ink">
               <Leaf className="h-3.5 w-3.5 text-instamart-600" /> Fiber floor
             </span>
-            <span className={`font-bold ${plan.fiber_floor_met ? 'text-instamart-700' : 'text-amber-700'}`}>
+            <span className={`truncate font-bold ${plan.fiber_floor_met ? 'text-instamart-700' : 'text-amber-700'}`}>
               {Math.round(plan.total_weekly_fiber_g)}g / {Math.round(plan.target_weekly_fiber_g)}g ({fibPct}%)
             </span>
           </div>
-          <div className="flex items-center justify-between rounded-xl bg-canvas/80 px-3 py-2 text-xs tabular-nums">
-            <span className="inline-flex items-center gap-1.5 font-semibold text-ink">
+          <div className="flex min-w-0 items-center justify-between gap-2 rounded-xl bg-canvas/80 px-3 py-2 text-xs tabular-nums">
+            <span className="inline-flex shrink-0 items-center gap-1.5 font-semibold text-ink">
               <Flame className="h-3.5 w-3.5 text-swiggy-500" /> Budget fit
             </span>
-            <span className={`font-bold ${plan.within_budget_tolerance ? 'text-instamart-700' : 'text-amber-700'}`}>
-              {plan.within_budget_tolerance ? 'Within ±10%' : plan.rebalance_status}
+            <span className={`truncate font-bold ${plan.within_budget_tolerance ? 'text-instamart-700' : 'text-amber-700'}`}>
+              {REBALANCE_LABELS[plan.rebalance_status] || (plan.within_budget_tolerance ? 'Within ±10%' : plan.rebalance_status)}
             </span>
           </div>
-          <div className="flex items-center justify-between rounded-xl bg-canvas/80 px-3 py-2 text-xs tabular-nums">
-            <span className="inline-flex items-center gap-1.5 font-semibold text-ink">
+          <div className="flex min-w-0 items-center justify-between gap-2 rounded-xl bg-canvas/80 px-3 py-2 text-xs tabular-nums">
+            <span className="inline-flex shrink-0 items-center gap-1.5 font-semibold text-ink">
               <Package className="h-3.5 w-3.5 text-sky-600" /> Reverse-BOM
             </span>
-            <span className="font-bold text-ink">
+            <span className="truncate font-bold text-ink">
               {plan.bulk_bom_items?.length || 0} bulk · {plan.perishable_bom_items?.length || 0} fresh
             </span>
           </div>
@@ -359,9 +372,9 @@ export default function RecipeMatrixDashboard({
         </section>
       )}
 
-      {/* TAB 2: UNIFIED REVERSE-BOM (Bulk vs Perishable) */}
+      {/* TAB 2: UNIFIED REVERSE-BOM (Bulk vs Perishable — side-by-side full width on desktop!) */}
       {subTab === 'bom' && (
-        <div className="space-y-4">
+        <div className="grid gap-4 xl:grid-cols-2">
           {[
             { title: 'Monthly / Week 1 Bulk Pantry', items: plan.bulk_bom_items || [], badge: 'Order Once' },
             { title: 'Weekly Fresh & Perishables', items: plan.perishable_bom_items || [], badge: 'Fresh Refill' },
