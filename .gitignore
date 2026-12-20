@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.tokens/
+*.db
+.env
+node_modules/
+ui/dist/
+ui/.vite/

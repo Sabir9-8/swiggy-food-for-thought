@@ -1,0 +1,18 @@
+{
+  "name": "Swiggy Food for Thought 2.0",
+  "short_name": "FoodForThought",
+  "description": "Dual-horizon 28-day student meal & Instamart planner with PG meal offsets.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f4f5f7",
+  "theme_color": "#fc8019",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'%3E%3Crect width='192' height='192' rx='44' fill='%23fc8019'/%3E%3Cpath d='M96 42c-26 0-46 20-46 46 0 28 31 60 41 69a7 7 0 0010 0c10-9 41-41 41-69 0-26-20-46-46-46zm0 62a16 16 0 110-32 16 16 0 010 32z' fill='white'/%3E%3C/svg%3E",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
