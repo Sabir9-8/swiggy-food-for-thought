@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Any, Literal, Optional
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.taxonomy import ProteinBucket, normalize_protein_bucket
 
@@ -543,3 +543,117 @@ class CartPreviewRequest(BaseModel):
         elif self.address_id and not self.addressId:
             self.addressId = self.address_id
         return self
+
+
+class UserProfileData(BaseModel):
+    """Canonical student profile persisted in Supabase (`public.user_profiles.profile_json`).
+
+    Deliberately excludes per-run budgets (`weekly_budget_inr`, `monthly_budget_inr`) and
+    session-scoped Swiggy delivery `address_id` / `addressId`.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    diet: DietType = "non_veg"
+    allergies: list[str] = Field(default_factory=list)
+    pg_preset: PGMealPreset = "breakfast_and_dinner"
+    pg_covered_slots: Optional[list[MealSlot]] = None
+    pg_included_in_rent: bool = True
+    pg_weekly_fee_inr: float = Field(default=0.0, ge=0)
+    pg_custom_description: Optional[str] = None
+    pg_custom_daily_protein_g: Optional[float] = Field(default=None, ge=0)
+    pg_custom_daily_calories_kcal: Optional[float] = Field(default=None, ge=0)
+    pg_custom_daily_fiber_g: Optional[float] = Field(default=None, ge=0)
+    height_cm: Optional[float] = Field(default=None, gt=100, lt=250)
+    weight_kg: Optional[float] = Field(default=None, gt=25, lt=250)
+    age: Optional[int] = Field(default=None, ge=14, le=90)
+    sex: SexType = "male"
+    activity_level: ActivityLevel = "moderate"
+    goal: GoalType = "maintenance"
+    max_cook_minutes_per_day: int = Field(default=20, ge=0, le=180)
+    appliances: list[str] = Field(default_factory=lambda: list(DEFAULT_APPLIANCES))
+    allow_food_topup: bool = True
+    planner_mode: PlannerMode = "monthly_first_4week_split"
+    target_daily_protein_g: Optional[float] = Field(default=None, gt=0)
+    target_daily_calories_kcal: Optional[float] = Field(default=None, gt=0)
+    target_daily_fiber_g: Optional[float] = Field(default=None, gt=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_legacy_profile_fields(cls, raw: Any) -> Any:
+        """Accept legacy sabir v1 profile payloads saved earlier in Supabase without failing."""
+        if not isinstance(raw, dict):
+            return raw
+        data = dict(raw)
+        if "diet" not in data and "dietary_preference" in data:
+            legacy_diet = str(data.get("dietary_preference") or "").strip().lower()
+            data["diet"] = "egg" if legacy_diet == "eggetarian" else (
+                legacy_diet if legacy_diet in {"veg", "egg", "non_veg", "vegan", "jain"} else "non_veg"
+            )
+        if "max_cook_minutes_per_day" not in data and "max_cook_time_min" in data:
+            try:
+                cook_val = int(round(float(data["max_cook_time_min"])))
+                data["max_cook_minutes_per_day"] = max(0, min(180, cook_val))
+            except (TypeError, ValueError):
+                pass
+        for blank_key in (
+            "height_cm",
+            "weight_kg",
+            "age",
+            "pg_custom_daily_protein_g",
+            "pg_custom_daily_calories_kcal",
+            "pg_custom_daily_fiber_g",
+            "target_daily_protein_g",
+            "target_daily_calories_kcal",
+            "target_daily_fiber_g",
+        ):
+            if data.get(blank_key) == "":
+                data[blank_key] = None
+        return data
+
+    @model_validator(mode="after")
+    def normalize_profile_lists(self) -> "UserProfileData":
+        self.allergies = sorted({str(a).strip().lower() for a in self.allergies if str(a).strip()})
+        self.appliances = sorted({str(a).strip().lower() for a in self.appliances if str(a).strip()})
+        if self.pg_included_in_rent:
+            self.pg_weekly_fee_inr = 0.0
+        if self.pg_preset != "custom":
+            self.pg_custom_description = self.pg_custom_description or None
+        return self
+
+
+class PhoneLoginRequest(BaseModel):
+    phone: str = Field(..., min_length=6, max_length=24)
+
+
+class PhoneLoginResponse(BaseModel):
+    authenticated: bool = True
+    auth_method: Literal["phone"] = "phone"
+    account_key: str
+    has_saved_profile: bool = False
+
+
+class ProfileResponse(BaseModel):
+    authenticated: bool
+    source: Literal["supabase", "stub", "guest"]
+    storage_backend: Literal["supabase", "stub"]
+    account_key: Optional[str] = None
+    profile: Optional[UserProfileData] = None
+    updated_at: Optional[str] = None
+
+
+class ProfileMergeRequest(BaseModel):
+    guest_id: str = Field(..., min_length=1, max_length=128)
+    guest_profile: UserProfileData
+    guest_updated_at: Optional[str] = None
+    guest_dirty: bool = True
+
+
+class ProfileMergeResponse(BaseModel):
+    authenticated: bool = True
+    merged: bool
+    source: Literal["account", "guest_promoted"]
+    storage_backend: Literal["supabase", "stub"]
+    account_key: str
+    profile: UserProfileData
+    updated_at: str

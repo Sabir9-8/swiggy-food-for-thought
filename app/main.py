@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -21,14 +24,33 @@ from app.models import (
     CartPreviewResponse,
     CartSyncRequest,
     CartSyncResponse,
+    PhoneLoginRequest,
+    PhoneLoginResponse,
+    ProfileMergeRequest,
+    ProfileMergeResponse,
+    ProfileResponse,
     RecipePlan,
     RerollRequest,
     SlotRerollRequest,
     StudentIntake,
+    UserProfileData,
 )
 from app.nutrition import NutritionResolver
 from app.optimizer import optimize_cart, reroll_plan
 from app.pg_offsets import PG_PRESETS, compute_pg_offsets
+from app.profile_store import (
+    SESSION_COOKIE_NAME,
+    InMemoryProfileStore,
+    ProfileStoreError,
+    ProfileStoreProtocol,
+    derive_phone_account_key,
+    get_profile_store,
+    get_supabase_config_status,
+    inspect_supabase_key_warning,
+    reconcile_guest_profile,
+    sign_session_token,
+    verify_session_token,
+)
 from app.recipe_planner import (
     build_cart_preview,
     build_recipe_plan,
@@ -38,14 +60,111 @@ from app.recipe_planner import (
 )
 from data.seed_nutrition import seed_database
 
+logger = logging.getLogger(__name__)
+
+
+def _resolve_cookie_settings(
+    cfg: Settings,
+    request: Request | None = None,
+) -> tuple[bool, Literal["lax", "none", "strict"]]:
+    """Compute (secure, samesite) safely for plain HTTP localhost vs HTTPS cross-origin deployments."""
+    if cfg.cookie_secure in {"1", "true", "yes", "on"}:
+        secure = True
+    elif cfg.cookie_secure in {"0", "false", "no", "off"}:
+        secure = False
+    else:
+        proto = ""
+        host = ""
+        if request is not None:
+            proto = (
+                request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+                or request.url.scheme.lower()
+            )
+            host = (
+                request.headers.get("x-forwarded-host")
+                or request.headers.get("host")
+                or request.url.hostname
+                or ""
+            ).split(":")[0].strip().lower()
+        if proto == "https":
+            secure = True
+        elif host in {"localhost", "127.0.0.1", "0.0.0.0"} or proto == "http":
+            secure = False
+        elif cfg.ui_redirect_url.startswith("https://"):
+            secure = True
+        else:
+            secure = False
+
+    if cfg.cookie_samesite in {"lax", "none", "strict"}:
+        samesite: Literal["lax", "none", "strict"] = cfg.cookie_samesite  # type: ignore[assignment]
+        if samesite == "none" and not secure:
+            samesite = "lax"
+    else:
+        samesite = "none" if secure else "lax"
+    return secure, samesite
+
+
+def _attach_session_cookie(
+    response: JSONResponse | RedirectResponse,
+    account_key: str,
+    cfg: Settings,
+    request: Request | None = None,
+) -> None:
+    token = sign_session_token(account_key, secret=cfg.profile_hash_secret or None)
+    secure, samesite = _resolve_cookie_settings(cfg, request=request)
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite=samesite,
+        secure=secure,
+        max_age=60 * 60 * 24 * 30,
+        path="/",
+    )
+
+
+def _clear_session_cookie(
+    response: JSONResponse | RedirectResponse,
+    cfg: Settings,
+    request: Request | None = None,
+) -> None:
+    secure, samesite = _resolve_cookie_settings(cfg, request=request)
+    response.delete_cookie(
+        SESSION_COOKIE_NAME,
+        path="/",
+        secure=secure,
+        samesite=samesite,
+    )
+
+
+def _profile_store_error_response(exc: ProfileStoreError) -> JSONResponse:
+    payload: dict[str, Any] = {"detail": str(exc)}
+    if exc.status_code is not None:
+        payload["upstream_status"] = exc.status_code
+    if exc.code:
+        payload["code"] = exc.code
+    return JSONResponse(status_code=502, content=payload)
+
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     cfg = settings or get_settings()
     seed_database(cfg.nutrition_db_path)
 
+    supa_warning = inspect_supabase_key_warning(cfg.supabase_service_role_key)
+    if supa_warning:
+        logger.warning(supa_warning)
+
     oauth = SwiggyOAuthManager(cfg)
     nutrition = NutritionResolver(cfg)
     mcp_client = SwiggyMCPClient(cfg, oauth=oauth, nutrition=nutrition)
+    fallback_profile_store = InMemoryProfileStore()
+
+    def _get_profile_store() -> ProfileStoreProtocol:
+        return get_profile_store(cfg, fallback_store=fallback_profile_store)
+
+    def _resolve_active_account_key(request: Request) -> str | None:
+        cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
+        return verify_session_token(cookie_token, secret=cfg.profile_hash_secret or None)
 
     application = FastAPI(
         title="Swiggy Food for Thought 2.0",
@@ -57,10 +176,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.oauth = oauth
     application.state.nutrition = nutrition
     application.state.mcp_client = mcp_client
+    application.state.fallback_profile_store = fallback_profile_store
+
+    allowed_origins = [o.strip().rstrip("/") for o in cfg.cors_origins if o.strip() and o.strip() != "*"]
+    if cfg.ui_redirect_url:
+        parsed_ui = urlparse(cfg.ui_redirect_url)
+        if parsed_ui.scheme in {"http", "https"} and parsed_ui.netloc:
+            ui_origin = f"{parsed_ui.scheme}://{parsed_ui.netloc}"
+            if ui_origin not in allowed_origins:
+                allowed_origins.append(ui_origin)
+    if not allowed_origins:
+        allowed_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
 
     application.add_middleware(
         CORSMiddleware,
-        allow_origins=cfg.cors_origins,
+        allow_origins=allowed_origins,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -75,6 +205,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "authenticated": True if cfg.use_mock_mcp else oauth.is_authenticated(),
             "gemini_enabled": bool(cfg.gemini_api_key),
             "gemini_model": cfg.gemini_model if cfg.gemini_api_key else None,
+            "supabase": get_supabase_config_status(cfg),
         }
 
     @application.get("/pg-presets")
@@ -95,11 +226,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @application.get("/auth/status")
-    async def auth_status() -> dict[str, object]:
-        return {
+    async def auth_status(request: Request) -> JSONResponse:
+        summary = oauth.status()
+        cookie_key = _resolve_active_account_key(request)
+        auth_method: Literal["phone", "swiggy"] | None = None
+        if cookie_key:
+            auth_method = "phone" if cookie_key.startswith("phone:") else "swiggy"
+        has_swiggy_cookie = bool(cookie_key and cookie_key.startswith("swiggy:"))
+        swiggy_authenticated = bool(summary.get("authenticated")) and (
+            has_swiggy_cookie or not cookie_key
+        )
+        # Never expose another browser's disk token_store into a cookie-less incognito window
+        if not has_swiggy_cookie:
+            swiggy_authenticated = False
+        payload = {
             "use_mock_mcp": cfg.use_mock_mcp,
-            **oauth.status(),
+            "authenticated": swiggy_authenticated,
+            "expired": bool(summary.get("expired")) if has_swiggy_cookie else False,
+            "scope": summary.get("scope") if has_swiggy_cookie else None,
+            "has_refresh_token": bool(summary.get("has_refresh_token")) if has_swiggy_cookie else False,
+            "profile_authenticated": bool(cookie_key),
+            "auth_method": auth_method,
+            "account_key": cookie_key,
         }
+        return JSONResponse(status_code=200, content=payload, headers={"Cache-Control": "no-store"})
 
     @application.get("/auth/login")
     async def auth_login() -> dict[str, str]:
@@ -108,24 +258,167 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @application.get("/auth/callback")
     async def auth_callback(
+        request: Request,
         code: str = Query(...),
         state: str = Query(...),
         fmt: str | None = Query(default=None, alias="format"),
     ):
         try:
-            await oauth.exchange_code(code=code, state=state)
+            record = await oauth.exchange_code(code=code, state=state)
+            redirect_target = f"{cfg.ui_redirect_url}/?auth=success" if cfg.ui_redirect_url else "/?auth=success"
             if fmt == "json":
-                return {"status": "authenticated", **oauth.status()}
-            return RedirectResponse(url="/?auth=success", status_code=302)
+                resp: JSONResponse | RedirectResponse = JSONResponse(
+                    status_code=200,
+                    content={
+                        "status": "authenticated",
+                        "profile_authenticated": bool(record.account_key),
+                        "auth_method": "swiggy",
+                        **oauth.status(),
+                    },
+                )
+            else:
+                resp = RedirectResponse(url=redirect_target, status_code=302)
+            if record.account_key:
+                _attach_session_cookie(resp, record.account_key, cfg, request=request)
+            return resp
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         except Exception as exc:
             raise HTTPException(status_code=502, detail=redact_secrets(str(exc))) from None
 
     @application.post("/auth/logout")
-    async def auth_logout() -> dict[str, str]:
+    async def auth_logout(request: Request) -> JSONResponse:
         oauth.clear_token()
-        return {"status": "logged_out"}
+        resp = JSONResponse(
+            status_code=200,
+            content={"status": "logged_out", "authenticated": False, "profile_authenticated": False},
+        )
+        _clear_session_cookie(resp, cfg, request=request)
+        return resp
+
+    @application.post("/auth/phone", response_model=PhoneLoginResponse)
+    async def phone_login(request: Request, body: PhoneLoginRequest):
+        """Attach an HttpOnly session cookie keyed by HMAC-SHA256 phone hash."""
+        try:
+            account_key = derive_phone_account_key(
+                body.phone, secret=cfg.profile_hash_secret or None
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        store = _get_profile_store()
+        try:
+            existing = await store.get_profile(account_key)
+        except ProfileStoreError as exc:
+            return _profile_store_error_response(exc)
+
+        payload = PhoneLoginResponse(
+            authenticated=True,
+            auth_method="phone",
+            account_key=account_key,
+            has_saved_profile=existing is not None,
+        )
+        resp = JSONResponse(status_code=200, content=payload.model_dump())
+        _attach_session_cookie(resp, account_key, cfg, request=request)
+        return resp
+
+    @application.get("/profile", response_model=ProfileResponse)
+    async def get_user_profile(request: Request):
+        """Fetch saved user profile from Supabase when signed in, else guest metadata."""
+        account_key = _resolve_active_account_key(request)
+        store = _get_profile_store()
+        if not account_key:
+            return ProfileResponse(
+                authenticated=False,
+                source="guest",
+                storage_backend=store.backend,
+                account_key=None,
+                profile=None,
+                updated_at=None,
+            )
+        try:
+            stored = await store.get_profile(account_key)
+        except ProfileStoreError as exc:
+            return _profile_store_error_response(exc)
+
+        if stored is None:
+            return ProfileResponse(
+                authenticated=True,
+                source=store.backend,
+                storage_backend=store.backend,
+                account_key=account_key,
+                profile=None,
+                updated_at=None,
+            )
+        return ProfileResponse(
+            authenticated=True,
+            source=stored.backend,
+            storage_backend=stored.backend,
+            account_key=account_key,
+            profile=stored.profile,
+            updated_at=stored.updated_at,
+        )
+
+    @application.put("/profile", response_model=ProfileResponse)
+    async def put_user_profile(request: Request, profile: UserProfileData):
+        """Explicitly upsert the signed-in user's profile in Supabase."""
+        account_key = _resolve_active_account_key(request)
+        if not account_key:
+            return JSONResponse(
+                status_code=401,
+                content={"needs_auth": True, "detail": "Sign in required to save profile."},
+            )
+        store = _get_profile_store()
+        try:
+            saved = await store.upsert_profile(account_key, profile)
+        except ProfileStoreError as exc:
+            return _profile_store_error_response(exc)
+
+        return ProfileResponse(
+            authenticated=True,
+            source=saved.backend,
+            storage_backend=saved.backend,
+            account_key=account_key,
+            profile=saved.profile,
+            updated_at=saved.updated_at,
+        )
+
+    @application.post("/profile/merge", response_model=ProfileMergeResponse)
+    async def merge_guest_profile(request: Request, payload: ProfileMergeRequest):
+        """Reconcile a logged-out guest draft with Supabase on login."""
+        account_key = _resolve_active_account_key(request)
+        if not account_key:
+            return JSONResponse(
+                status_code=401,
+                content={"needs_auth": True, "detail": "Sign in required to merge guest profile."},
+            )
+        store = _get_profile_store()
+        try:
+            return await reconcile_guest_profile(
+                store=store,
+                account_key=account_key,
+                guest_profile=payload.guest_profile,
+                guest_updated_at=payload.guest_updated_at,
+                guest_dirty=payload.guest_dirty,
+            )
+        except ProfileStoreError as exc:
+            return _profile_store_error_response(exc)
+
+    @application.delete("/profile")
+    async def delete_user_profile(request: Request):
+        """Remove the signed-in user's persisted profile (for demo reset)."""
+        account_key = _resolve_active_account_key(request)
+        if not account_key:
+            return JSONResponse(
+                status_code=401,
+                content={"needs_auth": True, "detail": "Sign in required to reset profile."},
+            )
+        store = _get_profile_store()
+        try:
+            await store.delete_profile(account_key)
+        except ProfileStoreError as exc:
+            return _profile_store_error_response(exc)
+        return {"ok": True, "account_key": account_key, "deleted": True}
 
     @application.get("/addresses")
     async def get_addresses():

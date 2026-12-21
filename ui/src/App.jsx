@@ -10,17 +10,31 @@ import {
   UserRound,
 } from 'lucide-react'
 import {
+  deleteProfile,
   fetchAddresses,
+  fetchAuthStatus,
   fetchCartPreview,
   fetchHealth,
   fetchLoginUrl,
+  fetchProfile,
   generatePlan,
   generateRecipePlan,
   logoutSwiggy,
+  mergeProfile,
+  phoneLogin,
   rerollPlanItem,
   rerollRecipeSlot,
+  saveProfile,
   syncCart,
 } from './api.js'
+import {
+  INITIAL_PROFILE,
+  clearGuestDraft,
+  commitProfileDraft,
+  createGuestId,
+  extractProfileFields,
+  loadGuestDraft,
+} from './profileDraft.js'
 import AddressSheet from './components/AddressSheet.jsx'
 import CartDrawer from './components/CartDrawer.jsx'
 import ConfigureSheet from './components/ConfigureSheet.jsx'
@@ -52,23 +66,46 @@ export default function App() {
   const [recipeSubTab, setRecipeSubTab] = useState('matrix')
 
   // Quick Start & Profile State
+  const initialDraft = useMemo(
+    () => (typeof window !== 'undefined' ? loadGuestDraft() : null),
+    [],
+  )
+  const initialProfile = initialDraft?.profile || INITIAL_PROFILE
   const [weeklyBudget, setWeeklyBudget] = useState(1500)
   const [monthlyBudget, setMonthlyBudget] = useState(6000)
-  const [diet, setDiet] = useState('non_veg')
-  const [allergies, setAllergies] = useState([])
-  const [pgPreset, setPgPreset] = useState('breakfast_and_dinner')
-  const [pgIncludedInRent, setPgIncludedInRent] = useState(true)
-  const [pgWeeklyFee, setPgWeeklyFee] = useState(0)
-  const [heightCm, setHeightCm] = useState('')
-  const [weightKg, setWeightKg] = useState('')
-  const [age, setAge] = useState('')
-  const [sex, setSex] = useState('male')
-  const [activityLevel, setActivityLevel] = useState('moderate')
-  const [goal, setGoal] = useState('maintenance')
-  const [maxCookMinutes, setMaxCookMinutes] = useState(20)
-  const [appliances, setAppliances] = useState(['kettle', 'induction', 'pan', 'pot', 'fridge'])
-  const [allowFoodTopup, setAllowFoodTopup] = useState(true)
-  const [pgCustomDesc, setPgCustomDesc] = useState('')
+  const [diet, setDiet] = useState(initialProfile.diet)
+  const [allergies, setAllergies] = useState(initialProfile.allergies)
+  const [pgPreset, setPgPreset] = useState(initialProfile.pg_preset)
+  const [pgIncludedInRent, setPgIncludedInRent] = useState(initialProfile.pg_included_in_rent)
+  const [pgWeeklyFee, setPgWeeklyFee] = useState(initialProfile.pg_weekly_fee_inr)
+  const [heightCm, setHeightCm] = useState(initialProfile.height_cm)
+  const [weightKg, setWeightKg] = useState(initialProfile.weight_kg)
+  const [age, setAge] = useState(initialProfile.age)
+  const [sex, setSex] = useState(initialProfile.sex)
+  const [activityLevel, setActivityLevel] = useState(initialProfile.activity_level)
+  const [goal, setGoal] = useState(initialProfile.goal)
+  const [maxCookMinutes, setMaxCookMinutes] = useState(initialProfile.max_cook_minutes_per_day)
+  const [appliances, setAppliances] = useState(initialProfile.appliances)
+  const [allowFoodTopup, setAllowFoodTopup] = useState(initialProfile.allow_food_topup)
+  const [pgCustomDesc, setPgCustomDesc] = useState(initialProfile.pg_custom_description)
+
+  // Account & Supabase Profile Sync State
+  const [authStatus, setAuthStatus] = useState(null)
+  const [guestMeta, setGuestMeta] = useState(() =>
+    initialDraft
+      ? { guest_id: initialDraft.guest_id, updated_at: initialDraft.updated_at, dirty: initialDraft.dirty }
+      : { guest_id: createGuestId(), updated_at: null, dirty: false },
+  )
+  const [profileMeta, setProfileMeta] = useState({
+    source: 'guest',
+    updated_at: null,
+    syncError: '',
+  })
+  const [profileDirty, setProfileDirty] = useState(Boolean(initialDraft?.dirty))
+  const [savingProfile, setSavingProfile] = useState(false)
+  const [loggingInPhone, setLoggingInPhone] = useState(false)
+  const hydratedAccountRef = React.useRef(null)
+  const hydratingAccountRef = React.useRef(null)
 
   // Results State
   const [plannerEngine, setPlannerEngine] = useState('recipes') // 'recipes' | 'cart'
@@ -120,6 +157,131 @@ export default function App() {
     }
   }
 
+  function applyProfileToState(rawProfile) {
+    const p = extractProfileFields(rawProfile || INITIAL_PROFILE)
+    setDiet(p.diet)
+    setAllergies(p.allergies)
+    setPgPreset(p.pg_preset)
+    setPgIncludedInRent(p.pg_included_in_rent)
+    setPgWeeklyFee(p.pg_weekly_fee_inr)
+    setPgCustomDesc(p.pg_custom_description)
+    setHeightCm(p.height_cm)
+    setWeightKg(p.weight_kg)
+    setAge(p.age)
+    setSex(p.sex)
+    setActivityLevel(p.activity_level)
+    setGoal(p.goal)
+    setMaxCookMinutes(p.max_cook_minutes_per_day)
+    setAppliances(p.appliances)
+    setAllowFoodTopup(p.allow_food_topup)
+    setProfileDirty(false)
+  }
+
+  function currentProfilePayload() {
+    return extractProfileFields({
+      diet,
+      allergies,
+      pg_preset: pgPreset,
+      pg_included_in_rent: pgIncludedInRent,
+      pg_weekly_fee_inr: pgIncludedInRent ? 0 : Number(pgWeeklyFee) || 0,
+      pg_custom_description: pgPreset === 'custom' ? pgCustomDesc : null,
+      height_cm: heightCm,
+      weight_kg: weightKg,
+      age,
+      sex,
+      activity_level: activityLevel,
+      goal,
+      max_cook_minutes_per_day: maxCookMinutes,
+      appliances,
+      allow_food_topup: allowFoodTopup,
+      planner_mode: 'monthly_first_4week_split',
+    })
+  }
+
+  async function hydrateAccountProfile(accountKey, isAccountSwitch = false) {
+    if (!accountKey) {
+      hydratedAccountRef.current = null
+      return
+    }
+    if (hydratingAccountRef.current === accountKey) return
+    hydratingAccountRef.current = accountKey
+    try {
+      const localDraft = loadGuestDraft()
+      let resolved = null
+      let syncErr = ''
+
+      if (localDraft?.dirty && !isAccountSwitch) {
+        try {
+          const merged = await mergeProfile({
+            guest_id: localDraft.guest_id,
+            guest_profile: localDraft.profile,
+            guest_updated_at: localDraft.updated_at,
+            guest_dirty: true,
+          })
+          clearGuestDraft()
+          resolved = {
+            profile: merged.profile,
+            source: merged.storage_backend || 'supabase',
+            updated_at: merged.updated_at || null,
+          }
+        } catch (err) {
+          syncErr = err?.message || 'Could not sync guest profile to Supabase.'
+        }
+      }
+
+      if (!resolved && !syncErr) {
+        try {
+          const data = await fetchProfile()
+          clearGuestDraft()
+          resolved = {
+            profile: data.profile || INITIAL_PROFILE,
+            source: data.source || 'supabase',
+            updated_at: data.updated_at || null,
+          }
+        } catch (err) {
+          syncErr = err?.message || 'Could not load profile from Supabase.'
+        }
+      }
+
+      if (syncErr) {
+        setProfileMeta({ source: 'error', updated_at: null, syncError: syncErr })
+      } else {
+        applyProfileToState(resolved?.profile || INITIAL_PROFILE)
+        setProfileMeta({
+          source: resolved?.source || 'supabase',
+          updated_at: resolved?.updated_at || null,
+          syncError: '',
+        })
+      }
+      hydratedAccountRef.current = accountKey
+    } finally {
+      if (hydratingAccountRef.current === accountKey) {
+        hydratingAccountRef.current = null
+      }
+    }
+  }
+
+  async function refreshAuthStatus() {
+    try {
+      const statusData = await fetchAuthStatus()
+      setAuthStatus(statusData)
+      setHealth((prev) => ({
+        ...prev,
+        use_mock_mcp: Boolean(statusData.use_mock_mcp),
+        authenticated: Boolean(statusData.authenticated),
+      }))
+      const activeKey = statusData.account_key || null
+      if (activeKey && hydratedAccountRef.current !== activeKey) {
+        await hydrateAccountProfile(activeKey, hydratedAccountRef.current !== null)
+      } else if (!activeKey) {
+        hydratedAccountRef.current = null
+      }
+      return statusData
+    } catch {
+      return null
+    }
+  }
+
   useEffect(() => {
     let active = true
     async function boot() {
@@ -130,9 +292,10 @@ export default function App() {
 
         const params = new URLSearchParams(window.location.search)
         if (params.get('auth') === 'success') {
-          showToast('Connected to Swiggy! Loading your delivery addresses…')
+          showToast('Connected to Swiggy! Syncing profile & loading delivery addresses…')
           window.history.replaceState({}, '', window.location.pathname)
         }
+        await refreshAuthStatus()
         await loadAddresses()
       } catch {
         // Standalone preview
@@ -193,34 +356,127 @@ export default function App() {
   async function handleDisconnect() {
     try {
       await logoutSwiggy()
+      clearGuestDraft()
+      hydratedAccountRef.current = null
+      setAuthStatus({
+        use_mock_mcp: health.use_mock_mcp,
+        authenticated: false,
+        profile_authenticated: false,
+        auth_method: null,
+        account_key: null,
+      })
       setHealth((prev) => ({ ...prev, authenticated: false }))
+      setGuestMeta({ guest_id: createGuestId(), updated_at: null, dirty: false })
+      setProfileMeta({ source: 'guest', updated_at: null, syncError: '' })
+      applyProfileToState(INITIAL_PROFILE)
       setAddresses([])
       setSelectedAddressId('')
       setProfileSheetOpen(false)
-      showToast('Disconnected from Swiggy.')
+      showToast('Signed out and reset guest profile.')
     } catch (err) {
       showToast(err.message || 'Could not disconnect.', 'error')
     }
+  }
+
+  async function handlePhoneLogin(phone) {
+    setLoggingInPhone(true)
+    setProfileMeta((prev) => ({ ...prev, syncError: '' }))
+    try {
+      await phoneLogin(phone)
+      hydratedAccountRef.current = null
+      await refreshAuthStatus()
+      showToast('Signed in! Profile synced from account.')
+      return true
+    } catch (err) {
+      setProfileMeta((prev) => ({
+        ...prev,
+        syncError: err.message || 'Phone sign-in failed.',
+      }))
+      showToast(err.message || 'Phone sign-in failed.', 'error')
+      return false
+    } finally {
+      setLoggingInPhone(false)
+    }
+  }
+
+  async function handleSaveProfile() {
+    const isSignedIn = Boolean(authStatus?.profile_authenticated || authStatus?.authenticated)
+    setSavingProfile(true)
+    setProfileMeta((prev) => ({ ...prev, syncError: '' }))
+    try {
+      const res = await commitProfileDraft({
+        draft: currentProfilePayload(),
+        isSignedIn,
+        guestId: guestMeta.guest_id,
+        saveRemoteFn: saveProfile,
+      })
+      if (!res.ok) {
+        const msg = res.errors?.[0] || 'Could not save profile.'
+        setProfileMeta((prev) => ({
+          ...prev,
+          source: isSignedIn ? 'error' : prev.source,
+          syncError: msg,
+        }))
+        showToast(msg, 'error')
+        return false
+      }
+      applyProfileToState(res.profile)
+      if (res.mode === 'guest') {
+        setGuestMeta({ guest_id: res.guest_id || guestMeta.guest_id, updated_at: res.updated_at, dirty: true })
+        setProfileMeta({ source: 'guest', updated_at: res.updated_at, syncError: '' })
+        showToast('Saved guest draft locally. Sign in anytime to sync to Supabase.')
+      } else {
+        setProfileMeta({ source: res.source || 'supabase', updated_at: res.updated_at, syncError: '' })
+        setProfileSheetOpen(false)
+        showToast('Profile saved to Supabase!')
+      }
+      return true
+    } finally {
+      setSavingProfile(false)
+    }
+  }
+
+  async function handleResetProfile() {
+    const isSignedIn = Boolean(authStatus?.profile_authenticated || authStatus?.authenticated)
+    if (isSignedIn) {
+      try {
+        await deleteProfile()
+      } catch (err) {
+        const msg = err.message || 'Failed to reset saved profile.'
+        setProfileMeta((prev) => ({ ...prev, source: 'error', syncError: msg }))
+        showToast(msg, 'error')
+        return
+      }
+    }
+    clearGuestDraft()
+    setGuestMeta({ guest_id: createGuestId(), updated_at: null, dirty: false })
+    applyProfileToState(INITIAL_PROFILE)
+    setProfileMeta({
+      source: isSignedIn ? 'supabase' : 'guest',
+      updated_at: null,
+      syncError: '',
+    })
+    showToast('Profile reset to defaults.')
   }
 
   function buildIntakePayload(overrides = {}) {
     return {
       weekly_budget_inr: Number(overrides.weeklyBudget ?? weeklyBudget) || 1500,
       monthly_budget_inr: Number(overrides.monthlyBudget ?? monthlyBudget) || 6000,
-      diet: overrides.diet ?? diet,
+      diet,
       allergies,
-      pg_preset: overrides.pgPreset ?? pgPreset,
+      pg_preset: pgPreset,
       pg_included_in_rent: pgIncludedInRent,
       pg_weekly_fee_inr: pgIncludedInRent ? 0 : Number(pgWeeklyFee) || 0,
-      pg_custom_description: (overrides.pgPreset ?? pgPreset) === 'custom' ? pgCustomDesc : null,
+      pg_custom_description: pgPreset === 'custom' ? pgCustomDesc : null,
       height_cm: heightCm ? Number(heightCm) : null,
       weight_kg: weightKg ? Number(weightKg) : null,
       age: age ? Number(age) : null,
       sex,
       activity_level: activityLevel,
       goal,
-      max_cook_minutes_per_day: Number(overrides.maxCookMinutes ?? maxCookMinutes),
-      appliances: overrides.appliances ?? appliances,
+      max_cook_minutes_per_day: Number(maxCookMinutes),
+      appliances,
       allow_food_topup: allowFoodTopup,
       planner_mode: 'monthly_first_4week_split',
       addressId: selectedAddressId || null,
@@ -270,12 +526,9 @@ export default function App() {
   }
 
   function handleQuickLaunch(preset) {
+    // Profile fields (diet, body/kitchen, PG) stay strictly saved in Profile and are never overridden
     if (preset.plannerEngine) setPlannerEngine(preset.plannerEngine)
-    if (preset.pgPreset) setPgPreset(preset.pgPreset)
-    if (preset.diet) setDiet(preset.diet)
     if (preset.weeklyBudget) handleWeeklyBudgetChange(preset.weeklyBudget)
-    if (preset.appliances) setAppliances(preset.appliances)
-    if (preset.maxCookMinutes !== undefined) setMaxCookMinutes(preset.maxCookMinutes)
     setConfigureOpen(true)
   }
 
@@ -478,27 +731,41 @@ export default function App() {
     pgCustomDesc,
   }
 
+  const markProfileField = (setter) => (val) => {
+    setter(val)
+    setProfileDirty(true)
+    setProfileMeta((prev) => (prev.syncError ? { ...prev, syncError: '' } : prev))
+  }
+
+  const isProfileSignedIn = Boolean(authStatus?.profile_authenticated || authStatus?.authenticated)
+
   const plannerHandlers = {
     onSubmit: handleGeneratePlan,
     onWeeklyBudgetChange: handleWeeklyBudgetChange,
     onMonthlyBudgetChange: handleMonthlyBudgetChange,
-    setDiet,
-    setAllergies,
-    onToggleAllergy: (id) => toggleChip(id, allergies, setAllergies),
-    setPgPreset,
-    setPgIncludedInRent,
-    setPgWeeklyFee,
+    setDiet: markProfileField(setDiet),
+    setAllergies: markProfileField(setAllergies),
+    onToggleAllergy: (id) => {
+      toggleChip(id, allergies, setAllergies)
+      setProfileDirty(true)
+    },
+    setPgPreset: markProfileField(setPgPreset),
+    setPgIncludedInRent: markProfileField(setPgIncludedInRent),
+    setPgWeeklyFee: markProfileField(setPgWeeklyFee),
     onOpenProfile: () => setProfileSheetOpen(true),
-    setHeightCm,
-    setWeightKg,
-    setAge,
-    setSex,
-    setActivityLevel,
-    setGoal,
-    setMaxCookMinutes,
-    onToggleAppliance: (a) => toggleChip(a, appliances, setAppliances),
-    setAllowFoodTopup,
-    setPgCustomDesc,
+    setHeightCm: markProfileField(setHeightCm),
+    setWeightKg: markProfileField(setWeightKg),
+    setAge: markProfileField(setAge),
+    setSex: markProfileField(setSex),
+    setActivityLevel: markProfileField(setActivityLevel),
+    setGoal: markProfileField(setGoal),
+    setMaxCookMinutes: markProfileField(setMaxCookMinutes),
+    onToggleAppliance: (a) => {
+      toggleChip(a, appliances, setAppliances)
+      setProfileDirty(true)
+    },
+    setAllowFoodTopup: markProfileField(setAllowFoodTopup),
+    setPgCustomDesc: markProfileField(setPgCustomDesc),
   }
 
   const desktopNavTabs = [
@@ -579,17 +846,44 @@ export default function App() {
               className="hidden h-10 items-center gap-1.5 rounded-full bg-canvas px-4 text-xs font-bold text-ink ring-1 ring-line transition hover:bg-swiggy-50 hover:text-swiggy-700 hover:ring-swiggy-200 sm:inline-flex"
             >
               <SlidersHorizontal className="h-3.5 w-3.5 text-swiggy-500" />
-              Setup
+              Budget & Mode
             </button>
 
             <button
               type="button"
               onClick={() => setProfileSheetOpen(true)}
-              className="inline-flex h-10 items-center gap-1.5 rounded-full bg-canvas px-3 text-xs font-bold text-ink ring-1 ring-line transition hover:bg-stone-200"
+              className={`inline-flex h-10 items-center gap-1.5 rounded-full px-3 text-xs font-bold ring-1 transition ${
+                profileMeta.syncError
+                  ? 'bg-rose-50 text-rose-700 ring-rose-300 hover:bg-rose-100'
+                  : 'bg-canvas text-ink ring-line hover:bg-stone-200'
+              }`}
               aria-label="Open profile and kitchen settings"
             >
-              <UserRound className="h-4 w-4 text-ink" />
+              <UserRound className="h-4 w-4" />
               <span className="hidden xl:inline">Profile</span>
+              <span
+                className={`rounded-full px-1.5 py-0.5 text-[9px] font-extrabold uppercase ${
+                  profileMeta.syncError
+                    ? 'bg-rose-200 text-rose-800'
+                    : isProfileSignedIn && !profileDirty
+                      ? 'bg-emerald-100 text-emerald-700'
+                      : isProfileSignedIn && profileDirty
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-stone-200 text-stone-600'
+                }`}
+              >
+                {profileMeta.syncError
+                  ? 'Sync Error'
+                  : isProfileSignedIn
+                    ? profileDirty
+                      ? 'Unsaved'
+                      : profileMeta.source === 'supabase'
+                        ? 'Supabase'
+                        : 'Saved'
+                    : profileDirty
+                      ? 'Draft*'
+                      : 'Guest'}
+              </span>
             </button>
 
             <button
@@ -860,10 +1154,18 @@ export default function App() {
         open={profileSheetOpen}
         onClose={() => setProfileSheetOpen(false)}
         health={health}
+        authStatus={authStatus}
+        profileMeta={profileMeta}
+        profileDirty={profileDirty}
+        savingProfile={savingProfile}
+        loggingInPhone={loggingInPhone}
         state={plannerState}
         handlers={plannerHandlers}
         onConnect={handleSignIn}
         onDisconnect={handleDisconnect}
+        onPhoneLogin={handlePhoneLogin}
+        onSaveProfile={handleSaveProfile}
+        onResetProfile={handleResetProfile}
       />
 
       <Toast toast={toast} onDismiss={() => setToast(null)} />

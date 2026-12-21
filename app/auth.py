@@ -18,6 +18,7 @@ from urllib.parse import urlencode
 import httpx
 
 from app.config import Settings, get_settings
+from app.profile_store import derive_swiggy_account_key
 
 _BEARER_PATTERN = re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE)
 _KV_SECRET_PATTERN = re.compile(
@@ -50,6 +51,7 @@ class TokenRecord:
     expires_at: float = 0.0
     scope: str = "mcp:tools"
     token_type: str = "Bearer"
+    account_key: str | None = None
 
     @property
     def is_expired(self) -> bool:
@@ -62,6 +64,7 @@ class TokenRecord:
             "expires_at": self.expires_at,
             "scope": self.scope,
             "token_type": self.token_type,
+            "account_key": self.account_key,
         }
 
     @classmethod
@@ -72,6 +75,7 @@ class TokenRecord:
             expires_at=float(data.get("expires_at", 0.0)),
             scope=str(data.get("scope", "mcp:tools")),
             token_type=str(data.get("token_type", "Bearer")),
+            account_key=data.get("account_key"),
         )
 
 
@@ -232,12 +236,19 @@ class SwiggyOAuthManager:
             resp.raise_for_status()
             body = resp.json()
             expires_in = float(body.get("expires_in", 3600))
+            raw_uid = body.get("user_id") or body.get("sub") or body.get("phone_number") or body.get("mobile")
+            acct_key = derive_swiggy_account_key(
+                user_id=str(raw_uid) if raw_uid else None,
+                access_token=str(body["access_token"]),
+                secret=self.settings.profile_hash_secret or None,
+            )
             record = TokenRecord(
                 access_token=str(body["access_token"]),
                 refresh_token=body.get("refresh_token"),
                 expires_at=time.time() + expires_in,
                 scope=str(body.get("scope", self.settings.swiggy_oauth_scope)),
                 token_type=str(body.get("token_type", "Bearer")),
+                account_key=acct_key,
             )
             self.save_token(record)
             return record
@@ -267,12 +278,17 @@ class SwiggyOAuthManager:
             resp.raise_for_status()
             body = resp.json()
             expires_in = float(body.get("expires_in", 3600))
+            acct_key = current.account_key or derive_swiggy_account_key(
+                access_token=str(body["access_token"]),
+                secret=self.settings.profile_hash_secret or None,
+            )
             updated = TokenRecord(
                 access_token=str(body["access_token"]),
                 refresh_token=body.get("refresh_token") or current.refresh_token,
                 expires_at=time.time() + expires_in,
                 scope=str(body.get("scope", current.scope)),
                 token_type=str(body.get("token_type", "Bearer")),
+                account_key=acct_key,
             )
             self.save_token(updated)
             return updated
@@ -290,10 +306,17 @@ class SwiggyOAuthManager:
     def status(self) -> dict[str, Any]:
         tok = self.load_token()
         if not tok:
-            return {"authenticated": False, "expired": False, "scope": None}
+            return {"authenticated": False, "expired": False, "scope": None, "account_key": None}
+        acct_key = tok.account_key
+        if not acct_key and tok.access_token:
+            acct_key = derive_swiggy_account_key(
+                access_token=tok.access_token,
+                secret=self.settings.profile_hash_secret or None,
+            )
         return {
             "authenticated": bool(tok.access_token) and (not tok.is_expired or bool(tok.refresh_token)),
             "expired": tok.is_expired,
             "scope": tok.scope,
             "has_refresh_token": bool(tok.refresh_token),
+            "account_key": acct_key,
         }
