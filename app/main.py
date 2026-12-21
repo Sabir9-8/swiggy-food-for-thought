@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.ai_recipe_generator import generate_ai_recipes_with_gemini
 from app.auth import SwiggyOAuthManager, redact_secrets
 from app.cart_sync import sync_cart_per_item
 from app.config import PROJECT_ROOT, Settings, get_settings
@@ -27,7 +28,7 @@ from app.models import (
 )
 from app.nutrition import NutritionResolver
 from app.optimizer import optimize_cart, reroll_plan
-from app.pg_offsets import PG_PRESETS
+from app.pg_offsets import PG_PRESETS, compute_pg_offsets
 from app.recipe_planner import (
     build_cart_preview,
     build_recipe_plan,
@@ -225,9 +226,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 detail="A real Swiggy addressId is required before generating a recipe plan in live mode.",
             )
         try:
-            # Step 1: Solve the 7x3 Recipe Matrix first (pure Python, 0 MCP calls)
-            draft = build_recipe_plan(catalog=[], intake=intake, settings=cfg)
-            # Step 2: Fetch ONLY the exact Reverse-BOM ingredients live from Swiggy MCP (no static 6-query cap!)
+            # Step 1: Ground Gemini AI recipes in previously cached REAL Swiggy SKUs for this address
+            # (0 extra live MCP calls; stops Gemini inventing uncached synonyms that trigger HTTP 429)
+            ai_recipes = []
+            ai_rec_used = False
+            if not cfg.use_mock_mcp and cfg.gemini_api_key:
+                pg_preview, _ = compute_pg_offsets(intake)
+                cached_real_skus = mcp_client.get_cached_catalog_for_address(address_id or "")
+                ai_recipes, ai_rec_used = await generate_ai_recipes_with_gemini(
+                    intake,
+                    pg_preview,
+                    catalog=cached_real_skus or None,
+                    settings=cfg,
+                )
+            # Step 2: Solve the 7x3 Recipe Matrix (AI recipes + static fallback, strict validation)
+            draft = build_recipe_plan(
+                catalog=[],
+                intake=intake,
+                settings=cfg,
+                extra_recipes=ai_recipes,
+                ai_curated=ai_rec_used,
+            )
+            # Step 3: Fetch ONLY the exact Reverse-BOM ingredients live from Swiggy MCP
             im_queries, food_queries = extract_bom_queries(draft)
             catalog, queries_used = await mcp_client.fetch_catalog_for_queries(
                 address_id=address_id or "",
@@ -236,17 +256,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 diet=intake.diet,
                 allow_food_topup=intake.allow_food_topup,
             )
-            # Step 3: Optionally curate live SKUs with Gemini AI (SQLite cached)
-            ai_used = False
+            # Step 4: Optionally curate live SKUs with Gemini AI (SQLite cached)
+            ai_sku_used = False
             if not cfg.use_mock_mcp and cfg.gemini_api_key and catalog:
-                catalog, ai_used = await curate_catalog_with_gemini(catalog, settings=cfg)
-            # Step 4: Resolve real SKUs & 3-tier macros onto the Reverse-BOM
+                catalog, ai_sku_used = await curate_catalog_with_gemini(catalog, settings=cfg)
+            # Step 5: Resolve real SKUs & 3-tier macros onto the Reverse-BOM
             return resolve_recipe_plan_skus(
                 draft,
                 catalog=catalog,
                 settings=cfg,
                 queries_used=queries_used,
-                ai_curated=ai_used,
+                ai_curated=(ai_rec_used or ai_sku_used),
             )
         except MCPAuthRequiredError as exc:
             return JSONResponse(
@@ -324,6 +344,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             plan=payload.plan,
             horizon=payload.horizon,
             address_id=payload.address_id or payload.addressId,
+            essential_quantities=payload.essential_quantities,
         )
 
     @application.post("/cart/sync", response_model=CartSyncResponse)

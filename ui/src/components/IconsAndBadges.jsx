@@ -5,6 +5,7 @@ import {
   Flame,
   Leaf,
   Package,
+  RefreshCw,
   UtensilsCrossed,
   X,
   XCircle,
@@ -157,6 +158,119 @@ export function SyncBadge({ result }) {
     >
       <XCircle className="h-3.5 w-3.5" /> Schema Issue
     </span>
+  )
+}
+
+const RECOVERY_META = {
+  available: {
+    label: 'Available',
+    cls: 'bg-instamart-50 text-instamart-700 ring-instamart-100',
+    Icon: CheckCircle2,
+  },
+  substituted: {
+    label: 'Substituted',
+    cls: 'bg-amber-50 text-amber-800 ring-amber-200',
+    Icon: RefreshCw,
+  },
+  food_fallback: {
+    label: 'Food Fallback',
+    cls: 'bg-swiggy-50 text-swiggy-700 ring-swiggy-200',
+    Icon: UtensilsCrossed,
+  },
+  rerolled: {
+    label: 'Rerolled',
+    cls: 'bg-sky-50 text-sky-700 ring-sky-200',
+    Icon: RefreshCw,
+  },
+  dropped: {
+    label: 'Dropped',
+    cls: 'bg-rose-50 text-rose-700 ring-rose-200',
+    Icon: XCircle,
+  },
+}
+
+const ROLE_META = {
+  core_anchor: {
+    label: 'Core Anchor',
+    cls: 'bg-indigo-50 text-indigo-700 ring-indigo-200/80',
+  },
+  functional_enabler: {
+    label: 'Essential',
+    cls: 'bg-amber-50 text-amber-800 ring-amber-200/80',
+  },
+  optional_swappable: {
+    label: 'Optional',
+    cls: 'bg-stone-100 text-stone-700 ring-stone-200',
+  },
+}
+
+export function RecoveryBadge({ status, title = '' }) {
+  if (!status) return null
+  const meta = RECOVERY_META[status] || RECOVERY_META.available
+  const Icon = meta.Icon
+  return (
+    <span
+      title={title || meta.label}
+      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold ring-1 ${meta.cls}`}
+    >
+      <Icon className="h-2.5 w-2.5" />
+      {meta.label}
+    </span>
+  )
+}
+
+export function RolePill({ role }) {
+  if (!role) return null
+  const meta = ROLE_META[role]
+  if (!meta) return null
+  return (
+    <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[9px] font-bold uppercase tracking-wide ring-1 ${meta.cls}`}>
+      {meta.label}
+    </span>
+  )
+}
+
+export function RecoverySummaryRibbon({ summary, compact = false }) {
+  if (!summary) return null
+  const counts = [
+    { key: 'available', label: 'Available', cls: 'text-instamart-700 bg-instamart-50 ring-instamart-100' },
+    { key: 'substituted', label: 'Substituted', cls: 'text-amber-800 bg-amber-50 ring-amber-200' },
+    { key: 'food_fallback', label: 'Food Fallback', cls: 'text-swiggy-700 bg-swiggy-50 ring-swiggy-200' },
+    { key: 'rerolled', label: 'Rerolled', cls: 'text-sky-700 bg-sky-50 ring-sky-200' },
+    { key: 'dropped', label: 'Dropped', cls: 'text-rose-700 bg-rose-50 ring-rose-200' },
+  ]
+  const total = counts.reduce((acc, c) => acc + (summary[c.key] || 0), 0)
+  if (total === 0) return null
+  const hasRecoveries =
+    (summary.substituted || 0) +
+      (summary.food_fallback || 0) +
+      (summary.rerolled || 0) +
+      (summary.dropped || 0) >
+    0
+
+  return (
+    <div
+      className={`flex flex-wrap items-center gap-1.5 ${
+        compact ? 'px-5 py-2 border-b border-line bg-canvas/50' : 'rounded-2xl bg-white px-3.5 py-2.5 shadow-card ring-1 ring-line/80'
+      }`}
+    >
+      <span className="mr-1 text-[10px] font-extrabold uppercase tracking-wider text-muted">
+        {hasRecoveries ? 'Partial-BOM Recovery' : 'BOM Status'}
+      </span>
+      {counts.map(({ key, label, cls }) => {
+        const val = summary[key] || 0
+        if (val === 0 && key !== 'available') return null
+        return (
+          <span
+            key={key}
+            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold ring-1 tabular-nums ${cls}`}
+          >
+            <span>{label}:</span>
+            <strong>{val}</strong>
+          </span>
+        )
+      })}
+    </div>
   )
 }
 

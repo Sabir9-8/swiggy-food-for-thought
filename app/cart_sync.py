@@ -15,7 +15,14 @@ from typing import Any
 
 from app.auth import redact_secrets
 from app.mcp_client import MCPAuthRequiredError, MCPToolError, SwiggyMCPClient
-from app.models import CartSyncItemResult, CartSyncRequest, CartSyncResponse, PlanItem
+from app.models import (
+    CartSyncItemResult,
+    CartSyncRequest,
+    CartSyncResponse,
+    PlanItem,
+    RecoveryEvent,
+    RecoveryStatus,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,9 +64,31 @@ async def sync_cart_per_item(
     mock_im_cart: list[dict[str, Any]] = []
     mock_food_cart: list[dict[str, Any]] = []
 
+    # Map replacement SKU names / ingredients from prior recovery events for honest per-item sync reporting
+    events: list[RecoveryEvent] = list(request.recovery_events or [])
+    event_by_replacement: dict[str, RecoveryEvent] = {}
+    for ev in events:
+        if ev.replacement:
+            event_by_replacement[ev.replacement.strip().lower()] = ev
+
+    def _recovery_meta(item: PlanItem, sync_status: str) -> tuple[RecoveryStatus, str | None]:
+        low_name = (item.name or "").strip().lower()
+        ev = event_by_replacement.get(low_name)
+        if ev is not None:
+            return ev.status, ev.original_sku_or_recipe or ev.ingredient_name
+        if sync_status == "skipped_stock":
+            return "dropped", item.name
+        if (item.reason or "").lower().startswith("substituted for '"):
+            orig = item.reason.split("'", 2)[1] if item.reason.count("'") >= 2 else None
+            return "substituted", orig
+        if item.source == "food" and "fallback" in (item.reason or "").lower():
+            return "food_fallback", None
+        return "available", None
+
     for item in request.items:
         status, reason = _validate_cart_item(item, address_id)
         if status is not None:
+            rec_st, orig_ing = _recovery_meta(item, status)
             results.append(
                 CartSyncItemResult(
                     item_id=item.item_id,
@@ -67,6 +96,8 @@ async def sync_cart_per_item(
                     source=item.source,
                     quantity=item.quantity,
                     status=status,  # type: ignore[arg-type]
+                    recovery_status=rec_st,
+                    original_ingredient=orig_ing,
                     reason=reason,
                 )
             )
@@ -85,6 +116,7 @@ async def sync_cart_per_item(
             else:
                 mock_im_cart.append(entry)
                 has_im = True
+            rec_st, orig_ing = _recovery_meta(item, "added")
             results.append(
                 CartSyncItemResult(
                     item_id=item.item_id,
@@ -92,6 +124,8 @@ async def sync_cart_per_item(
                     source=item.source,
                     quantity=item.quantity,
                     status="added",
+                    recovery_status=rec_st,
+                    original_ingredient=orig_ing,
                     reason="Synced to mock Swiggy cart (no order placed).",
                 )
             )
@@ -147,6 +181,7 @@ async def sync_cart_per_item(
                 has_im = True
                 if candidate_im_entry is not None:
                     accepted_im_entries.append(candidate_im_entry)
+            rec_st, orig_ing = _recovery_meta(item, "added")
             results.append(
                 CartSyncItemResult(
                     item_id=item.item_id,
@@ -154,6 +189,8 @@ async def sync_cart_per_item(
                     source=item.source,
                     quantity=item.quantity,
                     status="added",
+                    recovery_status=rec_st,
+                    original_ingredient=orig_ing,
                     reason="Added to live Swiggy cart.",
                 )
             )
@@ -167,6 +204,7 @@ async def sync_cart_per_item(
             else:
                 item_status = "failed_schema"
             logger.warning("Cart sync item %s failed (%s): %s", item.item_id, item_status, err_text)
+            rec_st, orig_ing = _recovery_meta(item, item_status)
             results.append(
                 CartSyncItemResult(
                     item_id=item.item_id,
@@ -174,12 +212,15 @@ async def sync_cart_per_item(
                     source=item.source,
                     quantity=item.quantity,
                     status=item_status,  # type: ignore[arg-type]
+                    recovery_status=rec_st,
+                    original_ingredient=orig_ing,
                     reason=err_text,
                 )
             )
         except Exception as exc:
             err_text = redact_secrets(str(exc))
             logger.warning("Unexpected cart sync error for %s: %s", item.item_id, err_text)
+            rec_st, orig_ing = _recovery_meta(item, "failed_schema")
             results.append(
                 CartSyncItemResult(
                     item_id=item.item_id,
@@ -187,6 +228,8 @@ async def sync_cart_per_item(
                     source=item.source,
                     quantity=item.quantity,
                     status="failed_schema",
+                    recovery_status=rec_st,
+                    original_ingredient=orig_ing,
                     reason=err_text,
                 )
             )
@@ -232,12 +275,30 @@ async def sync_cart_per_item(
     skipped = sum(1 for r in results if r.status == "skipped_stock")
     failed = sum(1 for r in results if r.status == "failed_schema")
 
+    recovery_summary: dict[str, int] = {
+        "available": 0,
+        "substituted": 0,
+        "food_fallback": 0,
+        "rerolled": 0,
+        "dropped": 0,
+    }
+    for r in results:
+        st = r.recovery_status or ("dropped" if r.status == "skipped_stock" else "available")
+        recovery_summary[st] = recovery_summary.get(st, 0) + 1
+    for ev in events:
+        if ev.status in {"rerolled", "dropped", "food_fallback"}:
+            ev_count = sum(1 for e in events if e.status == ev.status)
+            if ev_count > recovery_summary.get(ev.status, 0):
+                recovery_summary[ev.status] = ev_count
+
     return CartSyncResponse(
         address_id=address_id,
         results=results,
         added_count=added,
         skipped_stock_count=skipped,
         failed_schema_count=failed,
+        recovery_summary=recovery_summary,
+        recovery_events=events,
         instamart_cart=im_cart,
         food_cart=food_cart,
         order_placed=False,

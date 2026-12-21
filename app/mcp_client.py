@@ -135,7 +135,14 @@ class SwiggyMCPClient:
         self.nutrition = nutrition or NutritionResolver(self.settings)
         self._rpc_id = 0
         self._sessions: dict[str, str] = {}
+        self._rate_limit_until: float = 0.0
         self._ensure_mcp_cache()
+
+    def _in_rate_limit_cooldown(self) -> bool:
+        return time.monotonic() < self._rate_limit_until
+
+    def _note_rate_limited(self, cooldown_seconds: float = 60.0) -> None:
+        self._rate_limit_until = max(self._rate_limit_until, time.monotonic() + cooldown_seconds)
 
     def _ensure_mcp_cache(self) -> None:
         db = self.settings.nutrition_db_path
@@ -342,7 +349,7 @@ class SwiggyMCPClient:
         elif isinstance(result, list):
             addresses = result
         if addresses:
-            self._cache_set(cache_key, addresses, ttl_seconds=600)
+            self._cache_set(cache_key, addresses, ttl_seconds=1800)
         return addresses
 
     def _mock_catalog_items(self) -> list[CatalogItem]:
@@ -752,8 +759,8 @@ class SwiggyMCPClient:
                     )
                     res = self._unwrap_tool_result(raw_res)
                     if isinstance(res, (dict, list)):
-                        self._cache_set(ckey, res, ttl_seconds=900)
-                    await asyncio.sleep(0.35)
+                        self._cache_set(ckey, res, ttl_seconds=3600)
+                    await asyncio.sleep(1.25)
                 except MCPAuthRequiredError:
                     raise
                 except MCPToolError as exc:
@@ -794,8 +801,8 @@ class SwiggyMCPClient:
                         )
                         fres = self._unwrap_tool_result(raw_fres)
                         if isinstance(fres, (dict, list)):
-                            self._cache_set(ckey, fres, ttl_seconds=900)
-                        await asyncio.sleep(0.35)
+                            self._cache_set(ckey, fres, ttl_seconds=3600)
+                        await asyncio.sleep(1.25)
                     except MCPAuthRequiredError:
                         raise
                     except MCPToolError as exc:
@@ -817,6 +824,41 @@ class SwiggyMCPClient:
 
         return list(items_by_id.values()), queries
 
+    def get_cached_catalog_for_address(self, address_id: str) -> list[CatalogItem]:
+        """Return previously cached real Swiggy Instamart SKUs for `address_id` (0 live MCP calls).
+
+        Used to ground Gemini AI recipe generation in real in-stock staples at this address
+        and prevent uncached query storms during temporary HTTP 429 rate limits.
+        """
+        if self.settings.use_mock_mcp or not address_id:
+            return []
+        items_by_id: dict[str, CatalogItem] = {}
+        try:
+            with sqlite3.connect(str(self.settings.nutrition_db_path)) as conn:
+                rows = conn.execute(
+                    "SELECT payload_json FROM mcp_response_cache WHERE cache_key LIKE ?",
+                    (f"im::{address_id}::%",),
+                ).fetchall()
+        except Exception:
+            return []
+        for (payload_json,) in rows:
+            try:
+                res = json.loads(payload_json)
+            except Exception:
+                continue
+            raw_list = []
+            if isinstance(res, dict):
+                raw_list = list(res.get("products") or [])
+                if len(raw_list) < 3:
+                    raw_list.extend(res.get("similarProducts") or [])
+            elif isinstance(res, list):
+                raw_list = res
+            for raw in raw_list[:6]:
+                if isinstance(raw, dict):
+                    for item in self._normalize_live_im_product(raw):
+                        items_by_id[item.item_id] = item
+        return list(items_by_id.values())
+
     async def fetch_catalog_for_queries(
         self,
         address_id: str,
@@ -832,10 +874,65 @@ class SwiggyMCPClient:
         - Spaces uncached live calls gently to avoid Swiggy HTTP 429 rate limits.
         - Never falls back to mock items when `USE_MOCK_MCP=false`.
         """
+        _QUERY_SYNONYMS: dict[str, str] = {
+            "dahi": "curd",
+            "yogurt": "curd",
+            "yoghurt": "curd",
+            "fresh curd": "curd",
+            "iodised salt": "salt",
+            "iodized salt": "salt",
+            "namak": "salt",
+            "refined oil": "cooking oil",
+            "sunflower oil": "cooking oil",
+            "mustard oil": "cooking oil",
+            "oil": "cooking oil",
+            "rice": "basmati rice",
+            "white rice": "basmati rice",
+            "panner": "paneer",
+            "tamatar": "tomato",
+            "palak": "spinach",
+            "egg": "eggs",
+            "anda": "eggs",
+            "whole eggs": "eggs",
+            "chicken": "chicken breast",
+            "chicken breast boneless": "chicken breast",
+            "soya": "soya chunks",
+            "haldi": "turmeric masala",
+            "turmeric": "turmeric masala",
+            "spices": "turmeric masala",
+            "dal": "moong dal",
+            "yellow moong dal": "moong dal",
+            "sabut moong": "moong dal",
+            "mixed veggies": "mixed vegetables",
+            "veggies": "mixed vegetables",
+            "ragi": "ragi flour",
+            "ragi millet flour": "ragi flour",
+            "finger millet": "ragi flour",
+            "whole wheat flour": "atta",
+            "wheat flour": "atta",
+            "gram flour": "besan",
+            "chickpea flour": "besan",
+            "chana": "roasted chana",
+            "moong": "moong dal",
+            "toor": "toor dal",
+            "arhar dal": "toor dal",
+            "rolled oats": "oats",
+            "flattened rice": "poha",
+            "thick poha": "poha",
+            "cottage cheese": "paneer",
+            "milk": "toned milk",
+            "tomatoes": "tomato",
+            "bananas": "banana",
+            "apples": "apple",
+            "peanut butter unsweetened": "peanut butter",
+            "natural peanut butter": "peanut butter",
+        }
+
         dedup_im: list[str] = []
         seen_im: set[str] = set()
         for q in im_queries:
-            norm = (q or "").strip().lower()
+            raw_norm = (q or "").strip().lower()
+            norm = _QUERY_SYNONYMS.get(raw_norm, raw_norm)
             if norm and norm not in seen_im:
                 seen_im.add(norm)
                 dedup_im.append(norm)
@@ -857,31 +954,41 @@ class SwiggyMCPClient:
 
         items_by_id: dict[str, CatalogItem] = {}
         made_live_call = False
+        consecutive_429 = 0
         for q in dedup_im:
             ckey = f"im::{address_id}::{q}"
             res = self._cache_get(ckey)
             if res is None:
-                if made_live_call:
-                    await asyncio.sleep(0.4)
-                try:
-                    raw_res = await self.call_tool(
-                        self.settings.swiggy_im_mcp_url,
-                        "search_products",
-                        {"query": q, "addressId": address_id},
-                    )
-                    made_live_call = True
-                    res = self._unwrap_tool_result(raw_res)
-                    if isinstance(res, (dict, list)):
-                        self._cache_set(ckey, res, ttl_seconds=900)
-                except MCPAuthRequiredError:
-                    raise
-                except MCPToolError as exc:
-                    made_live_call = True
-                    if "429" in str(exc):
-                        res = self._cache_get(ckey, allow_stale=True)
+                if consecutive_429 >= 2 or self._in_rate_limit_cooldown():
+                    # Stop hammering Swiggy rate-limiter; fall back strictly to stale real cache if present
+                    res = self._cache_get(ckey, allow_stale=True)
                     if res is None:
-                        logger.warning("BOM Instamart lookup '%s' failed: %s", q, redact_secrets(str(exc)))
                         continue
+                else:
+                    if made_live_call:
+                        await asyncio.sleep(1.25)
+                    try:
+                        raw_res = await self.call_tool(
+                            self.settings.swiggy_im_mcp_url,
+                            "search_products",
+                            {"query": q, "addressId": address_id},
+                        )
+                        made_live_call = True
+                        consecutive_429 = 0
+                        res = self._unwrap_tool_result(raw_res)
+                        if isinstance(res, (dict, list)):
+                            self._cache_set(ckey, res, ttl_seconds=3600)
+                    except MCPAuthRequiredError:
+                        raise
+                    except MCPToolError as exc:
+                        made_live_call = True
+                        if "429" in str(exc):
+                            consecutive_429 += 1
+                            self._note_rate_limited(60.0)
+                            res = self._cache_get(ckey, allow_stale=True)
+                        if res is None:
+                            logger.warning("BOM Instamart lookup '%s' failed: %s", q, redact_secrets(str(exc)))
+                            continue
 
             raw_list = []
             if isinstance(res, dict):
@@ -901,27 +1008,33 @@ class SwiggyMCPClient:
                 ckey = f"food::{address_id}::{veg_filter}::{fq}"
                 fres = self._cache_get(ckey)
                 if fres is None:
-                    if made_live_call:
-                        await asyncio.sleep(0.4)
-                    try:
-                        raw_fres = await self.call_tool(
-                            self.settings.swiggy_food_mcp_url,
-                            "search_menu",
-                            {"query": fq, "addressId": address_id, "vegFilter": veg_filter},
-                        )
-                        made_live_call = True
-                        fres = self._unwrap_tool_result(raw_fres)
-                        if isinstance(fres, (dict, list)):
-                            self._cache_set(ckey, fres, ttl_seconds=900)
-                    except MCPAuthRequiredError:
-                        raise
-                    except MCPToolError as exc:
-                        made_live_call = True
-                        if "429" in str(exc):
-                            fres = self._cache_get(ckey, allow_stale=True)
+                    if self._in_rate_limit_cooldown():
+                        fres = self._cache_get(ckey, allow_stale=True)
                         if fres is None:
-                            logger.warning("BOM Food lookup '%s' failed: %s", fq, redact_secrets(str(exc)))
                             continue
+                    else:
+                        if made_live_call:
+                            await asyncio.sleep(1.25)
+                        try:
+                            raw_fres = await self.call_tool(
+                                self.settings.swiggy_food_mcp_url,
+                                "search_menu",
+                                {"query": fq, "addressId": address_id, "vegFilter": veg_filter},
+                            )
+                            made_live_call = True
+                            fres = self._unwrap_tool_result(raw_fres)
+                            if isinstance(fres, (dict, list)):
+                                self._cache_set(ckey, fres, ttl_seconds=3600)
+                        except MCPAuthRequiredError:
+                            raise
+                        except MCPToolError as exc:
+                            made_live_call = True
+                            if "429" in str(exc):
+                                self._note_rate_limited(60.0)
+                                fres = self._cache_get(ckey, allow_stale=True)
+                            if fres is None:
+                                logger.warning("BOM Food lookup '%s' failed: %s", fq, redact_secrets(str(exc)))
+                                continue
 
                 raw_food = (
                     fres.get("items", [])

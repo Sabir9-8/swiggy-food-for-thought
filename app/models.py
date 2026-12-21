@@ -18,6 +18,8 @@ PlannerMode = Literal["monthly_first_4week_split", "weekly_only"]
 ItemSource = Literal["instamart", "food"]
 CartSyncStatus = Literal["added", "skipped_stock", "failed_schema"]
 SKUStockStatus = Literal["in_stock", "substituted", "out_of_stock", "unmatched"]
+IngredientRole = Literal["core_anchor", "functional_enabler", "optional_swappable"]
+RecoveryStatus = Literal["available", "substituted", "food_fallback", "rerolled", "dropped"]
 
 DEFAULT_APPLIANCES = ["kettle", "induction", "pan", "pot", "fridge"]
 
@@ -314,6 +316,8 @@ class CartSyncItemResult(BaseModel):
     source: ItemSource = "instamart"
     quantity: int = 0
     status: CartSyncStatus
+    recovery_status: Optional[RecoveryStatus] = None
+    original_ingredient: Optional[str] = None
     reason: str = ""
 
 
@@ -322,6 +326,7 @@ class CartSyncRequest(BaseModel):
     address_id: Optional[str] = None
     addressId: Optional[str] = None
     clear_existing: bool = False
+    recovery_events: list["RecoveryEvent"] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def sync_address_field(self) -> "CartSyncRequest":
@@ -338,9 +343,22 @@ class CartSyncResponse(BaseModel):
     added_count: int = 0
     skipped_stock_count: int = 0
     failed_schema_count: int = 0
+    recovery_summary: dict[str, int] = Field(default_factory=dict)
+    recovery_events: list["RecoveryEvent"] = Field(default_factory=list)
     instamart_cart: Optional[dict[str, Any]] = None
     food_cart: Optional[dict[str, Any]] = None
     order_placed: bool = False
+
+
+class RecoveryEvent(BaseModel):
+    ingredient_name: str
+    role: IngredientRole
+    status: RecoveryStatus
+    tier: str
+    affected_slots: list[str] = Field(default_factory=list)
+    original_sku_or_recipe: Optional[str] = None
+    replacement: Optional[str] = None
+    reason: str = ""
 
 
 # --- Recipe-First -> Reverse-BOM -> Cart Models ---
@@ -369,6 +387,8 @@ class MealSlotEntry(BaseModel):
     slot: MealSlot
     is_pg_covered: bool = False
     pg_extra_cost_inr: float = 0.0
+    recovery_status: Optional[RecoveryStatus] = None
+    recovery_note: Optional[str] = None
     recipe_id: str
     title: str
     description: str = ""
@@ -392,6 +412,10 @@ class BOMItem(BaseModel):
     category_group: str
     protein_bucket: ProteinBucket
     is_essential: bool = False
+    role: IngredientRole = "optional_swappable"
+    recovery_status: RecoveryStatus = "available"
+    recovery_note: Optional[str] = None
+    original_ingredient: Optional[str] = None
     required_grams: float = 0.0
     required_units: float = 0.0
     monthly_packs: int = 1
@@ -418,6 +442,9 @@ class RecipeSKUMapping(BaseModel):
     recipe_refs: list[str] = Field(default_factory=list)
     storage_kind: StorageKind
     is_essential: bool = False
+    role: IngredientRole = "optional_swappable"
+    recovery_status: RecoveryStatus = "available"
+    original_ingredient: Optional[str] = None
     stock_status: SKUStockStatus = "in_stock"
     sku: Optional[PlanItem] = None
     swap_suggestion: Optional[str] = None
@@ -439,6 +466,8 @@ class CartPreviewResponse(BaseModel):
     substituted_count: int = 0
     out_of_stock_count: int = 0
     unmatched_count: int = 0
+    recovery_summary: dict[str, int] = Field(default_factory=dict)
+    recovery_events: list[RecoveryEvent] = Field(default_factory=list)
     order_placed: bool = False
 
 
@@ -486,6 +515,8 @@ class RecipePlan(BaseModel):
     fiber_floor_met: bool = True
 
     excluded_recipe_ids_by_slot: dict[str, list[str]] = Field(default_factory=dict)
+    recovery_events: list[RecoveryEvent] = Field(default_factory=list)
+    recovery_summary: dict[str, int] = Field(default_factory=dict)
     queries_used: list[str] = Field(default_factory=list)
     ai_curated: bool = False
     warnings: list[str] = Field(default_factory=list)
@@ -501,6 +532,7 @@ class SlotRerollRequest(BaseModel):
 class CartPreviewRequest(BaseModel):
     plan: RecipePlan
     horizon: Literal["weekly", "monthly"] = "weekly"
+    essential_quantities: dict[str, int] = Field(default_factory=dict)
     address_id: Optional[str] = None
     addressId: Optional[str] = None
 

@@ -57,12 +57,13 @@ export function rerollPlanItem(plan, excludeItemId) {
   })
 }
 
-export function syncCart(items, addressId) {
+export function syncCart(items, addressId, recoveryEvents = []) {
   return request('/cart/sync', {
     method: 'POST',
     body: JSON.stringify({
       items,
       addressId,
+      recovery_events: recoveryEvents,
     }),
   })
 }
@@ -86,13 +87,14 @@ export function rerollRecipeSlot(plan, day, slot, excludeRecipeId) {
   })
 }
 
-export function fetchCartPreview(plan, horizon = 'weekly', addressId = null) {
+export function fetchCartPreview(plan, horizon = 'weekly', addressId = null, essentialQuantities = {}) {
   return request('/plan/cart-preview', {
     method: 'POST',
     body: JSON.stringify({
       plan,
       horizon,
       addressId,
+      essential_quantities: essentialQuantities,
     }),
   })
 }

@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  Minus,
+  Plus,
   RefreshCw,
   ShieldCheck,
   ShoppingCart,
@@ -12,7 +14,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
-import { SyncBadge } from './IconsAndBadges.jsx'
+import { RecoveryBadge, RecoverySummaryRibbon, SyncBadge } from './IconsAndBadges.jsx'
 import { AnimatedNumber } from './MotionPrimitives.jsx'
 
 function MiniStockBadge({ status }) {
@@ -53,6 +55,12 @@ export default function CartDrawer({
   onChangeHorizon,
   directItems = [],
   directTotal = 0,
+  essentialQtyMap = {},
+  liveRecipeTotal,
+  liveRecipeCount,
+  onUpdateEssentialQty,
+  onAddAllEssentials,
+  onClearAllEssentials,
   syncMap,
   syncSummary,
   loadingPreview,
@@ -61,8 +69,24 @@ export default function CartDrawer({
 }) {
   const isRecipes = plannerEngine === 'recipes'
   const mappings = isRecipes ? cartPreview?.mappings || [] : []
-  const totalCost = isRecipes ? cartPreview?.total_cost_inr || 0 : directTotal || 0
-  const itemCount = isRecipes ? cartPreview?.items?.length || 0 : directItems.length
+  const totalCost = isRecipes
+    ? liveRecipeTotal !== undefined
+      ? liveRecipeTotal
+      : cartPreview?.total_cost_inr || 0
+    : directTotal || 0
+  const itemCount = isRecipes
+    ? liveRecipeCount !== undefined
+      ? liveRecipeCount
+      : cartPreview?.items?.length || 0
+    : directItems.length
+  const drawerWithin =
+    cartPreview?.budget_inr > 0 &&
+    totalCost >= cartPreview.budget_inr * 0.9 - 0.01 &&
+    totalCost <= cartPreview.budget_inr * 1.1 + 0.01
+  const essentialMappings = mappings.filter((m) => m.is_essential)
+  const allEssOn =
+    essentialMappings.length > 0 && essentialMappings.every((m) => (essentialQtyMap[m.bom_id] || 0) > 0)
+  const allEssPrice = essentialMappings.reduce((s, m) => s + (m.sku?.unit_price_inr || 0), 0)
 
   return (
     <AnimatePresence>
@@ -132,6 +156,27 @@ export default function CartDrawer({
               )}
             </div>
 
+            {/* Recovery Summary Ribbon (before checkout!) */}
+            {isRecipes && (
+              <RecoverySummaryRibbon summary={cartPreview?.recovery_summary || syncSummary?.recovery_summary} compact />
+            )}
+
+            {/* Quick Pantry Essentials Strip */}
+            {isRecipes && essentialMappings.length > 0 && (
+              <div className="flex items-center justify-between gap-2 border-b border-amber-100 bg-amber-50/70 px-5 py-2 text-[11px] text-amber-900">
+                <span>
+                  Pantry basics default to <strong>₹0</strong>. Tap <strong>+</strong> only if you&apos;re out.
+                </span>
+                <button
+                  type="button"
+                  onClick={allEssOn ? onClearAllEssentials : onAddAllEssentials}
+                  className="shrink-0 rounded-lg bg-amber-600 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-amber-700"
+                >
+                  {allEssOn ? 'All in pantry' : `Add all (+₹${Math.round(allEssPrice)})`}
+                </button>
+              </div>
+            )}
+
             {/* Sync Summary Strip */}
             {syncSummary && (
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-instamart-100 bg-instamart-50 px-5 py-2.5 text-xs text-instamart-700">
@@ -162,8 +207,17 @@ export default function CartDrawer({
                 mappings.length > 0 ? (
                   mappings.map((m) => {
                     const sku = m.sku
+                    const essQty = m.is_essential ? essentialQtyMap[m.bom_id] || 0 : null
+                    const rowPrice = m.is_essential
+                      ? (essQty || 0) * (sku?.unit_price_inr || 0)
+                      : sku?.total_price_inr || 0
                     return (
-                      <div key={m.bom_id} className="flex items-start gap-3 py-3.5">
+                      <div
+                        key={m.bom_id}
+                        className={`flex items-start gap-3 py-3.5 ${
+                          m.is_essential && essQty === 0 ? 'opacity-80' : ''
+                        }`}
+                      >
                         <div className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-2xl bg-canvas ring-1 ring-line">
                           {sku?.image_url ? (
                             <img src={sku.image_url} alt={sku.name} className="h-full w-full object-cover" />
@@ -175,8 +229,25 @@ export default function CartDrawer({
                           <div className="flex flex-wrap items-center gap-1 text-[10px] font-bold text-muted">
                             <span>{m.ingredient_name}</span>
                             <ArrowRight className="h-2.5 w-2.5" />
-                            <MiniStockBadge status={m.stock_status} />
-                            {sku && <SyncBadge result={syncMap[sku.item_id]} />}
+                            {m.is_essential && (
+                              <span
+                                className={`rounded-full px-1.5 py-0.5 text-[9px] font-bold ${
+                                  essQty > 0
+                                    ? 'bg-instamart-50 text-instamart-700'
+                                    : 'bg-stone-100 text-stone-600'
+                                }`}
+                              >
+                                {essQty > 0 ? 'Added' : 'In pantry'}
+                              </span>
+                            )}
+                            {m.recovery_status === 'dropped' ? (
+                              <RecoveryBadge status="dropped" title={m.swap_suggestion || ''} />
+                            ) : sku && m.stock_status !== 'unmatched' && m.stock_status !== 'out_of_stock' ? (
+                              <RecoveryBadge status={m.recovery_status} title={m.swap_suggestion || ''} />
+                            ) : (
+                              <MiniStockBadge status={m.stock_status || 'unmatched'} />
+                            )}
+                            {sku && (!m.is_essential || essQty > 0) && <SyncBadge result={syncMap[sku.item_id]} />}
                           </div>
                           <div className="truncate font-display text-xs font-extrabold text-ink">
                             {sku ? sku.name : 'No SKU matched'}
@@ -184,7 +255,11 @@ export default function CartDrawer({
                           <div className="flex items-center gap-2 text-[11px] text-muted tabular-nums">
                             {sku ? (
                               <>
-                                <span>{sku.pack_size_text} × {sku.quantity}</span>
+                                <span>
+                                  {m.is_essential
+                                    ? `${sku.pack_size_text} · ₹${Math.round(sku.unit_price_inr)} ea`
+                                    : `${sku.pack_size_text} × ${sku.quantity}`}
+                                </span>
                                 {sku.rating && (
                                   <span className="inline-flex items-center gap-0.5 text-instamart-700 font-semibold">
                                     <Star className="h-2.5 w-2.5 fill-instamart-600 text-instamart-600" />
@@ -198,10 +273,35 @@ export default function CartDrawer({
                           </div>
                         </div>
                         {sku && (
-                          <div className="text-right tabular-nums">
+                          <div className="flex flex-col items-end gap-1.5 text-right tabular-nums">
                             <div className="font-display text-xs font-extrabold text-ink">
-                              ₹{Math.round(sku.total_price_inr)}
+                              ₹{Math.round(rowPrice)}
                             </div>
+                            {m.is_essential && (
+                              <div className="inline-flex items-center rounded-lg bg-canvas p-0.5 ring-1 ring-line">
+                                <button
+                                  type="button"
+                                  onClick={() => onUpdateEssentialQty?.(m.bom_id, -1)}
+                                  disabled={essQty === 0}
+                                  className="inline-flex h-5 w-5 items-center justify-center rounded-md text-ink hover:bg-white disabled:opacity-35"
+                                  aria-label={`Remove ${m.ingredient_name}`}
+                                >
+                                  <Minus className="h-2.5 w-2.5" />
+                                </button>
+                                <span className="min-w-[16px] text-center text-[10px] font-extrabold text-ink">
+                                  {essQty}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => onUpdateEssentialQty?.(m.bom_id, 1)}
+                                  disabled={!sku.in_stock}
+                                  className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-swiggy-500 text-white hover:bg-swiggy-600 disabled:opacity-35"
+                                  aria-label={`Add ${m.ingredient_name}`}
+                                >
+                                  <Plus className="h-2.5 w-2.5" />
+                                </button>
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
@@ -247,12 +347,42 @@ export default function CartDrawer({
 
             {/* Sticky Drawer Footer */}
             <div className="border-t border-line bg-canvas/50 px-5 py-4 pb-safe">
-              <div className="mb-3 flex items-center justify-between text-xs">
-                <span className="font-semibold text-muted">Estimated cart total</span>
-                <span className="font-display text-xl font-extrabold text-ink">
+              <div className="mb-1 flex items-center justify-between text-xs">
+                <span className="font-semibold text-muted">
+                  Estimated cart total {isRecipes ? `(${horizon})` : ''}
+                </span>
+                <span
+                  className={`font-display text-xl font-extrabold ${
+                    isRecipes && cartPreview?.budget_inr > 0 && totalCost > cartPreview.budget_inr * 1.1
+                      ? 'text-rose-700'
+                      : 'text-ink'
+                  }`}
+                >
                   <AnimatedNumber value={totalCost} prefix="₹" />
                 </span>
               </div>
+              {isRecipes && cartPreview?.budget_inr > 0 && (
+                <div className="mb-3 flex items-center justify-end gap-1.5 text-[11px] font-bold tabular-nums">
+                  <span className="text-muted">
+                    vs ₹{Math.round(cartPreview.budget_inr).toLocaleString('en-IN')} budget
+                  </span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] ${
+                      totalCost > cartPreview.budget_inr * 1.1
+                        ? 'bg-rose-100 text-rose-700'
+                        : drawerWithin
+                          ? 'bg-instamart-50 text-instamart-700'
+                          : 'bg-amber-50 text-amber-800'
+                    }`}
+                  >
+                    {totalCost > cartPreview.budget_inr * 1.1
+                      ? `+${Math.round((totalCost / cartPreview.budget_inr - 1) * 100)}% over`
+                      : drawerWithin
+                        ? 'Within ±10%'
+                        : `${Math.round((totalCost / cartPreview.budget_inr - 1) * 100)}%`}
+                  </span>
+                </div>
+              )}
               <button
                 type="button"
                 onClick={onFillCart}

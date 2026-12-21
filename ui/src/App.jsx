@@ -75,6 +75,7 @@ export default function App() {
   const [recipePlan, setRecipePlan] = useState(null)
   const [cartPreview, setCartPreview] = useState(null)
   const [previewHorizon, setPreviewHorizon] = useState('weekly')
+  const [essentialQtyMap, setEssentialQtyMap] = useState({})
   const [loadingPreview, setLoadingPreview] = useState(false)
   const [loadingSlotKey, setLoadingSlotKey] = useState('')
   const [plan, setPlan] = useState(null)
@@ -249,6 +250,7 @@ export default function App() {
         setRecipePlan(rp)
         setRecipeSubTab('matrix')
         setCartPreview(null)
+        setEssentialQtyMap({})
         showToast('Built your 7×3 Recipe Matrix & fetched live BOM SKUs!')
       } else {
         const data = await generatePlan(buildIntakePayload(presetOverrides))
@@ -295,6 +297,30 @@ export default function App() {
     }
   }
 
+  function handleUpdateEssentialQty(bomId, delta) {
+    setEssentialQtyMap((prev) => {
+      const nextVal = Math.max(0, Math.min(5, (prev[bomId] || 0) + delta))
+      const next = { ...prev }
+      if (nextVal === 0) delete next[bomId]
+      else next[bomId] = nextVal
+      return next
+    })
+  }
+
+  function handleAddAllEssentials() {
+    const next = {}
+    for (const bom of recipePlan?.bom_items || []) {
+      if (bom.is_essential && bom.matched_sku?.in_stock) {
+        next[bom.bom_id] = Math.max(1, essentialQtyMap[bom.bom_id] || 1)
+      }
+    }
+    setEssentialQtyMap(next)
+  }
+
+  function handleClearAllEssentials() {
+    setEssentialQtyMap({})
+  }
+
   async function handlePreviewCart(horizon = previewHorizon, openDrawer = false) {
     if (!recipePlan) {
       if (openDrawer) setCartOpen(true)
@@ -303,7 +329,7 @@ export default function App() {
     if (openDrawer) setCartOpen(true)
     setLoadingPreview(true)
     try {
-      const preview = await fetchCartPreview(recipePlan, horizon, selectedAddressId || null)
+      const preview = await fetchCartPreview(recipePlan, horizon, selectedAddressId || null, essentialQtyMap)
       setCartPreview(preview)
     } catch (err) {
       showToast(err.message || 'Could not load cart preview.', 'error')
@@ -312,11 +338,42 @@ export default function App() {
     }
   }
 
+  // Compute live recipe cart items + total including ONLY user-toggled pantry essentials (qty > 0)
+  const effectiveRecipeCartItems = useMemo(() => {
+    if (!recipePlan) return []
+    const baseList =
+      previewHorizon === 'monthly'
+        ? recipePlan.monthly_cart_items || []
+        : recipePlan.cart_items || []
+    const essentialSkuIds = new Set(
+      (recipePlan.bom_items || [])
+        .filter((b) => b.is_essential && b.matched_sku)
+        .map((b) => b.matched_sku.item_id),
+    )
+    const items = baseList.filter((i) => !essentialSkuIds.has(i.item_id))
+    for (const bom of recipePlan.bom_items || []) {
+      if (!bom.is_essential || !bom.matched_sku?.in_stock) continue
+      const q = essentialQtyMap[bom.bom_id] || 0
+      if (q <= 0) continue
+      const s = bom.matched_sku
+      items.push({
+        ...s,
+        quantity: q,
+        total_price_inr: Number((s.unit_price_inr * q).toFixed(2)),
+        total_protein_g: Number((s.protein_g_per_unit * q).toFixed(1)),
+        total_calories_kcal: Number((s.calories_kcal_per_unit * q).toFixed(1)),
+      })
+    }
+    return items
+  }, [recipePlan, previewHorizon, essentialQtyMap])
+
+  const effectiveRecipeCartTotal = useMemo(
+    () => effectiveRecipeCartItems.reduce((sum, i) => sum + (i.total_price_inr || 0), 0),
+    [effectiveRecipeCartItems],
+  )
+
   async function handleFillCartFromRecipes() {
-    const items =
-      cartPreview?.items ||
-      (previewHorizon === 'monthly' ? recipePlan?.monthly_cart_items : recipePlan?.cart_items) ||
-      []
+    const items = effectiveRecipeCartItems
     if (!items.length) {
       showToast('No matched cart items to sync yet.', 'error')
       return
@@ -327,7 +384,11 @@ export default function App() {
     }
     setLoadingSync(true)
     try {
-      const resp = await syncCart(items, selectedAddressId || null)
+      const resp = await syncCart(
+        items,
+        selectedAddressId || null,
+        recipePlan?.recovery_events || cartPreview?.recovery_events || [],
+      )
       const nextMap = {}
       for (const r of resp.results || []) nextMap[r.item_id] = r
       setSyncMap(nextMap)
@@ -394,7 +455,7 @@ export default function App() {
 
   const cartBadgeCount =
     plannerEngine === 'recipes'
-      ? cartPreview?.items?.length || recipePlan?.cart_items?.length || 0
+      ? effectiveRecipeCartItems.length
       : activeDirectItems.length
 
   const plannerState = {
@@ -649,6 +710,12 @@ export default function App() {
                   loadingSync={loadingSync}
                   syncMap={syncMap}
                   syncSummary={syncSummary}
+                  essentialQtyMap={essentialQtyMap}
+                  liveCartTotal={effectiveRecipeCartTotal}
+                  liveCartCount={effectiveRecipeCartItems.length}
+                  onUpdateEssentialQty={handleUpdateEssentialQty}
+                  onAddAllEssentials={handleAddAllEssentials}
+                  onClearAllEssentials={handleClearAllEssentials}
                   onRerollSlot={handleRerollSlot}
                   onPreviewCart={(h) => handlePreviewCart(h, false)}
                   onOpenCartDrawer={() => setCartOpen(true)}
@@ -761,6 +828,12 @@ export default function App() {
         }}
         directItems={activeDirectItems}
         directTotal={activeDirectTotal}
+        essentialQtyMap={essentialQtyMap}
+        liveRecipeTotal={effectiveRecipeCartTotal}
+        liveRecipeCount={effectiveRecipeCartItems.length}
+        onUpdateEssentialQty={handleUpdateEssentialQty}
+        onAddAllEssentials={handleAddAllEssentials}
+        onClearAllEssentials={handleClearAllEssentials}
         syncMap={syncMap}
         syncSummary={syncSummary}
         loadingPreview={loadingPreview}

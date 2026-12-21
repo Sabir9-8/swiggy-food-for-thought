@@ -7,7 +7,9 @@ import {
   Flame,
   Leaf,
   Lock,
+  Minus,
   Package,
+  Plus,
   RefreshCw,
   ShieldCheck,
   ShoppingCart,
@@ -15,7 +17,7 @@ import {
   UtensilsCrossed,
   XCircle,
 } from 'lucide-react'
-import { MacroRing, StorageBadge, SyncBadge } from './IconsAndBadges.jsx'
+import { MacroRing, RecoveryBadge, RecoverySummaryRibbon, RolePill, StorageBadge, SyncBadge } from './IconsAndBadges.jsx'
 
 const DAYS_ORDER = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
 const SLOTS_ORDER = ['breakfast', 'lunch', 'dinner']
@@ -107,6 +109,11 @@ function SlotCard({ entry, loadingSlotKey, onRerollSlot }) {
         <div className="mt-1 font-display text-xs font-bold leading-snug text-ink">
           {entry.title}
         </div>
+        {(entry.recovery_status === 'food_fallback' || entry.recovery_status === 'rerolled') && (
+          <div className="mt-1.5">
+            <RecoveryBadge status={entry.recovery_status} title={entry.recovery_note || ''} />
+          </div>
+        )}
         <div className="mt-1.5 flex flex-wrap gap-1 text-[10px] font-semibold tabular-nums">
           <span className="rounded-md bg-swiggy-50 px-1.5 py-0.5 text-swiggy-700">
             {Math.round(entry.calories_kcal)} kcal
@@ -150,6 +157,12 @@ export default function RecipeMatrixDashboard({
   loadingSync,
   syncMap,
   syncSummary,
+  essentialQtyMap = {},
+  liveCartTotal,
+  liveCartCount,
+  onUpdateEssentialQty,
+  onAddAllEssentials,
+  onClearAllEssentials,
   onRerollSlot,
   onPreviewCart,
   onOpenCartDrawer,
@@ -176,6 +189,28 @@ export default function RecipeMatrixDashboard({
   const calPct = Math.round(plan.calories_pct || 0)
   const protPct = Math.round(plan.protein_pct || 0)
   const fibPct = Math.round(plan.fiber_pct || 0)
+
+  const essentialBoms = (plan.bom_items || []).filter((b) => b.is_essential)
+  const nonEssBulk = (plan.bulk_bom_items || []).filter((b) => !b.is_essential)
+  const nonEssPerish = (plan.perishable_bom_items || []).filter((b) => !b.is_essential)
+  const allEssentialsSum = essentialBoms.reduce(
+    (s, b) => s + (b.matched_sku?.unit_price_inr || b.est_weekly_cost_inr || 0),
+    0,
+  )
+  const activeEssentialSum = essentialBoms.reduce((s, b) => {
+    const q = essentialQtyMap[b.bom_id] || 0
+    return s + q * (b.matched_sku?.unit_price_inr || b.est_weekly_cost_inr || 0)
+  }, 0)
+  const allEssentialsSelected =
+    essentialBoms.length > 0 && essentialBoms.every((b) => (essentialQtyMap[b.bom_id] || 0) > 0)
+
+  const displayPreviewTotal =
+    liveCartTotal !== undefined ? liveCartTotal : cartPreview?.total_cost_inr || 0
+  const displayPreviewCount =
+    liveCartCount !== undefined ? liveCartCount : cartPreview?.items?.length || 0
+  const previewBudget = cartPreview?.budget_inr || (horizon === 'monthly' ? plan.monthly_budget_inr : plan.weekly_budget_inr)
+  const previewWithin =
+    previewBudget > 0 && displayPreviewTotal >= previewBudget * 0.9 - 0.01 && displayPreviewTotal <= previewBudget * 1.1 + 0.01
 
   async function handleOpenPreview() {
     setSubTab('preview')
@@ -224,8 +259,22 @@ export default function RecipeMatrixDashboard({
                   <strong className="text-base font-extrabold text-ink">
                     ₹{Math.round(plan.weekly_recipe_cost_inr).toLocaleString('en-IN')}
                   </strong>
-                  /wk recipes
+                  /wk meal value
                 </span>
+                {plan.weekly_bom_cost_inr > 0 && Math.abs(plan.weekly_bom_cost_inr - plan.weekly_recipe_cost_inr) > 50 && (
+                  <>
+                    <span>•</span>
+                    <span
+                      className={
+                        plan.weekly_bom_cost_inr > plan.weekly_budget_inr * 1.1
+                          ? 'font-bold text-rose-700'
+                          : 'font-semibold text-ink'
+                      }
+                    >
+                      ₹{Math.round(plan.weekly_bom_cost_inr).toLocaleString('en-IN')} retail packs
+                    </span>
+                  </>
+                )}
                 <span>•</span>
                 <span>
                   <strong className="text-ink">{Math.round(plan.total_weekly_protein_g)}g</strong>/{Math.round(plan.target_weekly_protein_g)}g P
@@ -290,6 +339,8 @@ export default function RecipeMatrixDashboard({
       </section>
 
       {/* Sub-navigation Tabs */}
+      <RecoverySummaryRibbon summary={plan.recovery_summary} />
+
       <div className="no-scrollbar flex gap-2 overflow-x-auto pb-0.5">
         {[
           { id: 'matrix', label: '7×3 Meal Matrix' },
@@ -374,10 +425,98 @@ export default function RecipeMatrixDashboard({
 
       {/* TAB 2: UNIFIED REVERSE-BOM (Bulk vs Perishable — side-by-side full width on desktop!) */}
       {subTab === 'bom' && (
-        <div className="grid gap-4 xl:grid-cols-2">
+        <div className="space-y-4">
+          {essentialBoms.length > 0 && (
+            <section className="overflow-hidden rounded-3xl bg-white shadow-card ring-1 ring-amber-200/80">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-100 bg-amber-50/70 px-4 py-3">
+                <div>
+                  <h3 className="font-display text-sm font-extrabold text-amber-900">
+                    Pantry Essentials — Have at home?
+                  </h3>
+                  <p className="text-[11px] text-amber-800/80">
+                    Default <strong>₹0</strong> (not counted in weekly food budget). Tap <strong>+</strong> only for basics you&apos;re out of.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={allEssentialsSelected ? onClearAllEssentials : onAddAllEssentials}
+                  className="rounded-xl bg-amber-600 px-3 py-1.5 text-[11px] font-bold text-white hover:bg-amber-700"
+                >
+                  {allEssentialsSelected
+                    ? 'Mark all in pantry'
+                    : `Add all (+₹${Math.round(allEssentialsSum)})`}
+                </button>
+              </div>
+              <div className="divide-y divide-line">
+                {essentialBoms.map((bom) => {
+                  const qty = essentialQtyMap[bom.bom_id] || 0
+                  const unitPrice = bom.matched_sku?.unit_price_inr || bom.est_weekly_cost_inr || 0
+                  return (
+                    <div
+                      key={bom.bom_id}
+                      className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-display text-sm font-bold text-ink">
+                            {bom.canonical_name}
+                          </span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ring-1 ${
+                              qty > 0
+                                ? 'bg-instamart-50 text-instamart-700 ring-instamart-100'
+                                : 'bg-stone-100 text-stone-600 ring-stone-200'
+                            }`}
+                          >
+                            {qty > 0 ? `Added · ₹${Math.round(qty * unitPrice)}` : 'In pantry · ₹0'}
+                          </span>
+                          <RecoveryBadge status={bom.recovery_status} title={bom.recovery_note || ''} />
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-muted">
+                          {bom.matched_sku ? `${bom.matched_sku.name} (${bom.matched_sku.pack_size_text})` : 'Pack price est.'} · ₹{Math.round(unitPrice)} each
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <div className="inline-flex items-center rounded-xl bg-canvas p-0.5 ring-1 ring-line">
+                          <button
+                            type="button"
+                            onClick={() => onUpdateEssentialQty?.(bom.bom_id, -1)}
+                            disabled={qty === 0}
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-ink hover:bg-white disabled:opacity-35"
+                            aria-label={`Decrease ${bom.canonical_name}`}
+                          >
+                            <Minus className="h-3.5 w-3.5" />
+                          </button>
+                          <span className="min-w-[24px] text-center font-display text-xs font-extrabold text-ink tabular-nums">
+                            {qty}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => onUpdateEssentialQty?.(bom.bom_id, 1)}
+                            disabled={!bom.matched_sku?.in_stock}
+                            className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-swiggy-500 text-white hover:bg-swiggy-600 disabled:opacity-35"
+                            aria-label={`Increase ${bom.canonical_name}`}
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+              {activeEssentialSum > 0 && (
+                <div className="border-t border-amber-100 bg-amber-50/40 px-4 py-2 text-right text-[11px] font-bold text-amber-900 tabular-nums">
+                  Pantry add-ons added to cart: +₹{Math.round(activeEssentialSum)}
+                </div>
+              )}
+            </section>
+          )}
+
+          <div className="grid gap-4 xl:grid-cols-2">
           {[
-            { title: 'Monthly / Week 1 Bulk Pantry', items: plan.bulk_bom_items || [], badge: 'Order Once' },
-            { title: 'Weekly Fresh & Perishables', items: plan.perishable_bom_items || [], badge: 'Fresh Refill' },
+            { title: 'Monthly / Week 1 Bulk Pantry', items: nonEssBulk, badge: 'Order Once' },
+            { title: 'Weekly Fresh & Perishables', items: nonEssPerish, badge: 'Fresh Refill' },
           ].map((section) => (
             <section
               key={section.title}
@@ -400,19 +539,27 @@ export default function RecipeMatrixDashboard({
                         <span className="font-display text-sm font-bold text-ink">
                           {bom.canonical_name}
                         </span>
+                        <RolePill role={bom.role} />
                         <StorageBadge kind={bom.storage_kind} />
                         {bom.is_essential && (
                           <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-800 ring-1 ring-amber-200">
                             <Lock className="h-2.5 w-2.5" /> Essential
                           </span>
                         )}
-                        <StockBadge status={bom.stock_status} />
+                        {bom.recovery_status === 'dropped' ? (
+                          <RecoveryBadge status="dropped" title={bom.recovery_note || ''} />
+                        ) : bom.matched_sku && bom.stock_status !== 'unmatched' && bom.stock_status !== 'out_of_stock' ? (
+                          <RecoveryBadge status={bom.recovery_status} title={bom.recovery_note || ''} />
+                        ) : (
+                          <StockBadge status={bom.stock_status || 'unmatched'} />
+                        )}
                       </div>
                       <p className="mt-0.5 text-xs text-muted">
                         Need <strong>{Math.round(bom.required_grams)}g</strong>
                         {bom.required_units > 0 ? ` (${Math.round(bom.required_units)} units)` : ''} · Used in{' '}
                         {bom.recipe_refs.slice(0, 2).join(', ')}
                         {bom.recipe_refs.length > 2 ? ` +${bom.recipe_refs.length - 2} more` : ''}
+                        {bom.recovery_note ? ` · ${bom.recovery_note}` : ''}
                       </p>
                     </div>
                     <div className="text-left sm:text-right tabular-nums">
@@ -431,6 +578,7 @@ export default function RecipeMatrixDashboard({
               </div>
             </section>
           ))}
+          </div>
         </div>
       )}
 
@@ -467,32 +615,77 @@ export default function RecipeMatrixDashboard({
           </div>
 
           {cartPreview && (
-            <div className="grid grid-cols-2 gap-2 border-b border-line px-4 py-3 text-xs sm:grid-cols-4 tabular-nums">
-              <div>
-                <div className="text-[10px] font-bold uppercase text-muted">In Stock</div>
-                <div className="font-display text-base font-extrabold text-instamart-700">
-                  {cartPreview.in_stock_count}
+            <>
+              <div className="grid grid-cols-2 gap-2 border-b border-line px-4 py-3 text-xs sm:grid-cols-4 tabular-nums">
+                <div>
+                  <div className="text-[10px] font-bold uppercase text-muted">In Stock</div>
+                  <div className="font-display text-base font-extrabold text-instamart-700">
+                    {cartPreview.in_stock_count}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] font-bold uppercase text-muted">Substituted</div>
+                  <div className="font-display text-base font-extrabold text-amber-700">
+                    {cartPreview.substituted_count}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] font-bold uppercase text-muted">OOS / Unmatched</div>
+                  <div className="font-display text-base font-extrabold text-rose-700">
+                    {cartPreview.out_of_stock_count + cartPreview.unmatched_count}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] font-bold uppercase text-muted">
+                    Cart Total ({cartPreview.horizon})
+                  </div>
+                  <div
+                    className={`font-display text-base font-extrabold ${
+                      previewBudget > 0 && displayPreviewTotal > previewBudget * 1.1
+                        ? 'text-rose-700'
+                        : 'text-ink'
+                    }`}
+                  >
+                    ₹{Math.round(displayPreviewTotal).toLocaleString('en-IN')}
+                  </div>
+                  {previewBudget > 0 && (
+                    <div
+                      className={`text-[10px] font-bold ${
+                        displayPreviewTotal > previewBudget * 1.1
+                          ? 'text-rose-600'
+                          : previewWithin
+                            ? 'text-instamart-700'
+                            : 'text-amber-700'
+                      }`}
+                    >
+                      vs ₹{Math.round(previewBudget).toLocaleString('en-IN')} budget (
+                      {displayPreviewTotal > previewBudget * 1.1
+                        ? `+${Math.round((displayPreviewTotal / previewBudget - 1) * 100)}% over`
+                        : previewWithin
+                          ? 'within ±10%'
+                          : `${Math.round((displayPreviewTotal / previewBudget - 1) * 100)}%`}
+                      )
+                    </div>
+                  )}
                 </div>
               </div>
-              <div>
-                <div className="text-[10px] font-bold uppercase text-muted">Substituted</div>
-                <div className="font-display text-base font-extrabold text-amber-700">
-                  {cartPreview.substituted_count}
+              {previewBudget > 0 && displayPreviewTotal > previewBudget * 1.1 && (
+                <div className="flex items-start gap-2 border-b border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600" />
+                  <span>
+                    <strong>Full retail pack total exceeds {cartPreview.horizon} budget.</strong>{' '}
+                    Swiggy sells whole packs (not fractional grams), so{' '}
+                    <strong>{displayPreviewCount} SKUs</strong> add up to{' '}
+                    <strong>₹{Math.round(displayPreviewTotal).toLocaleString('en-IN')}</strong>{' '}
+                    vs <strong>₹{Math.round(previewBudget).toLocaleString('en-IN')}</strong>.
+                    {cartPreview.horizon === 'monthly'
+                      ? ' Switch to Weekly Pack List to order week-by-week, or raise your budget.'
+                      : ' Try fewer unique recipes, enable PG meals, or raise your weekly budget.'}
+                  </span>
                 </div>
-              </div>
-              <div>
-                <div className="text-[10px] font-bold uppercase text-muted">OOS / Unmatched</div>
-                <div className="font-display text-base font-extrabold text-rose-700">
-                  {cartPreview.out_of_stock_count + cartPreview.unmatched_count}
-                </div>
-              </div>
-              <div>
-                <div className="text-[10px] font-bold uppercase text-muted">Cart Total</div>
-                <div className="font-display text-base font-extrabold text-ink">
-                  ₹{Math.round(cartPreview.total_cost_inr).toLocaleString('en-IN')}
-                </div>
-              </div>
-            </div>
+              )}
+              <RecoverySummaryRibbon summary={cartPreview.recovery_summary} compact />
+            </>
           )}
 
           {syncSummary && (
@@ -509,10 +702,16 @@ export default function RecipeMatrixDashboard({
           <div className="divide-y divide-line">
             {(cartPreview?.mappings || []).map((m) => {
               const sku = m.sku
+              const essQty = m.is_essential ? essentialQtyMap[m.bom_id] || 0 : null
+              const rowPrice = m.is_essential
+                ? (essQty || 0) * (sku?.unit_price_inr || 0)
+                : sku?.total_price_inr || 0
               return (
                 <div
                   key={m.bom_id}
-                  className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+                  className={`flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between ${
+                    m.is_essential && essQty === 0 ? 'bg-canvas/40' : ''
+                  }`}
                 >
                   <div className="flex min-w-0 flex-1 items-start gap-3">
                     <div className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-2xl bg-canvas ring-1 ring-line">
@@ -535,24 +734,71 @@ export default function RecipeMatrixDashboard({
                             {sku.rating}
                           </span>
                         )}
-                        <StockBadge status={m.stock_status} />
-                        {sku && <SyncBadge result={syncMap[sku.item_id]} />}
+                        <RolePill role={m.role} />
+                        {m.is_essential && (
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ring-1 ${
+                              essQty > 0
+                                ? 'bg-instamart-50 text-instamart-700 ring-instamart-100'
+                                : 'bg-stone-100 text-stone-600 ring-stone-200'
+                            }`}
+                          >
+                            {essQty > 0 ? 'Added to budget' : 'In pantry · ₹0'}
+                          </span>
+                        )}
+                        {m.recovery_status === 'dropped' ? (
+                          <RecoveryBadge status="dropped" title={m.swap_suggestion || ''} />
+                        ) : sku && m.stock_status !== 'unmatched' && m.stock_status !== 'out_of_stock' ? (
+                          <RecoveryBadge status={m.recovery_status} title={m.swap_suggestion || ''} />
+                        ) : (
+                          <StockBadge status={m.stock_status || 'unmatched'} />
+                        )}
+                        {sku && (!m.is_essential || essQty > 0) && <SyncBadge result={syncMap[sku.item_id]} />}
                       </div>
                       <p className="text-[11px] text-muted">
                         Recipes: {m.recipe_refs.slice(0, 3).join(', ')}
                         {m.recipe_refs.length > 3 ? ` +${m.recipe_refs.length - 3}` : ''}
+                        {m.original_ingredient && m.original_ingredient !== m.ingredient_name
+                          ? ` · Replaced '${m.original_ingredient}'`
+                          : ''}
                         {m.swap_suggestion ? ` · ${m.swap_suggestion}` : ''}
                       </p>
                     </div>
                   </div>
                   {sku && (
-                    <div className="text-left sm:text-right tabular-nums">
+                    <div className="flex items-center gap-3 sm:flex-col sm:items-end sm:gap-1 tabular-nums">
                       <div className="font-display text-sm font-extrabold text-ink">
-                        ₹{Math.round(sku.total_price_inr).toLocaleString('en-IN')}
+                        ₹{Math.round(rowPrice).toLocaleString('en-IN')}
                       </div>
-                      <div className="text-[11px] text-muted">
-                        {sku.pack_size_text} × {sku.quantity}
-                      </div>
+                      {m.is_essential ? (
+                        <div className="inline-flex items-center rounded-xl bg-canvas p-0.5 ring-1 ring-line">
+                          <button
+                            type="button"
+                            onClick={() => onUpdateEssentialQty?.(m.bom_id, -1)}
+                            disabled={essQty === 0}
+                            className="inline-flex h-6 w-6 items-center justify-center rounded-lg text-ink hover:bg-white disabled:opacity-35"
+                            aria-label={`Remove ${m.ingredient_name}`}
+                          >
+                            <Minus className="h-3 w-3" />
+                          </button>
+                          <span className="min-w-[20px] text-center font-display text-[11px] font-extrabold text-ink">
+                            {essQty}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => onUpdateEssentialQty?.(m.bom_id, 1)}
+                            disabled={!sku.in_stock}
+                            className="inline-flex h-6 w-6 items-center justify-center rounded-lg bg-swiggy-500 text-white hover:bg-swiggy-600 disabled:opacity-35"
+                            aria-label={`Add ${m.ingredient_name}`}
+                          >
+                            <Plus className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="text-[11px] text-muted">
+                          {sku.pack_size_text} × {sku.quantity}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

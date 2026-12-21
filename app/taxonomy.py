@@ -217,3 +217,74 @@ def text_matches_allergen(text: str, allergen: str) -> bool:
         return bool(pat.search(text))
     # Fallback word-boundary check for custom allergen terms
     return bool(re.search(rf"\b{re.escape(key)}\b", text, re.IGNORECASE))
+
+
+# Word-boundary-safe Indian <-> English ingredient alias groups (never substring-matched!)
+INGREDIENT_ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
+    "spinach": ("spinach", "palak", "palong", "baby spinach", "palong shaak"),
+    "curd": ("curd", "dahi", "yogurt", "yoghurt", "greek yogurt"),
+    "tomato": ("tomato", "tomatoes", "tamatar"),
+    "salt": ("salt", "namak", "iodized salt", "iodised salt", "sendha namak"),
+    "turmeric": ("turmeric", "haldi", "turmeric powder", "basic masala", "masala", "spice", "spices"),
+    "oil": ("cooking oil", "sunflower oil", "mustard oil", "soybean oil", "soyabean oil", "olive oil", "groundnut oil", "rice bran oil", "kachi ghani"),
+    "butter": ("butter", "salted butter", "amul butter", "table butter"),
+    "egg": ("eggs", "egg", "anda", "ovo farm", "hen fruit", "white eggs", "brown eggs"),
+    "banana": ("banana", "bananas", "kela", "robusta banana"),
+    "apple": ("apple", "apples", "seb", "shimla apple"),
+    "paneer": ("paneer", "panner", "cottage cheese", "high protein paneer", "malai paneer"),
+    "tofu": ("tofu", "soy paneer", "firm tofu"),
+    "soya": ("soya", "soya chunks", "soy chunks", "nutrela"),
+    "moong_dal": ("moong dal", "yellow moong dal", "green gram", "split moong"),
+    "toor_dal": ("toor dal", "arhar dal", "pigeon pea"),
+    "roasted_chana": ("roasted chana", "bhuna chana", "split roasted gram"),
+    "atta": ("atta", "whole wheat flour", "wheat flour", "gehu atta"),
+    "rice": ("basmati rice", "rice", "sona masoori", "white rice"),
+    "oats": ("oats", "rolled oats", "quaker oats"),
+    "poha": ("poha", "flattened rice", "avalakki", "thick poha"),
+    "ragi": ("ragi", "ragi flour", "finger millet", "nachni"),
+    "besan": ("besan", "gram flour", "chickpea flour"),
+    "bread": ("whole wheat bread", "brown bread", "atta bread", "bread"),
+    "mixed_vegetables": ("mixed vegetables", "mixed veggies", "seasonal vegetables", "sabzi pack", "frozen mixed vegetables"),
+    "fish": ("fish", "rohu", "rohu fish", "catla", "salmon", "fresh fish"),
+    "chicken": ("chicken", "chicken breast", "chicken curry cut", "boneless chicken", "skinless chicken"),
+    "milk": ("milk", "toned milk", "double toned milk", "taaza"),
+    "soy_milk": ("soy milk", "soya milk", "sofit"),
+    "sprouts": ("sprouts", "moong sprouts", "green moong sprouts"),
+    "peanut_butter": ("peanut butter", "natural peanut butter", "unsweetened peanut butter"),
+    "almonds": ("almonds", "badam", "california almonds"),
+    "makhana": ("makhana", "fox nuts", "lotus seeds"),
+}
+
+_COMPILED_ALIAS_PATTERNS: dict[str, re.Pattern[str]] = {
+    canon: re.compile(
+        r"\b(?:" + "|".join(re.escape(a) for a in sorted(aliases, key=len, reverse=True)) + r")\b",
+        re.IGNORECASE,
+    )
+    for canon, aliases in INGREDIENT_ALIAS_GROUPS.items()
+}
+
+
+def matching_alias_groups(text: str) -> set[str]:
+    """Return canonical alias group keys matching `text` via strict word boundaries.
+
+    Guarantees `"Mixed Veggies Pack"` maps to `{"mixed_vegetables"}` and NEVER `"egg"`.
+    """
+    if not text:
+        return set()
+    # Strip "no palm oil" / "oil free" claims so snacks don't match "oil"
+    cleaned = OIL_FREE_CLAIM_REGEX.sub(" ", text)
+    hits: set[str] = set()
+    for canon, pattern in _COMPILED_ALIAS_PATTERNS.items():
+        if pattern.search(cleaned):
+            hits.add(canon)
+    return hits
+
+
+def matches_same_alias_group(name_a: str, name_b: str) -> bool:
+    """True when both strings refer to the same canonical ingredient via word boundaries."""
+    groups_a = matching_alias_groups(name_a)
+    if not groups_a:
+        return False
+    groups_b = matching_alias_groups(name_b)
+    return bool(groups_a & groups_b)
+
