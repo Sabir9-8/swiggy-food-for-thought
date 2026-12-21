@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -52,6 +53,7 @@ from app.profile_store import (
     sign_session_token,
     verify_session_token,
 )
+from app.telemetry import compute_planner_metrics, record_recovery_events
 from app.recipe_planner import (
     build_cart_preview,
     build_recipe_plan,
@@ -558,15 +560,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # Step 4: Optionally curate live SKUs with Gemini AI (SQLite cached)
             ai_sku_used = False
             if not cfg.use_mock_mcp and cfg.gemini_api_key and catalog:
-                catalog, ai_sku_used = await curate_catalog_with_gemini(catalog, settings=cfg)
+                catalog, ai_sku_used = await curate_catalog_with_gemini(
+                    catalog,
+                    settings=cfg,
+                    min_uncached_skus=cfg.gemini_curator_min_uncached,
+                )
             # Step 5: Resolve real SKUs & 3-tier macros onto the Reverse-BOM
-            return resolve_recipe_plan_skus(
+            t_resolve = time.perf_counter()
+            resolved_plan = resolve_recipe_plan_skus(
                 draft,
                 catalog=catalog,
                 settings=cfg,
                 queries_used=queries_used,
                 ai_curated=(ai_rec_used or ai_sku_used),
             )
+            resolve_ms = (time.perf_counter() - t_resolve) * 1000.0
+            if resolved_plan.recovery_events:
+                record_recovery_events(
+                    cfg.nutrition_db_path,
+                    resolved_plan.recovery_events,
+                    latency_ms=resolve_ms,
+                    jsonl_path=cfg.telemetry_jsonl_path,
+                )
+            return resolved_plan
         except MCPAuthRequiredError as exc:
             return JSONResponse(
                 status_code=401,
@@ -645,6 +661,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             address_id=payload.address_id or payload.addressId,
             essential_quantities=payload.essential_quantities,
         )
+
+    @application.get("/metrics/planner")
+    async def planner_metrics(window_hours: float = Query(default=24.0, ge=0.1, le=720.0)):
+        """Aggregate-only planner telemetry metrics (zero PII, tokens, or raw reasons)."""
+        return compute_planner_metrics(cfg.nutrition_db_path, window_hours=window_hours)
 
     @application.post("/cart/sync", response_model=CartSyncResponse)
     async def sync_cart(payload: CartSyncRequest):

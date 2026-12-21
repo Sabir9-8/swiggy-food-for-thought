@@ -34,6 +34,7 @@ from app.bom_recovery import (
     is_anchor_protein_ingredient,
     summarize_recovery,
 )
+from app.carryover import CarryoverEntry, apply_carryover_to_bom
 from app.config import Settings
 from app.mcp_client import _has_cooking_capability
 from app.models import (
@@ -62,6 +63,7 @@ from app.taxonomy import (
     JAIN_FORBIDDEN_REGEX,
     MEAT_REGEX,
     NON_FOOD_REGEX,
+    get_human_caps,
     has_egg_reference,
     matches_same_alias_group,
     matching_alias_groups,
@@ -227,10 +229,13 @@ def _check_ingredient_caps(
     tight_budget: bool = False,
 ) -> bool:
     """Enforce realistic human weekly caps across aggregated recipe ingredients."""
-    egg_cap = 24.0 if tight_budget else 18.0
-    soya_cap = 350.0 if tight_budget else 250.0
-    dal_cap = 650.0 if tight_budget else 520.0
-    paneer_cap = 800.0 if tight_budget else 650.0
+    caps = get_human_caps(horizon_days=7, tight_budget=tight_budget)
+    egg_cap = caps.eggs_units
+    soya_cap = caps.soya_grams
+    dal_cap = caps.dal_grams
+    paneer_cap = caps.paneer_tofu_grams
+    meat_fish_cap = caps.meat_fish_grams
+    bread_cap = caps.bread_units
     for ing in recipe.ingredients:
         key = ing.canonical_name.lower()
         if ing.is_essential:
@@ -245,10 +250,10 @@ def _check_ingredient_caps(
             if ing_totals_g[key] + ing.qty_grams > dal_cap:
                 return False
         if "bread" in key:
-            if ing_totals_units[key] + ing.unit_count > 16.0:
+            if ing_totals_units[key] + ing.unit_count > bread_cap:
                 return False
         if any(t in key for t in ("chicken", "fish", "rohu")) and ing.storage_kind != "food_topup":
-            if ing_totals_g[key] + ing.qty_grams > 1000.0:
+            if ing_totals_g[key] + ing.qty_grams > meat_fish_cap:
                 return False
         if "paneer" in key or "tofu" in key:
             if ing_totals_g[key] + ing.qty_grams > paneer_cap:
@@ -675,12 +680,16 @@ def _match_sku_for_bom(
 def _rebuild_carts_from_boms(
     bom_items: list[BOMItem],
     essential_quantities: dict[str, int] | None = None,
+    carryover_map: dict[str, CarryoverEntry] | dict[str, dict] | None = None,
 ) -> tuple[list[PlanItem], list[PlanItem]]:
     """Build merged weekly & monthly cart item lists containing ONLY in-stock recoverable SKUs.
 
     Cooking essentials (`bom.is_essential`) stay listed in `bom_items` with matched SKUs,
     but default to qty=0 ("already in pantry") so they don't eat into the weekly food budget
     until the student explicitly increments them via `essential_quantities`.
+
+    When `carryover_map` is provided, computes `net_needed_qty = max(0, bom_qty - carryover_qty)`
+    BEFORE sizing packs, separating `cash_outflow_inr` from `amortized_cost_inr`.
     """
     ess_qty_map = essential_quantities or {}
     weekly_cart_map: dict[str, PlanItem] = {}
@@ -690,12 +699,17 @@ def _rebuild_carts_from_boms(
         sku = bom.matched_sku
         if sku is None or not sku.in_stock or bom.recovery_status == "dropped":
             continue
+        net_g, net_u, src_week = apply_carryover_to_bom(bom, carryover_map)
+        pack_g = max(sku.pack_grams or bom.pack_grams, 1.0)
+        amort_wk = round((bom.required_grams / pack_g) * sku.unit_price_inr, 2) if bom.required_grams > 0 else sku.unit_price_inr
         if bom.is_essential:
             requested_qty = int(ess_qty_map.get(bom.bom_id, 0) or 0)
             bom.weekly_packs = 1
             bom.est_weekly_cost_inr = sku.unit_price_inr
             bom.monthly_packs = 1
             bom.est_monthly_cost_inr = sku.unit_price_inr
+            bom.amortized_cost_inr = amort_wk
+            bom.cash_outflow_inr = round(sku.unit_price_inr * requested_qty, 2) if requested_qty > 0 else 0.0
             if requested_qty <= 0:
                 continue
             wk_item = sku.model_copy(
@@ -704,22 +718,61 @@ def _rebuild_carts_from_boms(
                     "total_price_inr": round(sku.unit_price_inr * requested_qty, 2),
                     "total_protein_g": round(sku.protein_g_per_unit * requested_qty, 1),
                     "total_calories_kcal": round(sku.calories_kcal_per_unit * requested_qty, 1),
+                    "cash_outflow_inr": round(sku.unit_price_inr * requested_qty, 2),
+                    "amortized_cost_inr": amort_wk,
+                    "carryover_from_week": src_week,
+                    "carryover_qty_grams": bom.carryover_qty_grams,
+                    "carryover_qty_units": bom.carryover_qty_units,
                 }
             )
             weekly_cart_map[sku.item_id] = wk_item
             monthly_cart_map[sku.item_id] = wk_item
             continue
         if bom.storage_kind == "food_topup" or sku.source == "food":
+            wk_qty = sku.quantity
             mo_qty = sku.quantity * 4
         else:
-            mo_qty = max(
-                sku.quantity,
-                min(6, math.ceil((bom.required_grams * 4.0) / max(sku.pack_grams or bom.pack_grams, 1.0))),
-            )
-        bom.weekly_packs = sku.quantity
-        bom.est_weekly_cost_inr = sku.total_price_inr
+            if carryover_map is not None:
+                if bom.required_units > 0 and net_u <= 0:
+                    wk_qty = 0
+                elif bom.required_grams > 0 and net_g <= 0:
+                    wk_qty = 0
+                else:
+                    wk_qty = max(1, math.ceil(net_g / pack_g)) if net_g > 0 else sku.quantity
+                monthly_net_g = max(0.0, (bom.required_grams * 4.0) - bom.carryover_qty_grams)
+                mo_qty = (
+                    0
+                    if (bom.required_grams > 0 and monthly_net_g <= 0)
+                    else max(wk_qty, min(6, math.ceil(monthly_net_g / pack_g)))
+                )
+            else:
+                wk_qty = sku.quantity
+                mo_qty = max(
+                    sku.quantity,
+                    min(6, math.ceil((bom.required_grams * 4.0) / pack_g)),
+                )
+        bom.weekly_packs = wk_qty
+        bom.est_weekly_cost_inr = round(sku.unit_price_inr * wk_qty, 2)
         bom.monthly_packs = mo_qty
         bom.est_monthly_cost_inr = round(sku.unit_price_inr * mo_qty, 2)
+        bom.cash_outflow_inr = bom.est_weekly_cost_inr
+        bom.amortized_cost_inr = amort_wk
+        if wk_qty <= 0:
+            continue
+        if wk_qty != sku.quantity or carryover_map is not None:
+            sku = sku.model_copy(
+                update={
+                    "quantity": wk_qty,
+                    "total_price_inr": bom.est_weekly_cost_inr,
+                    "total_protein_g": round(sku.protein_g_per_unit * wk_qty, 1),
+                    "total_calories_kcal": round(sku.calories_kcal_per_unit * wk_qty, 1),
+                    "cash_outflow_inr": bom.cash_outflow_inr,
+                    "amortized_cost_inr": amort_wk,
+                    "carryover_from_week": src_week,
+                    "carryover_qty_grams": bom.carryover_qty_grams,
+                    "carryover_qty_units": bom.carryover_qty_units,
+                }
+            )
 
         if sku.item_id in weekly_cart_map:
             prev = weekly_cart_map[sku.item_id]
@@ -735,27 +788,28 @@ def _rebuild_carts_from_boms(
         else:
             weekly_cart_map[sku.item_id] = sku
 
-        mo_item = sku.model_copy(
-            update={
-                "quantity": mo_qty,
-                "total_price_inr": round(sku.unit_price_inr * mo_qty, 2),
-                "total_protein_g": round(sku.protein_g_per_unit * mo_qty, 1),
-                "total_calories_kcal": round(sku.calories_kcal_per_unit * mo_qty, 1),
-            }
-        )
-        if sku.item_id in monthly_cart_map:
-            prev_m = monthly_cart_map[sku.item_id]
-            merged_m = prev_m.quantity + mo_qty
-            monthly_cart_map[sku.item_id] = prev_m.model_copy(
+        if mo_qty > 0:
+            mo_item = sku.model_copy(
                 update={
-                    "quantity": merged_m,
-                    "total_price_inr": round(prev_m.unit_price_inr * merged_m, 2),
-                    "total_protein_g": round(prev_m.protein_g_per_unit * merged_m, 1),
-                    "total_calories_kcal": round(prev_m.calories_kcal_per_unit * merged_m, 1),
+                    "quantity": mo_qty,
+                    "total_price_inr": round(sku.unit_price_inr * mo_qty, 2),
+                    "total_protein_g": round(sku.protein_g_per_unit * mo_qty, 1),
+                    "total_calories_kcal": round(sku.calories_kcal_per_unit * mo_qty, 1),
                 }
             )
-        else:
-            monthly_cart_map[sku.item_id] = mo_item
+            if sku.item_id in monthly_cart_map:
+                prev_m = monthly_cart_map[sku.item_id]
+                merged_m = prev_m.quantity + mo_qty
+                monthly_cart_map[sku.item_id] = prev_m.model_copy(
+                    update={
+                        "quantity": merged_m,
+                        "total_price_inr": round(prev_m.unit_price_inr * merged_m, 2),
+                        "total_protein_g": round(prev_m.protein_g_per_unit * merged_m, 1),
+                        "total_calories_kcal": round(prev_m.calories_kcal_per_unit * merged_m, 1),
+                    }
+                )
+            else:
+                monthly_cart_map[sku.item_id] = mo_item
 
     return list(weekly_cart_map.values()), list(monthly_cart_map.values())
 

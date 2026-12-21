@@ -210,6 +210,16 @@ class PlanItem(BaseModel):
     total_calories_kcal: float = 0.0
     nutrition_source: str = "reference_db"
     reason: str = ""
+    estimate_variance_pct: Optional[float] = None
+    portion_confidence: Optional[Literal["high", "medium", "low"]] = None
+    effective_cost_inr: Optional[float] = None
+
+    # Optional carryover & cash-vs-amortized cost metadata (backwards-compatible)
+    cash_outflow_inr: Optional[float] = None
+    amortized_cost_inr: Optional[float] = None
+    carryover_from_week: Optional[int] = None
+    carryover_qty_grams: float = 0.0
+    carryover_qty_units: float = 0.0
 
     # Real live Swiggy MCP metadata (optional)
     spin_id: Optional[str] = None
@@ -243,6 +253,9 @@ class WeeklyOrderSlice(BaseModel):
     consumed_protein_g: float = 0.0
     consumed_calories_kcal: float = 0.0
     weekly_protein_pct: float = 0.0
+    cash_outflow_inr: Optional[float] = None
+    amortized_cost_inr: Optional[float] = None
+    carryover_from_weeks: list[int] = Field(default_factory=list)
 
 
 class BMIInfo(BaseModel):
@@ -425,10 +438,19 @@ class BOMItem(BaseModel):
     slot_count: int = 0
     matched_sku: Optional[PlanItem] = None
     nutrition_source: str = "reference_db"
+    estimate_variance_pct: Optional[float] = None
+    portion_confidence: Optional[Literal["high", "medium", "low"]] = None
     stock_status: SKUStockStatus = "in_stock"
     swap_suggestion: Optional[str] = None
     est_weekly_cost_inr: float = 0.0
     est_monthly_cost_inr: float = 0.0
+    carryover_qty_grams: float = 0.0
+    carryover_qty_units: float = 0.0
+    carryover_from_week: Optional[int] = None
+    net_needed_grams: Optional[float] = None
+    net_needed_units: Optional[float] = None
+    cash_outflow_inr: Optional[float] = None
+    amortized_cost_inr: Optional[float] = None
 
     @field_validator("protein_bucket", mode="before")
     @classmethod

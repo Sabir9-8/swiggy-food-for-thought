@@ -288,3 +288,42 @@ def matches_same_alias_group(name_a: str, name_b: str) -> bool:
     groups_b = matching_alias_groups(name_b)
     return bool(groups_a & groups_b)
 
+
+# --- Shared Human Weekly/Monthly Consumption Caps (single source of truth) ---
+
+from dataclasses import dataclass as _dataclass  # noqa: E402
+
+
+@_dataclass(frozen=True, slots=True)
+class HumanCaps:
+    """Safe human consumption limits shared by optimizer.py and recipe_planner.py."""
+
+    eggs_units: float
+    soya_grams: float
+    soya_packs: int
+    meat_fish_grams: float
+    dal_grams: float
+    dal_packs: int
+    paneer_tofu_grams: float
+    bread_units: float
+
+
+def get_human_caps(*, horizon_days: int, tight_budget: bool = False) -> HumanCaps:
+    """Return horizon-scaled human consumption caps (horizon_days is required keyword-only)."""
+    weeks = 4.0 if horizon_days >= 28 else max(1.0, float(horizon_days) / 7.0)
+    is_monthly = horizon_days >= 28
+    weekly_eggs = 24.0 if tight_budget else 18.0
+    weekly_soya_g = 350.0 if tight_budget else 250.0
+    weekly_dal_g = 650.0 if tight_budget else 520.0
+    weekly_paneer_g = 800.0 if tight_budget else 650.0
+    return HumanCaps(
+        eggs_units=weekly_eggs * weeks,
+        soya_grams=weekly_soya_g * weeks,
+        soya_packs=4 if is_monthly else 1,
+        meat_fish_grams=1000.0 * weeks,
+        dal_grams=(1500.0 if is_monthly and not tight_budget else weekly_dal_g * weeks),
+        dal_packs=3 if is_monthly else 1,
+        paneer_tofu_grams=weekly_paneer_g * weeks,
+        bread_units=16.0 * weeks,
+    )
+

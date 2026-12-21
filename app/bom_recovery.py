@@ -24,7 +24,7 @@ an item missing:
 from __future__ import annotations
 
 import re
-from typing import Iterable
+from typing import Any, Iterable, Literal
 
 from app.models import (
     BOMItem,
@@ -307,24 +307,124 @@ def find_same_role_substitute(
     return matches[0][2]
 
 
+_HIGH_CONF_PORTION_RE = re.compile(
+    r"\b\d+\s*(?:g|gm|gms|gram|grams|kg|ml|l|pcs?|pieces?|eggs?|rotis?|chapatis?|parathas?|idlis?)\b",
+    re.IGNORECASE,
+)
+_MED_CONF_PORTION_RE = re.compile(
+    r"\b(?:bowl|plate|thali|combo|meal|box|platter|half|full|regular|large)\b",
+    re.IGNORECASE,
+)
+_VARIANCE_BY_CONFIDENCE: dict[str, float] = {
+    "high": 0.15,
+    "medium": 0.22,
+    "low": 0.30,
+}
+
+
+def infer_portion_confidence(name: str, pack_size_text: str = "") -> Literal["high", "medium", "low"]:
+    """Infer restaurant portion-size confidence from dish title & pack size text."""
+    text = f"{name or ''} {pack_size_text or ''}".strip()
+    if _HIGH_CONF_PORTION_RE.search(text):
+        return "high"
+    if _MED_CONF_PORTION_RE.search(text):
+        return "medium"
+    return "low"
+
+
+def estimate_variance_pct(confidence: Literal["high", "medium", "low"]) -> float:
+    """Return fractional macro uncertainty band for restaurant estimates."""
+    return _VARIANCE_BY_CONFIDENCE.get(confidence, 0.30)
+
+
+def macro_range(value: float, variance_pct: float) -> tuple[float, float]:
+    """Return conservative (low, high) macro range for an estimated restaurant value."""
+    v = max(0.0, float(value))
+    pct = max(0.0, min(0.60, float(variance_pct)))
+    return round(v * (1.0 - pct), 1), round(v * (1.0 + pct), 1)
+
+
+def effective_food_fallback_cost(
+    price_inr: float,
+    *,
+    delivery_buffer_inr: float = 45.0,
+) -> float:
+    """Estimate all-in Swiggy Food cost including delivery, packaging & platform fees."""
+    return round(max(0.0, float(price_inr)) + max(0.0, float(delivery_buffer_inr)), 2)
+
+
 def find_food_fallback_for_slot(
     entry: MealSlotEntry,
     catalog: list[CatalogItem],
     intake: StudentIntake,
+    *,
+    remaining_budget_inr: float | None = None,
+    delivery_buffer_inr: float = 45.0,
+    resolver: Any | None = None,
+    budget_tolerance_high: float = 1.10,
 ) -> CatalogItem | None:
-    """Tier 3: Route ONLY an affected meal slot losing its core protein anchor to Swiggy Food."""
+    """Tier 3: Route ONLY an affected meal slot losing its core protein anchor to Swiggy Food.
+
+    Improvements over naive title/protein sorting:
+    1. Resolves missing Food macros through the 3-tier NutritionResolver cache when supplied.
+    2. Scores by protein-gram AND calorie-band closeness to the affected meal slot (not title alone).
+    3. Gates candidates on `price + delivery_buffer_inr <= remaining_budget_inr * 1.10` so a
+       restaurant fallback never silently blows the student's budget (returning None lets recovery
+       prefer a same-role Instamart substitute or cap-safe donor-recipe repeat).
+    4. Tags the returned copy with `nutrition_source="food_estimate"` while keeping `source="food"`
+       intact for Swiggy Food cart sync routing.
+    """
     if not intake.allow_food_topup:
         return None
-    food_items = [
-        sku
-        for sku in catalog
-        if sku.source == "food" and sku_passes_hard_filters(sku, intake)
-    ]
-    if not food_items:
+    target_prot = max(1.0, float(entry.protein_g or 20.0))
+    target_cal = max(100.0, float(entry.calories_kcal or 450.0))
+    budget_cap = (
+        max(0.0, float(remaining_budget_inr)) * budget_tolerance_high
+        if remaining_budget_inr is not None
+        else None
+    )
+
+    scored: list[tuple[float, CatalogItem]] = []
+    for sku in catalog:
+        if sku.source != "food" or not sku_passes_hard_filters(sku, intake):
+            continue
+
+        all_in_cost = effective_food_fallback_cost(sku.price_inr, delivery_buffer_inr=delivery_buffer_inr)
+        if budget_cap is not None and all_in_cost > budget_cap + 1e-6:
+            continue
+
+        prot = float(sku.protein_g or 0.0)
+        cals = float(sku.calories_kcal or 0.0)
+        if (prot <= 0 or cals <= 0) and resolver is not None:
+            try:
+                resolved = resolver.resolve_item(sku)
+                prot = float(getattr(resolved, "protein_g", prot) or prot)
+                cals = float(getattr(resolved, "calories_kcal", cals) or cals)
+            except Exception:
+                pass
+
+        # Protein-gram and calorie-band distance (lower is better)
+        prot_err = abs(prot - target_prot) / target_prot
+        cal_err = abs(cals - target_cal) / target_cal
+        # Penalize under-delivering protein more heavily than modest overshoot
+        under_prot_penalty = 0.35 * max(0.0, (target_prot - prot) / target_prot)
+        cost_ratio = all_in_cost / max(target_prot * 10.0, 150.0)
+        score = (prot_err * 0.50) + (cal_err * 0.30) + under_prot_penalty + (cost_ratio * 0.20)
+
+        # Keep source="food" for cart_sync routing, tag provenance as "food_estimate"
+        tagged = sku.model_copy(
+            update={
+                "protein_g": prot,
+                "calories_kcal": cals,
+                "nutrition_source": "food_estimate",
+            }
+        )
+        scored.append((score, tagged))
+
+    if not scored:
         return None
-    # Prefer higher-protein affordable Swiggy Food dishes
-    food_items.sort(key=lambda s: (-s.protein_g, s.price_inr))
-    return food_items[0]
+    scored.sort(key=lambda pair: (pair[0], pair[1].price_inr))
+    return scored[0][1]
 
 
 def _recipe_computable_from_available(

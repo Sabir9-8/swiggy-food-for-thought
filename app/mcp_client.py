@@ -16,6 +16,7 @@ from app.config import Settings, get_settings
 from app.models import CatalogItem, StudentIntake
 from app.nutrition import NutritionResolver
 from app.taxonomy import count_egg_units, extract_weight_grams, normalize_protein_bucket
+from app.telemetry import parse_retry_after_ms, record_mcp_response
 from data.seed_nutrition import MOCK_CATALOG
 
 logger = logging.getLogger(__name__)
@@ -250,7 +251,22 @@ class SwiggyMCPClient:
                 }
                 if endpoint_url in self._sessions:
                     headers["Mcp-Session-Id"] = self._sessions[endpoint_url]
+                t0 = time.perf_counter()
                 resp = await client.post(endpoint_url, json=rpc_body, headers=headers)
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                retry_after_ms = parse_retry_after_ms(
+                    resp.headers.get("retry-after") or resp.headers.get("Retry-After")
+                )
+                record_mcp_response(
+                    self.settings.nutrition_db_path,
+                    endpoint_url=endpoint_url,
+                    tool_name=tool_name,
+                    status_code=resp.status_code,
+                    latency_ms=latency_ms,
+                    retry_after_ms=retry_after_ms,
+                    reason=(f"HTTP {resp.status_code}" if resp.status_code >= 400 else None),
+                    jsonl_path=self.settings.telemetry_jsonl_path,
+                )
                 session_id = resp.headers.get("mcp-session-id") or resp.headers.get("Mcp-Session-Id")
                 if session_id:
                     self._sessions[endpoint_url] = session_id

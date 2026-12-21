@@ -39,6 +39,7 @@ from app.taxonomy import (
     normalize_protein_bucket,
     text_matches_allergen,
 )
+from app.telemetry import record_ai_cache_event
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,128 @@ _ESSENTIAL_PATTERN = re.compile(
     r"\b(?:salt|namak|cooking\s+oil|sunflower\s+oil|mustard\s+oil|soybean\s+oil|olive\s+oil|oil|butter|ghee|turmeric|haldi|masala|spice|spices|jeera|cumin)\b",
     re.IGNORECASE,
 )
+
+# Strict Gemini responseSchema to cut malformed-JSON retries and output token bloat
+AI_RECIPE_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "required": ["recipes"],
+    "properties": {
+        "recipes": {
+            "type": "ARRAY",
+            "items": {
+                "type": "OBJECT",
+                "required": [
+                    "title",
+                    "slot",
+                    "calories_kcal",
+                    "protein_g",
+                    "est_cost_inr",
+                    "active_cook_minutes",
+                    "ingredients",
+                ],
+                "properties": {
+                    "title": {"type": "STRING"},
+                    "slot": {"type": "STRING", "enum": ["breakfast", "lunch", "dinner"]},
+                    "description": {"type": "STRING"},
+                    "calories_kcal": {"type": "NUMBER"},
+                    "protein_g": {"type": "NUMBER"},
+                    "fiber_g": {"type": "NUMBER"},
+                    "carbs_g": {"type": "NUMBER"},
+                    "fat_g": {"type": "NUMBER"},
+                    "est_cost_inr": {"type": "NUMBER"},
+                    "active_cook_minutes": {"type": "INTEGER"},
+                    "required_appliances": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "allergens": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    "ingredients": {
+                        "type": "ARRAY",
+                        "items": {
+                            "type": "OBJECT",
+                            "required": ["canonical_name", "qty_grams"],
+                            "properties": {
+                                "canonical_name": {"type": "STRING"},
+                                "qty_grams": {"type": "NUMBER"},
+                                "unit_count": {"type": "NUMBER"},
+                                "storage_kind": {"type": "STRING"},
+                                "category_group": {"type": "STRING"},
+                                "protein_bucket": {"type": "STRING"},
+                                "is_essential": {"type": "BOOLEAN"},
+                                "search_query": {"type": "STRING"},
+                                "pack_grams": {"type": "NUMBER"},
+                                "unit_price_est_inr": {"type": "NUMBER"},
+                            },
+                        },
+                    },
+                },
+            },
+        }
+    },
+}
+
+
+def compress_skus_for_prompt(
+    catalog: list[CatalogItem] | None,
+    *,
+    limit: int = 30,
+) -> list[list[Any]]:
+    """Compress SKUs into compact `[id, name, unit_price, in_stock, bucket]` tuples."""
+    if not catalog:
+        return []
+    ranked = sorted(
+        (i for i in catalog if i.in_stock and i.source == "instamart" and i.price_inr > 0),
+        key=lambda x: x.price_inr,
+    )[: max(1, int(limit))]
+    return [
+        [
+            s.item_id,
+            s.name[:42],
+            int(round(s.price_inr)),
+            1 if s.in_stock else 0,
+            normalize_protein_bucket(s.protein_bucket),
+        ]
+        for s in ranked
+    ]
+
+
+def sku_price_bucket_for_catalog(catalog: list[CatalogItem] | None) -> str:
+    """Bucket median in-stock Instamart SKU price for cohort cache sharing."""
+    if not catalog:
+        return "no_catalog"
+    prices = sorted(
+        float(i.price_inr)
+        for i in catalog
+        if i.in_stock and i.source == "instamart" and i.price_inr > 0
+    )
+    if not prices:
+        return "no_catalog"
+    median = prices[len(prices) // 2]
+    if median <= 60:
+        return "budget_low"
+    if median <= 120:
+        return "budget_mid"
+    return "budget_high"
+
+
+def build_cohort_cache_key(
+    *,
+    city_or_zone_bucket: str,
+    pg_preset: str,
+    diet: str,
+    sku_price_bucket: str,
+) -> str:
+    """Deterministic cohort cache key for warming shared ai_recipe_cache entries."""
+    diet_hash = hashlib.sha256((diet or "non_veg").strip().lower().encode("utf-8")).hexdigest()[:12]
+    raw = json.dumps(
+        {
+            "v": 2,
+            "kind": "cohort",
+            "zone": (city_or_zone_bucket or "default").strip().lower()[:32],
+            "pg_preset": (pg_preset or "none").strip().lower(),
+            "diet_hash": diet_hash,
+            "price_bucket": (sku_price_bucket or "no_catalog").strip().lower(),
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _ensure_recipe_cache_table(db_path: Path) -> None:
@@ -280,14 +403,14 @@ def _build_prompt(
 
     ultra_saver = per_meal_cost <= 35.0
     sku_hint = ""
-    if catalog:
-        cheap_skus = sorted(
-            (i for i in catalog if i.in_stock and i.source == "instamart" and i.price_inr > 0),
-            key=lambda x: x.price_inr,
-        )[:30]
-        if cheap_skus:
-            lines = [f"- {s.name} ({s.pack_size_text}, ₹{int(s.price_inr)}, {s.protein_bucket})" for s in cheap_skus]
-            sku_hint = "\nLive in-stock Swiggy Instamart SKUs (prioritize reusing these):\n" + "\n".join(lines) + "\n"
+    tuples = compress_skus_for_prompt(catalog, limit=30)
+    if tuples:
+        compact_json = json.dumps(tuples, separators=(",", ":"))
+        sku_hint = (
+            "\nLive in-stock Swiggy Instamart SKUs as [id,name,unit_price,in_stock,bucket] "
+            "(prioritize reusing these):\n"
+            f"{compact_json}\n"
+        )
 
     tier_guidance = (
         "ULTRA-SAVER BUDGET: Design realistic ₹14-₹28/meal Indian hostel meals sharing ONLY 6-8 ultra-cheap pantry staples "
@@ -343,6 +466,38 @@ Each recipe MUST follow this exact schema:
 }}"""
 
 
+def build_progressive_recipe_skeleton(
+    intake: StudentIntake,
+    pg: PGBaselineMacros,
+    *,
+    catalog: list[CatalogItem] | None = None,
+    settings: Settings | None = None,
+    zone_bucket: str = "default",
+) -> tuple[list[RecipeSpec], str]:
+    """Return an immediate non-blocking skeleton: cohort-cached AI recipes if valid, else static RECIPE_LIBRARY."""
+    from app.recipes import RECIPE_LIBRARY
+
+    cfg = settings or get_settings()
+    covered = set(pg.covered_slots)
+    allowed_set: set[MealSlot] = {s for s in ("breakfast", "lunch", "dinner") if s not in covered}  # type: ignore[misc]
+    cohort_key = build_cohort_cache_key(
+        city_or_zone_bucket=zone_bucket,
+        pg_preset=intake.pg_preset,
+        diet=intake.diet,
+        sku_price_bucket=sku_price_bucket_for_catalog(catalog),
+    )
+    cached_raw = _read_recipe_cache(cfg.nutrition_db_path, cohort_key)
+    if cached_raw:
+        valid = [
+            spec
+            for idx, item in enumerate(cached_raw[:20])
+            if (spec := _validate_ai_recipe(item, idx, intake, allowed_set)) is not None
+        ]
+        if len(valid) >= 3:
+            return valid, "cohort_cache"
+    return list(RECIPE_LIBRARY), "static_skeleton"
+
+
 async def generate_ai_recipes_with_gemini(
     intake: StudentIntake,
     pg: PGBaselineMacros,
@@ -350,8 +505,9 @@ async def generate_ai_recipes_with_gemini(
     catalog: list[CatalogItem] | None = None,
     settings: Settings | None = None,
     http_client: httpx.AsyncClient | None = None,
+    zone_bucket: str = "default",
 ) -> tuple[list[RecipeSpec], bool]:
-    """Generate & deterministically validate dynamic recipes via Gemini AI (+ SQLite cache).
+    """Generate & deterministically validate dynamic recipes via Gemini AI (+ SQLite & cohort cache).
 
     Returns `(validated_recipes, ai_used_bool)`. Never raises.
     """
@@ -366,21 +522,51 @@ async def generate_ai_recipes_with_gemini(
     allowed_set = set(allowed_slots)
 
     cache_key = _build_cache_key(intake, pg, catalog)
+    cohort_key = build_cohort_cache_key(
+        city_or_zone_bucket=zone_bucket,
+        pg_preset=intake.pg_preset,
+        diet=intake.diet,
+        sku_price_bucket=sku_price_bucket_for_catalog(catalog),
+    )
     raw_list = _read_recipe_cache(cfg.nutrition_db_path, cache_key)
+    from_cohort = False
+    if raw_list is None:
+        raw_list = _read_recipe_cache(cfg.nutrition_db_path, cohort_key)
+        from_cohort = raw_list is not None
     from_cache = raw_list is not None
 
     if raw_list is None:
         prompt = _build_prompt(intake, pg, allowed_slots, catalog)
         try:
-            data = await _call_gemini_json(prompt, settings=cfg, http_client=http_client)
+            try:
+                data = await _call_gemini_json(
+                    prompt,
+                    settings=cfg,
+                    http_client=http_client,
+                    response_schema=AI_RECIPE_RESPONSE_SCHEMA,
+                )
+            except TypeError:
+                data = await _call_gemini_json(prompt, settings=cfg, http_client=http_client)
             if isinstance(data, dict) and isinstance(data.get("recipes"), list):
                 raw_list = data["recipes"]
             elif isinstance(data, list):
                 raw_list = data
             else:
+                record_ai_cache_event(
+                    cfg.nutrition_db_path,
+                    cache_status="fallback",
+                    reason="invalid_gemini_payload",
+                    jsonl_path=cfg.telemetry_jsonl_path,
+                )
                 return [], False
         except Exception as exc:
             logger.warning("Gemini recipe generation failed; falling back to static library: %s", redact_secrets(str(exc)))
+            record_ai_cache_event(
+                cfg.nutrition_db_path,
+                cache_status="fallback",
+                reason=redact_secrets(str(exc)),
+                jsonl_path=cfg.telemetry_jsonl_path,
+            )
             return [], False
 
     validated: list[RecipeSpec] = []
@@ -391,9 +577,23 @@ async def generate_ai_recipes_with_gemini(
 
     if len(validated) < 3:
         logger.warning("Only %d valid Gemini recipes passed safety checks; falling back to static library.", len(validated))
+        record_ai_cache_event(
+            cfg.nutrition_db_path,
+            cache_status="fallback",
+            reason=f"insufficient_valid_recipes:{len(validated)}",
+            jsonl_path=cfg.telemetry_jsonl_path,
+        )
         return [], False
+
+    record_ai_cache_event(
+        cfg.nutrition_db_path,
+        cache_status=("hit" if from_cache else "miss"),
+        reason=("cohort_cache" if from_cohort else None),
+        jsonl_path=cfg.telemetry_jsonl_path,
+    )
 
     if not from_cache:
         _write_recipe_cache(cfg.nutrition_db_path, cache_key, raw_list[:20])
+        _write_recipe_cache(cfg.nutrition_db_path, cohort_key, raw_list[:20])
 
     return validated, True
