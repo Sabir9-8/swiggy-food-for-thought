@@ -1,123 +1,850 @@
+"""Curated Indian college-student recipe library for the Recipe-First -> Reverse-BOM -> Cart planner.
+
+Every recipe includes structured ingredients with storage kind (`bulk_shelf_stable`, `perishable`,
+or `food_topup`), realistic carb volume, fiber contribution, cooking essentials (`salt`, `oil`/`butter`,
+`spices`), appliance requirements, active cook time, diet tags, and allergen tags.
+"""
+
 from __future__ import annotations
 
-import json
-from pathlib import Path
+from dataclasses import dataclass, field
+from typing import Literal
 
-from app.models import (
-    RecipeAllocationRequest,
-    RecipeAllocationResponse,
-    ScoredRecipe,
-)
-from app.optimizer import (
-    is_allergy_safe,
-    is_appliance_compatible,
-    is_diet_compatible,
-)
-from data.seed_nutrition import DEFAULT_DB_PATH, get_connection, seed_database
+from app.models import MealSlot, RecipeIngredient
 
 
-def allocate_recipes(
-    request: RecipeAllocationRequest,
-    db_path: Path | str | None = None,
-) -> RecipeAllocationResponse:
-    """Future-scope scorer ranking recipes from current cart items for weekly burn-down."""
-    target = Path(db_path) if db_path else DEFAULT_DB_PATH
-    if not target.exists():
-        seed_database(target)
+@dataclass(frozen=True, slots=True)
+class RecipeSpec:
+    recipe_id: str
+    title: str
+    slot: MealSlot
+    description: str
+    calories_kcal: float
+    protein_g: float
+    fiber_g: float
+    carbs_g: float
+    fat_g: float
+    est_cost_inr: float
+    active_cook_minutes: int
+    required_appliances: tuple[str, ...]
+    diet_tags: tuple[str, ...]
+    allergens: tuple[str, ...]
+    ingredients: tuple[RecipeIngredient, ...] = field(default_factory=tuple)
 
-    with get_connection(target) as conn:
-        rows = conn.execute("SELECT * FROM starter_recipes").fetchall()
-        if not rows:
-            seed_database(target)
-            rows = conn.execute("SELECT * FROM starter_recipes").fetchall()
 
-    # Build searchable cart corpus (preferring Instamart grocery items)
-    cart_corpus = " ".join(
-        f"{ci.item.name} {ci.item.category} {ci.item.description}".lower()
-        for ci in request.cart_items
+def _ing(
+    name: str,
+    qty_g: float,
+    *,
+    units: float = 0.0,
+    storage: Literal["bulk_shelf_stable", "perishable", "food_topup"] = "perishable",
+    group: str = "staples",
+    bucket: str = "plant_legume",
+    essential: bool = False,
+    query: str = "",
+    pack_g: float = 500.0,
+    price: float = 60.0,
+) -> RecipeIngredient:
+    return RecipeIngredient(
+        canonical_name=name,
+        qty_grams=qty_g,
+        unit_count=units,
+        storage_kind=storage,
+        category_group=group,
+        protein_bucket=bucket,
+        is_essential=essential,
+        search_query=query or name.lower(),
+        pack_grams=pack_g,
+        unit_price_est_inr=price,
     )
-    instamart_servings = sum(
-        ci.item.servings_per_unit * ci.quantity
-        for ci in request.cart_items
-        if ci.item.channel == "instamart"
-    )
 
-    scored: list[ScoredRecipe] = []
-    for row in rows:
-        diet_cls = row["diet_classification"]
-        allergens = json.loads(row["allergens"])
-        prep_time = int(row["prep_time_min"])
-        appliance_options = json.loads(row["appliance_options"])
 
-        if not is_diet_compatible(diet_cls, request.dietary_preference):
-            continue
-        if not is_allergy_safe(allergens, request.allergies):
-            continue
-        if prep_time > request.max_cook_time_min:
-            continue
-        if not is_appliance_compatible(appliance_options, False, request.appliances):
-            continue
+# Shared cooking essentials (flagged is_essential=True so rebalance never drops them!)
+_SALT = _ing("Iodized Salt", 3.0, storage="bulk_shelf_stable", group="pantry_seasoning", bucket="plant_legume", essential=True, query="salt", pack_g=1000.0, price=28.0)
+_OIL = _ing("Cooking Oil", 8.0, storage="bulk_shelf_stable", group="pantry_seasoning", bucket="plant_legume", essential=True, query="cooking oil", pack_g=500.0, price=92.0)
+_BUTTER = _ing("Salted Butter", 8.0, storage="perishable", group="pantry_seasoning", bucket="dairy", essential=True, query="butter", pack_g=100.0, price=60.0)
+_SPICES = _ing("Turmeric & Basic Masala", 3.0, storage="bulk_shelf_stable", group="pantry_seasoning", bucket="plant_legume", essential=True, query="turmeric masala", pack_g=100.0, price=45.0)
 
-        ingredients: list[str] = json.loads(row["ingredients"])
-        matched = [ing for ing in ingredients if ing.lower() in cart_corpus]
-        missing = [ing for ing in ingredients if ing.lower() not in cart_corpus]
-        overlap_pct = round((len(matched) / max(1, len(ingredients))) * 100.0, 1)
 
-        protein_g = float(row["estimated_protein_g"])
-        cost_inr = float(row["estimated_cost_inr"])
-        p_per_inr = round(protein_g / max(1.0, cost_inr), 3)
+RECIPE_LIBRARY: list[RecipeSpec] = [
+    # ===================== BREAKFAST =====================
+    RecipeSpec(
+        recipe_id="bf_egg_toast_banana",
+        title="Scrambled Eggs, Brown Bread & Banana",
+        slot="breakfast",
+        description="2 scrambled eggs in butter with 2 wheat bread slices and a banana for lasting morning satiety.",
+        calories_kcal=495.0,
+        protein_g=21.0,
+        fiber_g=6.2,
+        carbs_g=61.0,
+        fat_g=19.0,
+        est_cost_inr=42.0,
+        active_cook_minutes=8,
+        required_appliances=("fridge", "pan"),
+        diet_tags=("egg", "non_veg"),
+        allergens=("egg", "gluten", "dairy"),
+        ingredients=(
+            _ing("Whole Eggs", 100.0, units=2, storage="perishable", group="eggs", bucket="eggs", query="eggs", pack_g=600.0, price=96.0),
+            _ing("Whole Wheat Bread", 70.0, units=2, storage="perishable", group="grains", bucket="plant_legume", query="brown bread", pack_g=400.0, price=48.0),
+            _ing("Robusta Banana", 110.0, units=1, storage="perishable", group="fruits", bucket="plant_legume", query="banana", pack_g=660.0, price=42.0),
+            _BUTTER,
+            _SALT,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="bf_boiled_eggs_poha",
+        title="Boiled Eggs & Masala Poha",
+        slot="breakfast",
+        description="Classic hostel combo: 2 kettle-boiled eggs paired with hearty flattened-rice poha.",
+        calories_kcal=510.0,
+        protein_g=20.0,
+        fiber_g=4.8,
+        carbs_g=69.0,
+        fat_g=17.0,
+        est_cost_inr=36.0,
+        active_cook_minutes=10,
+        required_appliances=("kettle", "pan", "fridge"),
+        diet_tags=("egg", "non_veg"),
+        allergens=("egg",),
+        ingredients=(
+            _ing("Whole Eggs", 100.0, units=2, storage="perishable", group="eggs", bucket="eggs", query="eggs", pack_g=600.0, price=96.0),
+            _ing("Thick Poha", 80.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="poha", pack_g=500.0, price=48.0),
+            _ing("Fresh Tomatoes", 60.0, storage="perishable", group="vegetables", bucket="plant_legume", query="tomato", pack_g=500.0, price=32.0),
+            _OIL,
+            _SALT,
+            _SPICES,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="bf_kettle_oats_pb_banana",
+        title="Peanut Butter Banana Oats Bowl",
+        slot="breakfast",
+        description="Zero-fuss kettle oats topped with natural peanut butter and sliced banana.",
+        calories_kcal=560.0,
+        protein_g=19.0,
+        fiber_g=11.0,
+        carbs_g=76.0,
+        fat_g=20.0,
+        est_cost_inr=40.0,
+        active_cook_minutes=5,
+        required_appliances=("kettle",),
+        diet_tags=("veg", "egg", "non_veg", "vegan", "jain"),
+        allergens=("gluten", "peanut"),
+        ingredients=(
+            _ing("Rolled Oats", 75.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="oats", pack_g=500.0, price=99.0),
+            _ing("Peanut Butter Unsweetened", 30.0, storage="bulk_shelf_stable", group="spreads", bucket="plant_legume", query="peanut butter", pack_g=350.0, price=179.0),
+            _ing("Robusta Banana", 110.0, units=1, storage="perishable", group="fruits", bucket="plant_legume", query="banana", pack_g=660.0, price=42.0),
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="bf_milk_oats_almonds",
+        title="Warm Milk Oats with Almonds & Apple",
+        slot="breakfast",
+        description="Creamy high-satiety oats cooked in toned milk with crunchy almonds and diced apple.",
+        calories_kcal=535.0,
+        protein_g=21.0,
+        fiber_g=10.5,
+        carbs_g=69.0,
+        fat_g=19.0,
+        est_cost_inr=54.0,
+        active_cook_minutes=6,
+        required_appliances=("kettle",),
+        diet_tags=("veg", "egg", "non_veg", "jain"),
+        allergens=("dairy", "gluten", "tree_nuts"),
+        ingredients=(
+            _ing("Rolled Oats", 65.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="oats", pack_g=500.0, price=99.0),
+            _ing("Toned Milk", 250.0, storage="bulk_shelf_stable", group="dairy", bucket="dairy", query="toned milk", pack_g=1000.0, price=72.0),
+            _ing("Almonds Raw", 15.0, storage="bulk_shelf_stable", group="spreads", bucket="plant_legume", query="almonds", pack_g=200.0, price=210.0),
+            _ing("Shimla Apple", 120.0, units=1, storage="perishable", group="fruits", bucket="plant_legume", query="apple", pack_g=600.0, price=110.0),
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="bf_paneer_bhurji_toast",
+        title="Jain Paneer Bhurji & Wheat Toast",
+        slot="breakfast",
+        description="Protein-packed crumbled paneer lightly spiced with turmeric & tomatoes on toast.",
+        calories_kcal=515.0,
+        protein_g=26.0,
+        fiber_g=5.0,
+        carbs_g=48.0,
+        fat_g=24.0,
+        est_cost_inr=62.0,
+        active_cook_minutes=10,
+        required_appliances=("fridge", "pan"),
+        diet_tags=("veg", "egg", "non_veg", "jain"),
+        allergens=("dairy", "gluten"),
+        ingredients=(
+            _ing("High Protein Paneer", 80.0, storage="perishable", group="dairy", bucket="dairy", query="paneer", pack_g=200.0, price=110.0),
+            _ing("Whole Wheat Bread", 70.0, units=2, storage="perishable", group="grains", bucket="plant_legume", query="brown bread", pack_g=400.0, price=48.0),
+            _ing("Fresh Tomatoes", 75.0, storage="perishable", group="vegetables", bucket="plant_legume", query="tomato", pack_g=500.0, price=32.0),
+            _OIL,
+            _SALT,
+            _SPICES,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="bf_curd_poha_banana",
+        title="Dahi Poha Bowl with Roasted Chana & Banana",
+        slot="breakfast",
+        description="Cooling gluten-free student breakfast: soaked poha folded with fresh curd and banana.",
+        calories_kcal=480.0,
+        protein_g=16.0,
+        fiber_g=7.0,
+        carbs_g=82.0,
+        fat_g=9.5,
+        est_cost_inr=33.0,
+        active_cook_minutes=4,
+        required_appliances=("fridge",),
+        diet_tags=("veg", "egg", "non_veg", "jain"),
+        allergens=("dairy",),
+        ingredients=(
+            _ing("Thick Poha", 70.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="poha", pack_g=500.0, price=48.0),
+            _ing("Fresh Curd", 150.0, storage="perishable", group="dairy", bucket="dairy", query="curd", pack_g=400.0, price=35.0),
+            _ing("Roasted Chana", 30.0, storage="bulk_shelf_stable", group="snacks", bucket="plant_legume", query="roasted chana", pack_g=500.0, price=75.0),
+            _ing("Robusta Banana", 110.0, units=1, storage="perishable", group="fruits", bucket="plant_legume", query="banana", pack_g=660.0, price=42.0),
+            _SALT,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="bf_besan_chilla_curd",
+        title="Spinach Besan Chilla with Fresh Curd",
+        slot="breakfast",
+        description="Savory gluten-free chickpea flour pancake loaded with palak and served with chilled dahi.",
+        calories_kcal=465.0,
+        protein_g=21.0,
+        fiber_g=8.5,
+        carbs_g=55.0,
+        fat_g=16.0,
+        est_cost_inr=34.0,
+        active_cook_minutes=12,
+        required_appliances=("fridge", "pan"),
+        diet_tags=("veg", "egg", "non_veg", "jain"),
+        allergens=("dairy",),
+        ingredients=(
+            _ing("Besan Gram Flour", 70.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="besan", pack_g=500.0, price=62.0),
+            _ing("Fresh Spinach", 60.0, storage="perishable", group="vegetables", bucket="plant_legume", query="spinach", pack_g=250.0, price=28.0),
+            _ing("Fresh Curd", 150.0, storage="perishable", group="dairy", bucket="dairy", query="curd", pack_g=400.0, price=35.0),
+            _OIL,
+            _SALT,
+            _SPICES,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="bf_vegan_poha_sprouts",
+        title="Moong Sprouts & Poha Power Plate",
+        slot="breakfast",
+        description="Light, crunchy, gluten-free vegan breakfast with roasted chana crunch and tomato.",
+        calories_kcal=475.0,
+        protein_g=17.5,
+        fiber_g=9.8,
+        carbs_g=79.0,
+        fat_g=10.5,
+        est_cost_inr=35.0,
+        active_cook_minutes=10,
+        required_appliances=("pan", "fridge"),
+        diet_tags=("veg", "egg", "non_veg", "vegan", "jain"),
+        allergens=(),
+        ingredients=(
+            _ing("Thick Poha", 70.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="poha", pack_g=500.0, price=48.0),
+            _ing("Moong Sprouts", 100.0, storage="perishable", group="vegetables", bucket="plant_legume", query="sprouts", pack_g=250.0, price=38.0),
+            _ing("Roasted Chana", 35.0, storage="bulk_shelf_stable", group="snacks", bucket="plant_legume", query="roasted chana", pack_g=500.0, price=75.0),
+            _OIL,
+            _SALT,
+            _SPICES,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="bf_no_cook_chana_banana",
+        title="Roasted Chana, Soy Milk & Banana Shake",
+        slot="breakfast",
+        description="Zero-cook hostel breakfast ready in 2 minutes with solid protein, carbs, and fiber.",
+        calories_kcal=460.0,
+        protein_g=21.0,
+        fiber_g=9.2,
+        carbs_g=64.0,
+        fat_g=12.5,
+        est_cost_inr=55.0,
+        active_cook_minutes=0,
+        required_appliances=(),
+        diet_tags=("veg", "egg", "non_veg", "vegan", "jain"),
+        allergens=("soy",),
+        ingredients=(
+            _ing("Roasted Chana", 50.0, storage="bulk_shelf_stable", group="snacks", bucket="plant_legume", query="roasted chana", pack_g=500.0, price=75.0),
+            _ing("Unsweetened Soy Milk", 300.0, storage="bulk_shelf_stable", group="dairy", bucket="plant_legume", query="soy milk", pack_g=1000.0, price=145.0),
+            _ing("Robusta Banana", 110.0, units=1, storage="perishable", group="fruits", bucket="plant_legume", query="banana", pack_g=660.0, price=42.0),
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="bf_no_cook_chana_fruit",
+        title="Roasted Chana, Makhana & Banana Box",
+        slot="breakfast",
+        description="100% shelf-stable zero-cook breakfast — no fridge, dairy, soy, or gluten needed.",
+        calories_kcal=435.0,
+        protein_g=15.0,
+        fiber_g=8.5,
+        carbs_g=76.0,
+        fat_g=5.0,
+        est_cost_inr=48.0,
+        active_cook_minutes=0,
+        required_appliances=(),
+        diet_tags=("veg", "egg", "non_veg", "vegan", "jain"),
+        allergens=(),
+        ingredients=(
+            _ing("Roasted Chana", 60.0, storage="bulk_shelf_stable", group="snacks", bucket="plant_legume", query="roasted chana", pack_g=500.0, price=75.0),
+            _ing("Roasted Makhana", 30.0, storage="bulk_shelf_stable", group="snacks", bucket="plant_legume", query="makhana", pack_g=100.0, price=95.0),
+            _ing("Robusta Banana", 110.0, units=1, storage="perishable", group="fruits", bucket="plant_legume", query="banana", pack_g=660.0, price=42.0),
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="bf_food_omelette_box",
+        title="Double Egg Omelette Box (Swiggy Food)",
+        slot="breakfast",
+        description="Ready-to-eat restaurant high-protein omelette box when mornings are rushed.",
+        calories_kcal=360.0,
+        protein_g=20.0,
+        fiber_g=2.0,
+        carbs_g=22.0,
+        fat_g=21.0,
+        est_cost_inr=129.0,
+        active_cook_minutes=0,
+        required_appliances=(),
+        diet_tags=("egg", "non_veg"),
+        allergens=("egg",),
+        ingredients=(
+            _ing("High Protein Double Egg Omelette Box", 220.0, units=1, storage="food_topup", group="food_meals", bucket="eggs", query="egg omelette", pack_g=220.0, price=129.0),
+        ),
+    ),
 
-        # Normalize protein-per-rupee around ~1.0 g/INR upper bound for student recipes
-        p_score = min(1.0, p_per_inr / 0.90)
-        time_fit = 1.0 - (prep_time / max(1.0, float(request.max_cook_time_min or 1))) * 0.4
-        composite = round(
-            (0.50 * (overlap_pct / 100.0) + 0.35 * p_score + 0.15 * time_fit) * 100.0,
-            1,
-        )
+    # ===================== LUNCH =====================
+    RecipeSpec(
+        recipe_id="lu_chicken_rice_bowl",
+        title="Pepper Chicken, Basmati Rice & Curd",
+        slot="lunch",
+        description="Satiating high-protein chicken breast sautéed with turmeric/pepper over steamed rice and cooling dahi.",
+        calories_kcal=695.0,
+        protein_g=42.0,
+        fiber_g=5.2,
+        carbs_g=82.0,
+        fat_g=18.0,
+        est_cost_inr=96.0,
+        active_cook_minutes=18,
+        required_appliances=("fridge", "pan", "pot"),
+        diet_tags=("non_veg",),
+        allergens=("dairy",),
+        ingredients=(
+            _ing("Chicken Breast Boneless", 130.0, storage="perishable", group="poultry", bucket="meat", query="chicken breast", pack_g=500.0, price=230.0),
+            _ing("Basmati Rice", 90.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="basmati rice", pack_g=1000.0, price=115.0),
+            _ing("Fresh Curd", 100.0, storage="perishable", group="dairy", bucket="dairy", query="curd", pack_g=400.0, price=35.0),
+            _ing("Mixed Vegetables Pack", 100.0, storage="perishable", group="vegetables", bucket="plant_legume", query="mixed vegetables", pack_g=500.0, price=58.0),
+            _OIL,
+            _SALT,
+            _SPICES,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="lu_chicken_curry_rice",
+        title="Homestyle Chicken Curry & Rice",
+        slot="lunch",
+        description="One-pot student chicken curry cut with tomatoes, spices, and filling basmati rice.",
+        calories_kcal=710.0,
+        protein_g=35.0,
+        fiber_g=4.5,
+        carbs_g=80.0,
+        fat_g=24.0,
+        est_cost_inr=86.0,
+        active_cook_minutes=20,
+        required_appliances=("fridge", "pot"),
+        diet_tags=("non_veg",),
+        allergens=(),
+        ingredients=(
+            _ing("Chicken Curry Cut", 140.0, storage="perishable", group="poultry", bucket="meat", query="chicken curry cut", pack_g=500.0, price=195.0),
+            _ing("Basmati Rice", 95.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="basmati rice", pack_g=1000.0, price=115.0),
+            _ing("Fresh Tomatoes", 90.0, storage="perishable", group="vegetables", bucket="plant_legume", query="tomato", pack_g=500.0, price=32.0),
+            _OIL,
+            _SALT,
+            _SPICES,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="lu_egg_bhurji_rice",
+        title="Masala Egg Bhurji, Rice & Palak",
+        slot="lunch",
+        description="Fast 12-minute egg bhurji paired with fluffy rice and sautéed spinach.",
+        calories_kcal=640.0,
+        protein_g=24.0,
+        fiber_g=6.0,
+        carbs_g=80.0,
+        fat_g=24.0,
+        est_cost_inr=49.0,
+        active_cook_minutes=14,
+        required_appliances=("fridge", "pan", "pot"),
+        diet_tags=("egg", "non_veg"),
+        allergens=("egg",),
+        ingredients=(
+            _ing("Whole Eggs", 100.0, units=2, storage="perishable", group="eggs", bucket="eggs", query="eggs", pack_g=600.0, price=96.0),
+            _ing("Basmati Rice", 95.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="basmati rice", pack_g=1000.0, price=115.0),
+            _ing("Fresh Spinach", 75.0, storage="perishable", group="vegetables", bucket="plant_legume", query="spinach", pack_g=250.0, price=28.0),
+            _ing("Fresh Tomatoes", 60.0, storage="perishable", group="vegetables", bucket="plant_legume", query="tomato", pack_g=500.0, price=32.0),
+            _OIL,
+            _SALT,
+            _SPICES,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="lu_dal_khichdi_curd",
+        title="Yellow Moong Dal Khichdi & Curd",
+        slot="lunch",
+        description="Ultimate comforting hostel one-pot meal: protein-rich moong dal, rice, vegetables, and dahi.",
+        calories_kcal=665.0,
+        protein_g=27.0,
+        fiber_g=11.0,
+        carbs_g=107.0,
+        fat_g=12.5,
+        est_cost_inr=48.0,
+        active_cook_minutes=18,
+        required_appliances=("pot", "fridge"),
+        diet_tags=("veg", "egg", "non_veg", "jain"),
+        allergens=("dairy",),
+        ingredients=(
+            _ing("Yellow Moong Dal", 65.0, storage="bulk_shelf_stable", group="legumes", bucket="plant_legume", query="moong dal", pack_g=500.0, price=88.0),
+            _ing("Basmati Rice", 80.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="basmati rice", pack_g=1000.0, price=115.0),
+            _ing("Mixed Vegetables Pack", 100.0, storage="perishable", group="vegetables", bucket="plant_legume", query="mixed vegetables", pack_g=500.0, price=58.0),
+            _ing("Fresh Curd", 100.0, storage="perishable", group="dairy", bucket="dairy", query="curd", pack_g=400.0, price=35.0),
+            _OIL,
+            _SALT,
+            _SPICES,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="lu_soya_pulao_curd",
+        title="Spiced Soya Chunks Pulao & Dahi",
+        slot="lunch",
+        description="Budget powerhouse: 40g soya chunks simmered with rice, veggies, and cooling curd.",
+        calories_kcal=655.0,
+        protein_g=32.0,
+        fiber_g=10.5,
+        carbs_g=97.0,
+        fat_g=12.0,
+        est_cost_inr=44.0,
+        active_cook_minutes=15,
+        required_appliances=("pot", "fridge"),
+        diet_tags=("veg", "egg", "non_veg", "jain"),
+        allergens=("soy", "dairy"),
+        ingredients=(
+            _ing("Soya Chunks", 40.0, storage="bulk_shelf_stable", group="legumes", bucket="plant_legume", query="soya chunks", pack_g=200.0, price=52.0),
+            _ing("Basmati Rice", 85.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="basmati rice", pack_g=1000.0, price=115.0),
+            _ing("Mixed Vegetables Pack", 90.0, storage="perishable", group="vegetables", bucket="plant_legume", query="mixed vegetables", pack_g=500.0, price=58.0),
+            _ing("Fresh Curd", 100.0, storage="perishable", group="dairy", bucket="dairy", query="curd", pack_g=400.0, price=35.0),
+            _OIL,
+            _SALT,
+            _SPICES,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="lu_toor_dal_rice_veg",
+        title="Toor Dal Tadka, Rice & Mixed Sabzi",
+        slot="lunch",
+        description="Balanced vegan everyday Indian thali bowl with solid fiber and complex carbs.",
+        calories_kcal=655.0,
+        protein_g=22.5,
+        fiber_g=11.5,
+        carbs_g=110.0,
+        fat_g=11.0,
+        est_cost_inr=47.0,
+        active_cook_minutes=20,
+        required_appliances=("pot", "fridge"),
+        diet_tags=("veg", "egg", "non_veg", "vegan", "jain"),
+        allergens=(),
+        ingredients=(
+            _ing("Toor Dal", 65.0, storage="bulk_shelf_stable", group="legumes", bucket="plant_legume", query="toor dal", pack_g=500.0, price=102.0),
+            _ing("Basmati Rice", 85.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="basmati rice", pack_g=1000.0, price=115.0),
+            _ing("Mixed Vegetables Pack", 110.0, storage="perishable", group="vegetables", bucket="plant_legume", query="mixed vegetables", pack_g=500.0, price=58.0),
+            _ing("Fresh Tomatoes", 60.0, storage="perishable", group="vegetables", bucket="plant_legume", query="tomato", pack_g=500.0, price=32.0),
+            _OIL,
+            _SALT,
+            _SPICES,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="lu_paneer_rice_bowl",
+        title="High-Protein Paneer Rice & Palak Bowl",
+        slot="lunch",
+        description="Pan-tossed high-protein paneer cubes with spinach over warm basmati rice.",
+        calories_kcal=680.0,
+        protein_g=33.0,
+        fiber_g=6.5,
+        carbs_g=76.0,
+        fat_g=24.0,
+        est_cost_inr=81.0,
+        active_cook_minutes=15,
+        required_appliances=("fridge", "pan", "pot"),
+        diet_tags=("veg", "egg", "non_veg", "jain"),
+        allergens=("dairy",),
+        ingredients=(
+            _ing("High Protein Paneer", 95.0, storage="perishable", group="dairy", bucket="dairy", query="paneer", pack_g=200.0, price=110.0),
+            _ing("Basmati Rice", 85.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="basmati rice", pack_g=1000.0, price=115.0),
+            _ing("Fresh Spinach", 80.0, storage="perishable", group="vegetables", bucket="plant_legume", query="spinach", pack_g=250.0, price=28.0),
+            _OIL,
+            _SALT,
+            _SPICES,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="lu_tofu_rice_veg",
+        title="Golden Tofu, Rice & Vegetable Stir-Bowl",
+        slot="lunch",
+        description="Plant-forward vegan lunch with crisp tofu, mixed vegetables, and seasoned rice.",
+        calories_kcal=615.0,
+        protein_g=24.0,
+        fiber_g=8.5,
+        carbs_g=86.0,
+        fat_g=17.0,
+        est_cost_inr=71.0,
+        active_cook_minutes=14,
+        required_appliances=("fridge", "pan", "pot"),
+        diet_tags=("veg", "egg", "non_veg", "vegan", "jain"),
+        allergens=("soy",),
+        ingredients=(
+            _ing("Firm Tofu", 100.0, storage="perishable", group="legumes", bucket="plant_legume", query="tofu", pack_g=200.0, price=85.0),
+            _ing("Basmati Rice", 90.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="basmati rice", pack_g=1000.0, price=115.0),
+            _ing("Mixed Vegetables Pack", 110.0, storage="perishable", group="vegetables", bucket="plant_legume", query="mixed vegetables", pack_g=500.0, price=58.0),
+            _OIL,
+            _SALT,
+            _SPICES,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="lu_food_chicken_tikka",
+        title="Grilled Chicken Tikka Rice Bowl (Swiggy Food)",
+        slot="lunch",
+        description="Zero-cook high-protein Swiggy Food bowl ideal for tight exam/lecture days.",
+        calories_kcal=520.0,
+        protein_g=36.0,
+        fiber_g=5.0,
+        carbs_g=56.0,
+        fat_g=14.0,
+        est_cost_inr=219.0,
+        active_cook_minutes=0,
+        required_appliances=(),
+        diet_tags=("non_veg",),
+        allergens=(),
+        ingredients=(
+            _ing("Grilled Chicken Tikka Rice Bowl", 380.0, units=1, storage="food_topup", group="food_meals", bucket="food_meal", query="high protein bowl", pack_g=380.0, price=219.0),
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="lu_food_jain_khichdi",
+        title="Jain Moong Dal Khichdi Bowl (Swiggy Food)",
+        slot="lunch",
+        description="Zero-cook Swiggy Food comfort bowl — Jain, vegan, and gluten-free.",
+        calories_kcal=480.0,
+        protein_g=18.0,
+        fiber_g=8.0,
+        carbs_g=78.0,
+        fat_g=9.0,
+        est_cost_inr=149.0,
+        active_cook_minutes=0,
+        required_appliances=(),
+        diet_tags=("veg", "egg", "non_veg", "vegan", "jain"),
+        allergens=(),
+        ingredients=(
+            _ing("Jain Moong Dal Khichdi Bowl", 350.0, units=1, storage="food_topup", group="food_meals", bucket="food_meal", query="jain dal khichdi", pack_g=350.0, price=149.0),
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="lu_kettle_soya_oats_khichdi",
+        title="Kettle Masala Soya & Oats Khichdi",
+        slot="lunch",
+        description="Dorm-room classic made purely in an electric kettle — high protein & high fiber.",
+        calories_kcal=525.0,
+        protein_g=30.0,
+        fiber_g=11.5,
+        carbs_g=73.0,
+        fat_g=9.0,
+        est_cost_inr=36.0,
+        active_cook_minutes=10,
+        required_appliances=("kettle",),
+        diet_tags=("veg", "egg", "non_veg", "vegan", "jain"),
+        allergens=("soy", "gluten"),
+        ingredients=(
+            _ing("Soya Chunks", 40.0, storage="bulk_shelf_stable", group="legumes", bucket="plant_legume", query="soya chunks", pack_g=200.0, price=52.0),
+            _ing("Rolled Oats", 75.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="oats", pack_g=500.0, price=99.0),
+            _ing("Fresh Tomatoes", 70.0, storage="perishable", group="vegetables", bucket="plant_legume", query="tomato", pack_g=500.0, price=32.0),
+            _SALT,
+            _SPICES,
+        ),
+    ),
 
-        scored.append(
-            ScoredRecipe(
-                recipe_id=row["recipe_id"],
-                name=row["name"],
-                diet_classification=diet_cls,
-                prep_time_min=prep_time,
-                appliance_options=appliance_options,
-                ingredients_used=ingredients,
-                matched_cart_ingredients=matched,
-                missing_ingredients=missing,
-                cart_overlap_pct=overlap_pct,
-                estimated_protein_g=protein_g,
-                estimated_calories_kcal=float(row["estimated_calories_kcal"]),
-                estimated_cost_inr=cost_inr,
-                protein_per_rupee=p_per_inr,
-                resource_allocation_score=composite,
-                burn_down_servings=int(row["burn_down_servings"]),
-                instructions_summary=row["instructions_summary"],
-            )
-        )
-
-    scored.sort(
-        key=lambda r: (r.resource_allocation_score, r.cart_overlap_pct, r.protein_per_rupee),
-        reverse=True,
-    )
-    top_recipes = scored[: request.top_k]
-
-    total_recipe_servings = sum(r.burn_down_servings for r in top_recipes)
-    denominator = max(1, instamart_servings or 14)
-    coverage_pct = round(min(100.0, (total_recipe_servings / denominator) * 100.0), 1)
-
-    notes: list[str] = []
-    if not top_recipes:
-        notes.append(
-            "No starter recipes matched your current appliances, cooking time, diet, or allergy constraints."
-        )
-    elif instamart_servings == 0:
-        notes.append(
-            "Cart has no Instamart grocery items; recipe scores reflect theoretical fit rather than cart burn-down."
-        )
-
-    return RecipeAllocationResponse(
-        recipes=top_recipes,
-        weekly_burn_down_coverage_pct=coverage_pct,
-        notes=notes,
-    )
+    # ===================== DINNER =====================
+    RecipeSpec(
+        recipe_id="di_fish_rice_palak",
+        title="Rohu Fish Curry, Steamed Rice & Spinach",
+        slot="dinner",
+        description="Light omega-rich dinner with rohu fish steaks, warm rice, and garlic-free spiced palak.",
+        calories_kcal=640.0,
+        protein_g=32.0,
+        fiber_g=5.0,
+        carbs_g=79.0,
+        fat_g=18.0,
+        est_cost_inr=102.0,
+        active_cook_minutes=18,
+        required_appliances=("fridge", "pan", "pot"),
+        diet_tags=("non_veg",),
+        allergens=("fish", "seafood"),
+        ingredients=(
+            _ing("Rohu Fish Steaks", 130.0, storage="perishable", group="seafood", bucket="fish", query="rohu fish", pack_g=500.0, price=250.0),
+            _ing("Basmati Rice", 85.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="basmati rice", pack_g=1000.0, price=115.0),
+            _ing("Fresh Spinach", 75.0, storage="perishable", group="vegetables", bucket="plant_legume", query="spinach", pack_g=250.0, price=28.0),
+            _OIL,
+            _SALT,
+            _SPICES,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="di_chicken_veg_skillet",
+        title="Pan-Seared Chicken, Mixed Veg & Toast",
+        slot="dinner",
+        description="Lean protein dinner with spiced vegetables and 2 slices of wheat bread for satiety.",
+        calories_kcal=595.0,
+        protein_g=40.0,
+        fiber_g=7.2,
+        carbs_g=54.0,
+        fat_g=19.0,
+        est_cost_inr=90.0,
+        active_cook_minutes=15,
+        required_appliances=("fridge", "pan"),
+        diet_tags=("non_veg",),
+        allergens=("gluten",),
+        ingredients=(
+            _ing("Chicken Breast Boneless", 130.0, storage="perishable", group="poultry", bucket="meat", query="chicken breast", pack_g=500.0, price=230.0),
+            _ing("Mixed Vegetables Pack", 140.0, storage="perishable", group="vegetables", bucket="plant_legume", query="mixed vegetables", pack_g=500.0, price=58.0),
+            _ing("Whole Wheat Bread", 70.0, units=2, storage="perishable", group="grains", bucket="plant_legume", query="brown bread", pack_g=400.0, price=48.0),
+            _OIL,
+            _SALT,
+            _SPICES,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="di_egg_curry_rice",
+        title="Homestyle 2-Egg Curry & Rice",
+        slot="dinner",
+        description="Budget-friendly dinner: boiled eggs simmered in tomato gravy served over basmati rice.",
+        calories_kcal=630.0,
+        protein_g=22.0,
+        fiber_g=4.8,
+        carbs_g=82.0,
+        fat_g=22.0,
+        est_cost_inr=47.0,
+        active_cook_minutes=15,
+        required_appliances=("fridge", "pot"),
+        diet_tags=("egg", "non_veg"),
+        allergens=("egg",),
+        ingredients=(
+            _ing("Whole Eggs", 100.0, units=2, storage="perishable", group="eggs", bucket="eggs", query="eggs", pack_g=600.0, price=96.0),
+            _ing("Basmati Rice", 90.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="basmati rice", pack_g=1000.0, price=115.0),
+            _ing("Fresh Tomatoes", 100.0, storage="perishable", group="vegetables", bucket="plant_legume", query="tomato", pack_g=500.0, price=32.0),
+            _OIL,
+            _SALT,
+            _SPICES,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="di_moong_dal_ragi_veg",
+        title="Yellow Moong Dal, Ragi Roti & Veg",
+        slot="dinner",
+        description="High-fiber, gluten-free dinner combining iron-rich ragi flatbread with comforting dal.",
+        calories_kcal=600.0,
+        protein_g=23.0,
+        fiber_g=14.0,
+        carbs_g=101.0,
+        fat_g=10.0,
+        est_cost_inr=46.0,
+        active_cook_minutes=18,
+        required_appliances=("pot", "pan", "fridge"),
+        diet_tags=("veg", "egg", "non_veg", "vegan", "jain"),
+        allergens=(),
+        ingredients=(
+            _ing("Yellow Moong Dal", 65.0, storage="bulk_shelf_stable", group="legumes", bucket="plant_legume", query="moong dal", pack_g=500.0, price=88.0),
+            _ing("Ragi Millet Flour", 70.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="ragi flour", pack_g=500.0, price=65.0),
+            _ing("Mixed Vegetables Pack", 110.0, storage="perishable", group="vegetables", bucket="plant_legume", query="mixed vegetables", pack_g=500.0, price=58.0),
+            _OIL,
+            _SALT,
+            _SPICES,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="di_paneer_bhurji_poha",
+        title="Paneer Palak Bhurji & Warm Poha",
+        slot="dinner",
+        description="Gluten-free high-protein dinner that cooks in 12 minutes flat.",
+        calories_kcal=605.0,
+        protein_g=29.0,
+        fiber_g=7.0,
+        carbs_g=64.0,
+        fat_g=23.0,
+        est_cost_inr=70.0,
+        active_cook_minutes=12,
+        required_appliances=("fridge", "pan"),
+        diet_tags=("veg", "egg", "non_veg", "jain"),
+        allergens=("dairy",),
+        ingredients=(
+            _ing("High Protein Paneer", 90.0, storage="perishable", group="dairy", bucket="dairy", query="paneer", pack_g=200.0, price=110.0),
+            _ing("Thick Poha", 70.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="poha", pack_g=500.0, price=48.0),
+            _ing("Fresh Spinach", 75.0, storage="perishable", group="vegetables", bucket="plant_legume", query="spinach", pack_g=250.0, price=28.0),
+            _OIL,
+            _SALT,
+            _SPICES,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="di_soya_ragi_bowl",
+        title="Soya Tomato Sabzi & Ragi Chilla",
+        slot="dinner",
+        description="Lean plant-protein dinner with high fiber and zero dairy or gluten.",
+        calories_kcal=575.0,
+        protein_g=29.0,
+        fiber_g=14.5,
+        carbs_g=84.0,
+        fat_g=11.0,
+        est_cost_inr=43.0,
+        active_cook_minutes=15,
+        required_appliances=("pan", "kettle"),
+        diet_tags=("veg", "egg", "non_veg", "vegan", "jain"),
+        allergens=("soy",),
+        ingredients=(
+            _ing("Soya Chunks", 40.0, storage="bulk_shelf_stable", group="legumes", bucket="plant_legume", query="soya chunks", pack_g=200.0, price=52.0),
+            _ing("Ragi Millet Flour", 70.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="ragi flour", pack_g=500.0, price=65.0),
+            _ing("Fresh Tomatoes", 90.0, storage="perishable", group="vegetables", bucket="plant_legume", query="tomato", pack_g=500.0, price=32.0),
+            _OIL,
+            _SALT,
+            _SPICES,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="di_tofu_besan_chilla",
+        title="Crispy Tofu & Spinach Besan Chilla",
+        slot="dinner",
+        description="High-protein savory vegan dinner rich in iron and dietary fiber.",
+        calories_kcal=555.0,
+        protein_g=29.5,
+        fiber_g=10.5,
+        carbs_g=55.0,
+        fat_g=22.0,
+        est_cost_inr=62.0,
+        active_cook_minutes=14,
+        required_appliances=("fridge", "pan"),
+        diet_tags=("veg", "egg", "non_veg", "vegan", "jain"),
+        allergens=("soy",),
+        ingredients=(
+            _ing("Firm Tofu", 95.0, storage="perishable", group="legumes", bucket="plant_legume", query="tofu", pack_g=200.0, price=85.0),
+            _ing("Besan Gram Flour", 70.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="besan", pack_g=500.0, price=62.0),
+            _ing("Fresh Spinach", 75.0, storage="perishable", group="vegetables", bucket="plant_legume", query="spinach", pack_g=250.0, price=28.0),
+            _OIL,
+            _SALT,
+            _SPICES,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="di_sprouts_curd_salad_apple",
+        title="Spiced Moong Sprouts, Dahi & Apple Bowl",
+        slot="dinner",
+        description="Light, refreshing zero-cook dinner rich in gut-friendly fiber and probiotics.",
+        calories_kcal=440.0,
+        protein_g=19.0,
+        fiber_g=11.0,
+        carbs_g=70.0,
+        fat_g=8.5,
+        est_cost_inr=68.0,
+        active_cook_minutes=0,
+        required_appliances=("fridge",),
+        diet_tags=("veg", "egg", "non_veg", "jain"),
+        allergens=("dairy",),
+        ingredients=(
+            _ing("Moong Sprouts", 125.0, storage="perishable", group="vegetables", bucket="plant_legume", query="sprouts", pack_g=250.0, price=38.0),
+            _ing("Fresh Curd", 180.0, storage="perishable", group="dairy", bucket="dairy", query="curd", pack_g=400.0, price=35.0),
+            _ing("Roasted Chana", 25.0, storage="bulk_shelf_stable", group="snacks", bucket="plant_legume", query="roasted chana", pack_g=500.0, price=75.0),
+            _ing("Shimla Apple", 120.0, units=1, storage="perishable", group="fruits", bucket="plant_legume", query="apple", pack_g=600.0, price=110.0),
+            _SALT,
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="di_food_paneer_bowl",
+        title="Smoked Paneer Quinoa Power Bowl (Swiggy Food)",
+        slot="dinner",
+        description="Ready-to-eat high-protein vegetarian Swiggy Food dinner bowl.",
+        calories_kcal=540.0,
+        protein_g=28.0,
+        fiber_g=7.0,
+        carbs_g=46.0,
+        fat_g=24.0,
+        est_cost_inr=229.0,
+        active_cook_minutes=0,
+        required_appliances=(),
+        diet_tags=("veg", "egg", "non_veg"),
+        allergens=("dairy",),
+        ingredients=(
+            _ing("Smoked Paneer Quinoa Power Bowl", 360.0, units=1, storage="food_topup", group="food_meals", bucket="food_meal", query="paneer bowl", pack_g=360.0, price=229.0),
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="di_food_tofu_bowl",
+        title="Teriyaki Tofu Brown Rice Bowl (Swiggy Food)",
+        slot="dinner",
+        description="Ready-to-eat vegan high-protein Swiggy Food dinner bowl.",
+        calories_kcal=480.0,
+        protein_g=22.0,
+        fiber_g=6.5,
+        carbs_g=62.0,
+        fat_g=14.0,
+        est_cost_inr=199.0,
+        active_cook_minutes=0,
+        required_appliances=(),
+        diet_tags=("veg", "egg", "non_veg", "vegan"),
+        allergens=("soy",),
+        ingredients=(
+            _ing("Teriyaki Tofu Brown Rice Bowl", 350.0, units=1, storage="food_topup", group="food_meals", bucket="food_meal", query="tofu bowl", pack_g=350.0, price=199.0),
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="di_kettle_oats_milk_apple",
+        title="Warm Savory/Sweet Kettle Oats & Milk",
+        slot="dinner",
+        description="Quick 5-minute electric kettle dinner with steady carbs and fiber.",
+        calories_kcal=475.0,
+        protein_g=18.5,
+        fiber_g=9.5,
+        carbs_g=76.0,
+        fat_g=11.0,
+        est_cost_inr=42.0,
+        active_cook_minutes=5,
+        required_appliances=("kettle",),
+        diet_tags=("veg", "egg", "non_veg", "jain"),
+        allergens=("dairy", "gluten"),
+        ingredients=(
+            _ing("Rolled Oats", 70.0, storage="bulk_shelf_stable", group="grains", bucket="plant_legume", query="oats", pack_g=500.0, price=99.0),
+            _ing("Toned Milk", 250.0, storage="bulk_shelf_stable", group="dairy", bucket="dairy", query="toned milk", pack_g=1000.0, price=72.0),
+            _ing("Shimla Apple", 100.0, units=1, storage="perishable", group="fruits", bucket="plant_legume", query="apple", pack_g=600.0, price=110.0),
+        ),
+    ),
+    RecipeSpec(
+        recipe_id="di_no_cook_pb_bread_chana",
+        title="Peanut Butter Toast & Roasted Chana Plate",
+        slot="dinner",
+        description="Simple no-cook high-calorie dinner with zero appliance needs.",
+        calories_kcal=525.0,
+        protein_g=20.0,
+        fiber_g=8.5,
+        carbs_g=68.0,
+        fat_g=20.0,
+        est_cost_inr=38.0,
+        active_cook_minutes=0,
+        required_appliances=(),
+        diet_tags=("veg", "egg", "non_veg", "vegan", "jain"),
+        allergens=("gluten", "peanut"),
+        ingredients=(
+            _ing("Whole Wheat Bread", 70.0, units=2, storage="perishable", group="grains", bucket="plant_legume", query="brown bread", pack_g=400.0, price=48.0),
+            _ing("Peanut Butter Unsweetened", 32.0, storage="bulk_shelf_stable", group="spreads", bucket="plant_legume", query="peanut butter", pack_g=350.0, price=179.0),
+            _ing("Roasted Chana", 35.0, storage="bulk_shelf_stable", group="snacks", bucket="plant_legume", query="roasted chana", pack_g=500.0, price=75.0),
+        ),
+    ),
+]

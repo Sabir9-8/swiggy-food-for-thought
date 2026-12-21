@@ -1,1822 +1,1047 @@
+"""Dual-horizon (28-day monthly-first -> 4-week split + 7-day legacy) cart optimizer."""
+
 from __future__ import annotations
 
-import re
+import math
 import uuid
-from typing import Iterable
+from dataclasses import dataclass, field
 
+from app.mcp_client import _has_cooking_capability
 from app.models import (
-    Appliance,
-    BudgetStatus,
-    CandidateItem,
     CartPlan,
-    DietClassification,
-    MacroTargets,
-    MonthlyEssentialsPlan,
-    MonthlyEssentialsRequest,
-    PlannedCartItem,
+    CatalogItem,
+    CategoryDiversity,
+    PlanItem,
     StudentIntake,
+    WeeklyOrderSlice,
 )
-from app.nutrition import evaluate_macro_status
+from app.pg_offsets import compute_pg_offsets
+from app.taxonomy import (
+    DAIRY_REGEX,
+    EGG_REGEX,
+    FISH_REGEX,
+    FRUIT_REGEX,
+    GRAIN_REGEX,
+    JAIN_FORBIDDEN_REGEX,
+    MEAT_REGEX,
+    NON_FOOD_REGEX,
+    OIL_FREE_CLAIM_REGEX,
+    PANTRY_SEASONING_REGEX,
+    RAW_MEAT_FISH_REGEX,
+    SOYA_ITEM_REGEX,
+    SPREAD_NUT_REGEX,
+    VEGGIE_REGEX,
+    count_egg_units,
+    has_egg_reference,
+    normalize_protein_bucket,
+    text_matches_allergen,
+)
+
+# Protein target bands
+MONTHLY_PROTEIN_LOW = 0.95
+MONTHLY_PROTEIN_HIGH = 1.05
+WEEKLY_PROTEIN_LOW = 0.90
+WEEKLY_PROTEIN_HIGH = 1.08
+
+# Budget tolerance band
+BUDGET_LOW_FACTOR = 0.90
+BUDGET_HIGH_FACTOR = 1.10
+
+# Diversity multipliers
+NEW_PROTEIN_BUCKET_BOOST = 1.45
+NEW_CATEGORY_GROUP_BOOST = 1.28
 
 
-ALLOWED_DIETS: dict[str, set[DietClassification]] = {
-    "jain": {"jain"},
-    "veg": {"jain", "veg"},
-    "eggetarian": {"jain", "veg", "eggetarian"},
-    "non_veg": {"jain", "veg", "eggetarian", "non_veg"},
-}
-
-COOKING_APPLIANCES: set[Appliance] = {
-    "kettle",
-    "induction",
-    "gas_stove",
-    "pan",
-    "pot",
-    "microwave",
-}
-
-
-def is_diet_compatible(
-    item_diet: DietClassification, preference: str
-) -> bool:
-    return item_diet in ALLOWED_DIETS.get(preference, {"jain", "veg"})
+@dataclass(slots=True)
+class HorizonSolution:
+    horizon_days: int
+    items: list[PlanItem]
+    total_cost_inr: float
+    budget_inr: float
+    within_budget_tolerance: bool
+    below_band_after_rebalance: bool
+    total_protein_g: float
+    total_calories_kcal: float
+    protein_target_g: float
+    calories_target_kcal: float
+    protein_pct: float
+    calories_pct: float
+    macro_status: str
+    warnings: list[str] = field(default_factory=list)
 
 
-_HIDDEN_ALLERGEN_PATTERNS: dict[str, tuple[str, ...]] = {
-    "gluten": (
-        "wheat",
-        "atta",
-        "maida",
-        "roti",
-        "naan",
-        "paratha",
-        "chapati",
-        "kulcha",
-        "bread",
-        "pasta",
-        "noodle",
-        "biscuit",
-        "sooji",
-        "rava",
-        "semolina",
-        "dalia",
-        "barley",
-        "rye",
-        "seitan",
-        "gluten",
-    ),
-    "dairy": (
-        "milk",
-        "paneer",
-        "butter",
-        "ghee",
-        "curd",
-        "dahi",
-        "yogurt",
-        "yoghurt",
-        "cheese",
-        "whey",
-        "cream",
-        "malai",
-        "khoya",
-        "lassi",
-        "buttermilk",
-        "casein",
-        "dairy",
-    ),
-    "peanut": ("peanut", "moongphali", "groundnut"),
-    "soy": ("soy", "soya", "tofu", "edamame", "tempeh"),
-    "egg": ("egg", "eggs", "omelette", "omelet", "bhurji", "anda", "mayo", "mayonnaise"),
-    "fish": ("fish", "rohu", "basa", "salmon", "tuna", "prawn", "shrimp"),
-}
+def _is_egg_sku(item: CatalogItem) -> bool:
+    return (
+        item.source == "instamart"
+        and (item.protein_bucket == "eggs" or has_egg_reference(item.name))
+    )
 
 
-def _scrub_safe_claims(text: str) -> str:
-    cleaned = text.lower()
-    for safe_phrase in (
-        "gluten-free",
-        "gluten free",
-        "dairy-free",
-        "dairy free",
-        "lactose-free",
-        "lactose free",
-        "eggless",
-        "peanut butter",
-        "almond butter",
-        "cashew butter",
-        "nut butter",
-        "cocoa butter",
-        "coconut milk",
-        "soy milk",
-        "soya milk",
-        "almond milk",
-        "oat milk",
-        "buttermilk",
-        "butterscotch",
-    ):
-        cleaned = cleaned.replace(safe_phrase, " ")
-    return cleaned
+def _egg_units_per_pack(item: CatalogItem) -> int:
+    if not has_egg_reference(f"{item.name} {item.pack_size_text}"):
+        return 0
+    if item.unit_count > 1:
+        return item.unit_count
+    return max(1, count_egg_units(item.name, item.pack_size_text))
 
 
-def is_allergy_safe(
-    item_allergens: Iterable[str],
-    user_allergies: Iterable[str],
-    item_text: str = "",
-) -> bool:
-    item_set = {a.strip().lower() for a in item_allergens if a.strip()}
-    user_set = {a.strip().lower() for a in user_allergies if a.strip()}
-    if item_set & user_set:
+def _is_soya_sku(item: CatalogItem) -> bool:
+    return bool(SOYA_ITEM_REGEX.search(item.name))
+
+
+def _is_raw_meat_fish(item: CatalogItem) -> bool:
+    return item.is_raw_sku and bool(RAW_MEAT_FISH_REGEX.search(item.name))
+
+
+def _is_spread_or_nut(item: CatalogItem) -> bool:
+    return item.category_group == "spreads" or bool(SPREAD_NUT_REGEX.search(item.name))
+
+
+def _is_pantry_seasoning(item: CatalogItem) -> bool:
+    return item.category_group == "pantry_seasoning" or bool(PANTRY_SEASONING_REGEX.search(item.name))
+
+
+def _is_salt(item: CatalogItem) -> bool:
+    low = item.name.lower()
+    return ("salt" in low or "namak" in low) and _is_pantry_seasoning(item)
+
+
+def _is_cooking_fat(item: CatalogItem) -> bool:
+    # Strip claims like "No Palm Oil" so chips/snacks NEVER match as cooking oil!
+    cleaned = OIL_FREE_CLAIM_REGEX.sub(" ", item.name or "").lower()
+    if _is_dairy_dessert_or_junk(item):
         return False
-    if not item_text or not user_set:
+    return (
+        any(
+            tok in cleaned
+            for tok in (
+                "cooking oil",
+                "sunflower oil",
+                "mustard oil",
+                "olive oil",
+                "soyabean oil",
+                "soybean oil",
+                "groundnut oil",
+                "rice bran oil",
+                "refined oil",
+                "kachi ghani",
+                "oil",
+                "butter",
+                "ghee",
+            )
+        )
+        and _is_pantry_seasoning(item)
+    )
+
+
+def _is_dal_or_pulse(item: CatalogItem) -> bool:
+    low = item.name.lower()
+    return any(tok in low for tok in ("dal", "lentil", "rajma", "chole", "kabuli", "moong", "toor", "arhar", "urad", "masoor", "chana")) and not any(tok in low for tok in ("roasted chana", "bhuna chana", "khichdi", "besan", "chips", "mixture", "namkeen"))
+
+
+def _is_bread(item: CatalogItem) -> bool:
+    low = item.name.lower()
+    return any(tok in low for tok in ("bread", "pav", "bun", "toast", "rusk")) and item.source == "instamart"
+
+
+def _is_rice_or_grain(item: CatalogItem) -> bool:
+    low = item.name.lower()
+    return item.category_group == "grains" and not _is_bread(item)
+
+
+def _is_processed_meat(item: CatalogItem) -> bool:
+    low = item.name.lower()
+    return any(tok in low for tok in ("nugget", "sausage", "salami", "burger", "patty", "popcorn", "seekh", "momos", "strip", "wing"))
+
+
+def _is_dairy_dessert_or_junk(item: CatalogItem) -> bool:
+    low = item.name.lower()
+    return any(tok in low for tok in ("chips", "namkeen", "bhujia", "mixture", "amrakhand", "shrikhand", "ice cream", "dessert", "sweet", "candy", "chocolate", "cookie", "biscuit", "cake", "pastry", "fruit yogurt", "flavoured", "flavored", "lassi"))
+
+
+def _is_milk_or_curd(item: CatalogItem) -> bool:
+    low = item.name.lower()
+    return item.category_group == "dairy" and any(tok in low for tok in ("milk", "curd", "dahi", "yogurt", "yoghurt")) and not _is_dairy_dessert_or_junk(item)
+
+
+def _is_paneer_or_tofu(item: CatalogItem) -> bool:
+    low = item.name.lower()
+    return ("paneer" in low or "tofu" in low) and item.source == "instamart"
+
+
+def _is_low_protein_filler(item: CatalogItem) -> bool:
+    """True for zero/low-protein pantry fillers eligible during high-protein budget floor repair."""
+    if item.protein_bucket in {"eggs", "meat", "fish", "supplement"}:
+        return False
+    if _is_soya_sku(item):
+        return False
+    if item.protein_g <= 0.1:
         return True
-    scrubbed = _scrub_safe_claims(item_text)
-    for allergen in user_set:
-        patterns = _HIDDEN_ALLERGEN_PATTERNS.get(allergen)
-        if patterns:
-            for pat in patterns:
-                if re.search(rf"\b{re.escape(pat)}\b", scrubbed):
-                    return False
-        elif re.search(rf"\b{re.escape(allergen)}\b", scrubbed):
+    # Strict filter: vegetables, fruits, seasonings, low-protein snacks, or low protein-per-calorie grains
+    protein_per_100kcal = (item.protein_g / max(item.calories_kcal, 1.0)) * 100.0
+    is_filler_category = (
+        item.category_group in {"vegetables", "fruits", "pantry_seasoning", "grains", "snacks"}
+        or bool(VEGGIE_REGEX.search(item.name))
+        or bool(FRUIT_REGEX.search(item.name))
+        or bool(GRAIN_REGEX.search(item.name))
+    )
+    return is_filler_category and (item.protein_g <= 20.0 and protein_per_100kcal <= 6.5)
+
+
+def _item_compatible(item: CatalogItem, intake: StudentIntake, excluded_ids: set[str]) -> bool:
+    if not item.in_stock:
+        return False
+    if item.item_id in excluded_ids:
+        return False
+    if item.source == "food" and not intake.allow_food_topup:
+        return False
+    # Never include non-food kitchenware (e.g., "Hung Curd Maker Strainer")
+    if item.source == "instamart" and NON_FOOD_REGEX.search(item.name):
+        return False
+    # Never include junk snacks/chips/desserts
+    if _is_dairy_dessert_or_junk(item):
+        return False
+
+    combined_text = f"{item.name} {item.brand} {' '.join(item.aliases)}".strip()
+
+    # Diet hard filters (strictly word-boundary regexes + diet_tags)
+    diet = intake.diet
+    tags = {t.lower() for t in item.diet_tags}
+    if diet == "veg":
+        if EGG_REGEX.search(combined_text) or MEAT_REGEX.search(combined_text) or FISH_REGEX.search(combined_text):
+            return False
+        if tags and "veg" not in tags:
+            return False
+    elif diet == "jain":
+        if JAIN_FORBIDDEN_REGEX.search(combined_text):
+            return False
+        if tags and "jain" not in tags:
+            return False
+    elif diet == "vegan":
+        if (
+            EGG_REGEX.search(combined_text)
+            or MEAT_REGEX.search(combined_text)
+            or FISH_REGEX.search(combined_text)
+            or DAIRY_REGEX.search(combined_text)
+        ):
+            return False
+        if tags and "vegan" not in tags:
+            return False
+    elif diet == "egg":
+        if MEAT_REGEX.search(combined_text) or FISH_REGEX.search(combined_text):
+            return False
+        if tags and "egg" not in tags:
+            return False
+
+    # Allergy hard filters (explicit allergens + word-boundary regexes)
+    item_allergens = {a.lower() for a in item.allergens}
+    for allergy in intake.allergies:
+        al = allergy.strip().lower()
+        if not al:
+            continue
+        if al in item_allergens:
+            return False
+        if al in {"lactose", "milk"} and "dairy" in item_allergens:
+            return False
+        if al == "eggs" and "egg" in item_allergens:
+            return False
+        if al == "egg" and "eggs" in item_allergens:
+            return False
+        if al == "soya" and "soy" in item_allergens:
+            return False
+        if al == "peanuts" and "peanut" in item_allergens:
+            return False
+        if al == "wheat" and "gluten" in item_allergens:
+            return False
+        if al == "seafood" and ("fish" in item_allergens or "shellfish" in item_allergens):
+            return False
+        if text_matches_allergen(combined_text, al):
+            return False
+
+    # Appliance hard filter
+    available = {a.lower() for a in intake.appliances}
+    # If user has induction/stove/gas, also treat pan/pot as usable ONLY if actually listed
+    for req in item.required_appliances:
+        if req.lower() not in available:
+            return False
+
+    # Cook-time hard filter (decoupled per-meal active cook minutes)
+    if item.active_cook_minutes > intake.max_cook_minutes_per_day:
+        return False
+
+    return True
+
+
+def _item_max_qty(item: CatalogItem, *, horizon_days: int) -> int:
+    is_monthly = horizon_days >= 28
+    if _is_pantry_seasoning(item):
+        return 1
+    if _is_dairy_dessert_or_junk(item):
+        return 1
+    if _is_egg_sku(item):
+        units = max(1, _egg_units_per_pack(item))
+        egg_cap = 72 if is_monthly else 18
+        return max(1, egg_cap // units)
+    if _is_soya_sku(item):
+        grams = item.pack_grams if item.pack_grams > 0 else 200.0
+        gram_cap = 1000.0 if is_monthly else 250.0
+        pack_cap = 4 if is_monthly else 1
+        return max(1, min(pack_cap, int(gram_cap // grams)))
+    if _is_dal_or_pulse(item):
+        grams = item.pack_grams if item.pack_grams > 0 else 500.0
+        gram_cap = 1500.0 if is_monthly else 500.0
+        pack_cap = 3 if is_monthly else 1
+        return max(1, min(pack_cap, int(gram_cap // grams)))
+    if _is_bread(item):
+        return 3 if is_monthly else 1
+    if _is_rice_or_grain(item):
+        grams = item.pack_grams if item.pack_grams > 0 else 500.0
+        gram_cap = 3000.0 if is_monthly else 1000.0
+        pack_cap = 3 if is_monthly else 1
+        return max(1, min(pack_cap, int(gram_cap // grams)))
+    if _is_processed_meat(item):
+        return 2 if is_monthly else 1
+    if _is_raw_meat_fish(item):
+        if is_monthly:
+            return 4 if item.pack_grams >= 900 else 6
+        return 2 if item.pack_grams >= 400 else 3
+    if _is_spread_or_nut(item):
+        if is_monthly:
+            return 2 if item.pack_grams >= 300 else 4
+        return 1
+    if item.protein_bucket == "supplement":
+        return 2 if is_monthly else 1
+    if item.source == "food":
+        return 8 if is_monthly else 2
+    if item.category_group in {"vegetables", "fruits", "dairy"}:
+        return 6 if is_monthly else 2
+    return 4 if is_monthly else 2
+
+
+def _global_cap_ok(
+    item: CatalogItem,
+    counts: dict[str, int],
+    catalog_map: dict[str, CatalogItem],
+    *,
+    horizon_days: int,
+) -> bool:
+    is_monthly = horizon_days >= 28
+    # Never allow non-food kitchenware or junk snacks/chips/amrakhand in any horizon
+    if item.source == "instamart" and NON_FOOD_REGEX.search(item.name):
+        return False
+    if _is_dairy_dessert_or_junk(item):
+        return False
+    if _is_egg_sku(item):
+        max_eggs = 72 if is_monthly else 18
+        current_eggs = sum(
+            _egg_units_per_pack(catalog_map[iid]) * qty
+            for iid, qty in counts.items()
+            if _is_egg_sku(catalog_map[iid])
+        )
+        if current_eggs + _egg_units_per_pack(item) > max_eggs:
+            return False
+    if _is_soya_sku(item):
+        max_grams = 1000.0 if is_monthly else 250.0
+        max_packs = 4 if is_monthly else 1
+        current_packs = sum(qty for iid, qty in counts.items() if _is_soya_sku(catalog_map[iid]))
+        current_grams = sum(
+            (catalog_map[iid].pack_grams or 200.0) * qty
+            for iid, qty in counts.items()
+            if _is_soya_sku(catalog_map[iid])
+        )
+        add_grams = item.pack_grams or 200.0
+        if current_packs + 1 > max_packs or current_grams + add_grams > max_grams + 1e-6:
+            return False
+    if _is_dal_or_pulse(item):
+        # Global cap across ALL brands of dal/pulses (never 14 kg of moong dal!)
+        max_grams = 1500.0 if is_monthly else 500.0
+        max_packs = 3 if is_monthly else 1
+        current_packs = sum(qty for iid, qty in counts.items() if _is_dal_or_pulse(catalog_map[iid]))
+        current_grams = sum(
+            (catalog_map[iid].pack_grams or 500.0) * qty
+            for iid, qty in counts.items()
+            if _is_dal_or_pulse(catalog_map[iid])
+        )
+        add_grams = item.pack_grams or 500.0
+        if current_packs + 1 > max_packs or current_grams + add_grams > max_grams + 1e-6:
+            return False
+    if _is_bread(item):
+        # Global cap across ALL brands of bread (never 11 loaves!)
+        max_packs = 3 if is_monthly else 1
+        current_packs = sum(qty for iid, qty in counts.items() if _is_bread(catalog_map[iid]))
+        if current_packs + 1 > max_packs:
+            return False
+    if _is_rice_or_grain(item):
+        max_grams = 3000.0 if is_monthly else 1000.0
+        current_grams = sum(
+            (catalog_map[iid].pack_grams or 500.0) * qty
+            for iid, qty in counts.items()
+            if _is_rice_or_grain(catalog_map[iid])
+        )
+        add_grams = item.pack_grams or 500.0
+        if current_grams + add_grams > max_grams + 1e-6:
+            return False
+    if _is_processed_meat(item):
+        max_packs = 2 if is_monthly else 1
+        current_packs = sum(qty for iid, qty in counts.items() if _is_processed_meat(catalog_map[iid]))
+        if current_packs + 1 > max_packs:
+            return False
+    if _is_raw_meat_fish(item) and not _is_processed_meat(item):
+        max_grams = 3000.0 if is_monthly else 1000.0
+        current_grams = sum(
+            (catalog_map[iid].pack_grams or 500.0) * qty
+            for iid, qty in counts.items()
+            if _is_raw_meat_fish(catalog_map[iid]) and not _is_processed_meat(catalog_map[iid])
+        )
+        add_grams = item.pack_grams or 500.0
+        if current_grams + add_grams > max_grams + 1e-6:
+            return False
+    if _is_paneer_or_tofu(item):
+        max_grams = 1600.0 if is_monthly else 400.0
+        current_grams = sum(
+            (catalog_map[iid].pack_grams or 200.0) * qty
+            for iid, qty in counts.items()
+            if _is_paneer_or_tofu(catalog_map[iid])
+        )
+        add_grams = item.pack_grams or 200.0
+        if current_grams + add_grams > max_grams + 1e-6:
+            return False
+    if _is_milk_or_curd(item):
+        max_grams = 6000.0 if is_monthly else 1500.0
+        current_grams = sum(
+            (catalog_map[iid].pack_grams or 500.0) * qty
+            for iid, qty in counts.items()
+            if _is_milk_or_curd(catalog_map[iid])
+        )
+        add_grams = item.pack_grams or 500.0
+        if current_grams + add_grams > max_grams + 1e-6:
+            return False
+    if _is_salt(item):
+        if any(_is_salt(catalog_map[iid]) and qty > 0 for iid, qty in counts.items()):
+            return False
+    if _is_cooking_fat(item):
+        # Allow at most 1 cooking oil/ghee/butter SKU globally (never 15 litres of oil!)
+        if any(_is_cooking_fat(catalog_map[iid]) and qty > 0 for iid, qty in counts.items()):
             return False
     return True
 
 
-def is_appliance_compatible(
-    appliance_options: list[list[Appliance]],
-    requires_fridge: bool,
-    available_appliances: Iterable[Appliance],
-) -> bool:
-    avail = set(available_appliances)
-    if requires_fridge and "fridge" not in avail:
-        return False
-    if not appliance_options:
-        return True
-    return any(set(combo).issubset(avail) for combo in appliance_options)
-
-
-def filter_candidates(
-    candidates: list[CandidateItem], intake: StudentIntake
-) -> list[CandidateItem]:
-    """
-    Apply channel mode, diet, allergy (including hidden gluten/dairy rules),
-    appliance/fridge checks, and cooked-meal prep-time limits.
-    Raw grocery SKUs (channel == 'instamart') are NOT rejected solely for SKU prep_time_min;
-    cook time applies to prepared Food meals and recipe ranking.
-    """
-    excluded = {eid.strip() for eid in intake.excluded_item_ids if eid.strip()}
-    eligible: list[CandidateItem] = []
-    for item in candidates:
-        if item.item_id in excluded:
-            continue
-        if intake.channel_mode == "instamart_only" and item.channel != "instamart":
-            continue
-        if intake.channel_mode == "food_only" and item.channel != "food":
-            continue
-        if not is_diet_compatible(item.diet_classification, intake.dietary_preference):
-            continue
-        if not is_allergy_safe(
-            item.allergens,
-            intake.allergies,
-            item_text=f"{item.name} {item.category} {item.description}",
-        ):
-            continue
-        if item.channel == "food" and item.prep_time_min > intake.max_cook_time_min:
-            continue
-        if not is_appliance_compatible(
-            item.appliance_options, item.requires_fridge, intake.appliances
-        ):
-            continue
-        eligible.append(item)
-    return eligible
-
-
-def _item_macros(item: CandidateItem) -> tuple[float, float, float, float]:
-    if item.nutrition is None:
-        return 0.0, 0.0, 0.0, 0.0
-    return (
-        item.nutrition.protein_g,
-        item.nutrition.calories_kcal,
-        item.nutrition.carbs_g,
-        item.nutrition.fat_g,
-    )
-
-
-def _anchor_type(item: CandidateItem) -> str | None:
-    """Identify core whole-food protein anchors: eggs, chicken, or fish."""
-    text = f"{item.name} {item.category}".lower()
-    cat = item.category.lower()
-    if cat == "eggs" or any(w in text for w in ("egg", "eggs", "omelette", "bhurji")):
-        if "eggless" not in text:
-            return "egg"
-    if cat == "fish" or any(w in text for w in ("fish", "rohu", "basa", "salmon", "tuna", "prawn", "shrimp")):
-        return "fish"
-    if cat == "meat" or any(w in text for w in ("chicken", "gizzard", "liver", "mutton", "keema")):
-        return "chicken"
-    return None
-
-
-def item_reroll_group(item: CandidateItem) -> str:
-    """
-    Classify an item into its culinary/nutritional line so rerolling an item
-    stays strictly within the same line (e.g. chicken/egg/fish stays chicken/egg/fish).
-    """
-    if _anchor_type(item) in {"chicken", "fish", "egg"}:
-        return "animal_protein_food" if item.channel == "food" else "animal_protein_instamart"
-    if _is_cooking_essential(item):
-        return "cooking_essential"
-    if item.channel == "food":
-        return "prepared_meal_food"
-    if _is_carb_or_meal_staple(item):
-        return "carb_staple_instamart"
-    return "veg_protein_instamart"
-
-
-_NON_DAIRY_BUTTERS = (
-    "peanut butter",
-    "almond butter",
-    "cashew butter",
-    "nut butter",
-    "cocoa butter",
-)
-_FALSE_FAT_DISHES = ("buttermilk", "butter chicken", "butter paneer", "butter masala", "butterscotch")
-
-
-def _is_salt_essential(item: CandidateItem) -> bool:
-    name_l = item.name.lower()
-    if any(w in name_l for w in ("salted", "chana", "peanut", "chips", "popcorn", "butter")):
-        return False
-    return re.search(r"\bsalt\b", name_l) is not None
-
-
-def _is_fat_essential(item: CandidateItem) -> bool:
-    name_l = item.name.lower()
-    if any(w in name_l for w in (*_NON_DAIRY_BUTTERS, *_FALSE_FAT_DISHES)):
-        return False
-    return (
-        re.search(
-            r"\b(butter|fat spread|margarine|table spread|cooking oil|sunflower oil|mustard oil|olive oil|groundnut oil|rice bran oil|ghee)\b",
-            name_l,
-        )
-        is not None
-    )
-
-
-def _is_cooking_essential(item: CandidateItem) -> bool:
-    if item.category == "cooking_essential":
-        return True
-    return _is_salt_essential(item) or _is_fat_essential(item)
-
-
-def _is_spread_item(item: CandidateItem) -> bool:
-    if _is_fat_essential(item):
-        return True
-    if item.category.lower() == "spreads":
-        return True
-    name_l = item.name.lower()
-    return any(
-        kw in name_l
-        for kw in (
-            *_NON_DAIRY_BUTTERS,
-            "cheese spread",
-            "chocolate spread",
-            "hazelnut spread",
-            "mayonnaise",
-            "spread",
-        )
-    )
-
-
-def get_compatible_recipe_ingredients(intake: StudentIntake) -> list[list[str]]:
-    """Return ingredient lists for starter recipes matching the student's utensils, cook time, diet, and allergies."""
-    from data.seed_nutrition import STARTER_RECIPES
-
-    compatible: list[list[str]] = []
-    for rec in STARTER_RECIPES:
-        if not is_diet_compatible(rec["diet_classification"], intake.dietary_preference):
-            continue
-        if not is_allergy_safe(rec["allergens"], intake.allergies):
-            continue
-        if int(rec["prep_time_min"]) > intake.max_cook_time_min:
-            continue
-        if not is_appliance_compatible(rec["appliance_options"], False, intake.appliances):
-            continue
-        ings = [str(ing).lower() for ing in rec["ingredients"]]
-        if ings:
-            compatible.append(ings)
-    return compatible
-
-
-def _is_carb_or_meal_staple(item: CandidateItem) -> bool:
-    cat = item.category.lower()
-    if cat in {
-        "grains",
-        "breakfast_grains",
-        "pulses",
-        "bakery",
-        "flour",
-        "budget_meal",
-        "food_thali",
-        "food_bowl",
-        "food_wrap",
-        "high_protein_meal",
-        "jain_meal",
-        "wrap",
-    }:
-        return True
-    text = item.name.lower()
-    return any(
-        w in text
-        for w in ("oats", "poha", "bread", "rice", "quinoa", "dal", "khichdi", "thali", "bowl", "wrap", "besan")
-    )
-
-
-def _has_cooking_appliances(appliances: Iterable[Appliance]) -> bool:
-    return bool(set(appliances) & COOKING_APPLIANCES)
-
-
-def _effective_max_units(item: CandidateItem) -> int:
-    """Apply realistic weekly pack caps on raw anchors and cooking essentials."""
-    if _is_cooking_essential(item):
-        return 1
-    anchor = _anchor_type(item)
-    if item.channel == "instamart" and anchor in {"chicken", "fish", "egg"}:
-        return min(item.max_weekly_units, 3)
-    return item.max_weekly_units
-
-
-def _recipe_synergy_bonus(
-    item: CandidateItem,
-    compatible_recipes: list[list[str]],
-    cart_corpus: str,
-) -> float:
-    """Boost Instamart items that match utensils/cook-time compatible recipes, especially completing meals."""
-    if item.channel != "instamart" or not compatible_recipes:
-        return 1.0
-    item_text = f"{item.name} {item.category} {item.description}".lower()
-    best_bonus = 1.0
-    for recipe_ings in compatible_recipes:
-        matched_this_item = any(ing in item_text for ing in recipe_ings)
-        if not matched_this_item:
-            continue
-        already_in_cart = sum(1 for ing in recipe_ings if ing in cart_corpus)
-        bonus = 1.42 if already_in_cart >= 1 else 1.20
-        if bonus > best_bonus:
-            best_bonus = bonus
-    return best_bonus
-
-
 def _marginal_score(
-    item: CandidateItem,
-    current_qty: int,
-    targets: MacroTargets,
+    item: CatalogItem,
+    *,
+    horizon_days: int,
     current_protein: float,
     current_calories: float,
-    intake: StudentIntake,
-    instamart_cost: float,
-    food_cost: float,
-    anchor_counts: dict[str, int],
-    compatible_recipes: list[list[str]] | None = None,
-    cart_corpus: str = "",
+    target_protein: float,
+    target_calories: float,
+    seen_buckets: set[str],
+    seen_categories: set[str],
+    current_qty: int,
+    remaining_budget: float,
 ) -> float:
-    protein, calories, carbs, _ = _item_macros(item)
-    protein_target = max(1.0, targets.weekly_protein_g)
-    calorie_target = max(1.0, targets.weekly_calories_kcal)
+    """Compute marginal value-per-rupee score for adding 1 pack of `item`.
 
-    projected_protein = current_protein + protein
-    projected_calories = current_calories + calories
+    NOTE: `horizon_days` is a REQUIRED keyword-only argument (never defaults to 28!).
+    """
+    if horizon_days <= 0:
+        raise ValueError("horizon_days must be positive.")
+    if item.price_inr <= 0 or item.price_inr > remaining_budget + 1e-6:
+        return -1.0
 
-    # 1. Target-matched protein utility with diminishing returns and overshoot penalty
-    if current_protein < protein_target * 0.92:
-        needed_p = min(protein, max(0.0, protein_target - current_protein))
-        soft_room = max(0.0, protein_target * 1.05 - current_protein)
-        tail_p = max(0.0, min(protein, soft_room) - needed_p)
-        protein_utility = (needed_p / protein_target) * 3.0 + (tail_p / protein_target) * 0.15
-    elif current_protein < protein_target * 0.98:
-        needed_p = min(protein, max(0.0, protein_target - current_protein))
-        soft_room = max(0.0, protein_target * 1.05 - current_protein)
-        tail_p = max(0.0, min(protein, soft_room) - needed_p)
-        protein_utility = (needed_p / protein_target) * 1.8 + (tail_p / protein_target) * 0.15
-    elif current_protein <= protein_target * 1.05:
-        soft_room = max(0.0, protein_target * 1.05 - current_protein)
-        protein_utility = (min(protein, soft_room) / protein_target) * 0.25
+    # Horizon-specific protein band ceiling
+    band_high = MONTHLY_PROTEIN_HIGH if horizon_days >= 28 else WEEKLY_PROTEIN_HIGH
+    safe_target_p = max(target_protein, 1.0)
+    safe_target_c = max(target_calories, 1.0)
+
+    p_ratio = current_protein / safe_target_p
+    c_ratio = current_calories / safe_target_c
+
+    # Protein gain with steep diminishing returns above 105% (or band_high)
+    p_gap = max(0.0, safe_target_p - current_protein)
+    c_gap = max(0.0, safe_target_c - current_calories)
+
+    if p_ratio < 0.95:
+        p_weight = 3.2
+    elif p_ratio < band_high:
+        p_weight = 1.6
     else:
-        protein_utility = 0.0
+        # Steep overshoot penalty above 105%
+        p_weight = 0.08
 
-    over_protein_penalty = 0.0
-    if projected_protein > protein_target * 1.05 and protein > 0:
-        mild_over = (projected_protein - protein_target * 1.05) / protein_target
-        severe_over = max(0.0, projected_protein - protein_target * 1.08) / protein_target
-        over_protein_penalty = mild_over * 2.4 + severe_over * 5.0
-        if calories < protein * 15.0:
-            # Strongly deter piling on lean dairy/protein snacks once weekly protein exceeds 105%
-            over_protein_penalty = max(over_protein_penalty * 3.0, 2.5 if projected_protein > protein_target * 1.08 else 1.0)
-        elif current_calories < calorie_target * 0.92 and calories >= protein * 18.0:
-            # When calories are still needed, avoid letting excess-protein penalty crush high-kcal staples (oats/quinoa/poha)
-            over_protein_penalty *= 0.45
+    # Prefer items that help fill remaining protein gap without huge overshoot
+    projected_p_ratio = (current_protein + item.protein_g) / safe_target_p
+    overshoot_penalty = 1.0
+    if item.protein_g > 5.0 and projected_p_ratio > band_high:
+        excess = projected_p_ratio - max(p_ratio, band_high)
+        overshoot_penalty = max(0.08, 1.0 - excess * 4.0)
 
-    # 2. Calorie & balanced carb/meal utility (aligned with protein & calorie needs)
-    cal_need = max(0.0, calorie_target - current_calories)
-    calorie_utility = (min(calories, cal_need) / calorie_target) * 1.35
+    p_contrib = (min(item.protein_g, p_gap + 0.08 * safe_target_p) / safe_target_p) * 100.0 * p_weight
+    c_contrib = (min(item.calories_kcal, c_gap + 0.15 * safe_target_c) / safe_target_c) * 100.0 * (
+        1.1 if c_ratio < 0.95 else 0.25
+    )
 
-    over_cal_penalty = 0.0
-    if projected_calories > calorie_target * 1.12 and calories > 0:
-        over_cal_penalty = ((projected_calories - calorie_target * 1.12) / calorie_target) * 1.5
+    # Small nutritional/produce baseline bonus so vegetables & fruits earn a slot for real students
+    variety_bonus = 0.0
+    if item.category_group in {"vegetables", "fruits"} and current_qty == 0:
+        variety_bonus = 6.0 if p_ratio >= 0.75 else 2.2
+    elif item.category_group == "grains" and current_qty == 0 and c_ratio < 0.90:
+        variety_bonus = 3.5
 
-    carb_balance_bonus = 0.0
-    if (
-        _is_carb_or_meal_staple(item)
-        and current_protein >= protein_target * 0.78
-        and cal_need > 0
-        and projected_calories <= calorie_target * 1.12
-    ):
-        carb_balance_bonus = min(
-            0.16 if item.channel == "food" else 0.14,
-            calorie_utility * 0.35,
-        )
+    raw_score = (p_contrib + c_contrib + variety_bonus) * overshoot_penalty
 
-    positive_utility = max(0.015, protein_utility + calorie_utility + carb_balance_bonus)
-    damped_utility = positive_utility / (1.0 + over_protein_penalty + over_cal_penalty)
-    value_per_rupee = damped_utility / max(1.0, item.price_inr)
+    # Diversity boosts
+    bucket = normalize_protein_bucket(item.protein_bucket)
+    if bucket not in seen_buckets and item.protein_g >= 8.0:
+        raw_score *= NEW_PROTEIN_BUCKET_BOOST
+    if item.category_group not in seen_categories:
+        raw_score *= NEW_CATEGORY_GROUP_BOOST
 
-    # 3. Prioritize eggs, chicken, and fish naturally as core protein anchors
-    anchor_bonus = 1.0
-    anchor = _anchor_type(item)
-    if anchor in {"egg", "chicken", "fish"} and current_protein < protein_target * 0.96:
-        seen_anchor = anchor_counts.get(anchor, 0)
-        if seen_anchor == 0:
-            anchor_bonus = 1.65
-        elif seen_anchor == 1:
-            anchor_bonus = 1.25
+    # Mild repeat dampening so baskets stay varied
+    repeat_damp = 1.0 / (1.0 + 0.35 * current_qty)
+    # Slight preference for shelf-stable staples during monthly planning
+    horizon_factor = 1.08 if (horizon_days >= 28 and item.storage_kind == "bulk_shelf_stable") else 1.0
+    # Slight preference for Instamart cost efficiency over food topups unless variety needed
+    source_factor = 0.85 if (item.source == "food" and p_ratio >= 0.80) else 1.0
 
-    # 4. Cook-time-aware ranking based on max_cook_time_min
-    cook_time_factor = 1.0
-    if intake.max_cook_time_min <= 10:
-        if item.prep_time_min <= 5:
-            cook_time_factor = 1.22
-        elif item.prep_time_min >= 8:
-            cook_time_factor = 0.85
-    elif intake.max_cook_time_min >= 20:
-        if item.prep_time_min >= 10:
-            cook_time_factor = 1.22
-        elif item.channel == "instamart" and item.prep_time_min == 0 and not _is_cooking_essential(item):
-            cook_time_factor = 0.92
-
-    # 5. Variety damping so optimizer builds a realistic multi-item weekly basket
-    diversity_factor = 1.0 / (1.0 + 0.50 * current_qty)
-
-    # 6. In hybrid mode, encourage mixing Instamart groceries and Swiggy Food meals
-    channel_bonus = 1.0
-    if intake.channel_mode == "hybrid":
-        total_so_far = instamart_cost + food_cost
-        if total_so_far > 0:
-            im_share = instamart_cost / total_so_far
-            fd_share = food_cost / total_so_far
-            if item.channel == "food" and fd_share < 0.25:
-                channel_bonus = 1.35
-            elif item.channel == "instamart" and im_share < 0.45:
-                channel_bonus = 1.25
-
-    recipe_bonus = _recipe_synergy_bonus(item, compatible_recipes or [], cart_corpus)
-
-    return value_per_rupee * anchor_bonus * cook_time_factor * diversity_factor * channel_bonus * recipe_bonus
+    return (raw_score * repeat_damp * horizon_factor * source_factor) / item.price_inr
 
 
-def _build_planned_item(item: CandidateItem, qty: int) -> PlannedCartItem:
-    protein, calories, carbs, fat = _item_macros(item)
-    line_total = round(item.price_inr * qty, 2)
-    return PlannedCartItem(
-        item=item,
+def _to_plan_item(item: CatalogItem, qty: int, reason: str = "") -> PlanItem:
+    return PlanItem(
+        item_id=item.item_id,
+        name=item.name,
+        source=item.source,
         quantity=qty,
-        line_total_inr=line_total,
-        total_protein_g=round(protein * qty, 1),
-        total_calories_kcal=round(calories * qty, 1),
-        total_carbs_g=round(carbs * qty, 1),
-        total_fat_g=round(fat * qty, 1),
-        protein_per_rupee=round(protein / max(1.0, item.price_inr), 3),
+        unit_price_inr=round(item.price_inr, 2),
+        total_price_inr=round(item.price_inr * qty, 2),
+        pack_size_text=item.pack_size_text,
+        pack_grams=item.pack_grams,
+        storage_kind=item.storage_kind,
+        protein_bucket=normalize_protein_bucket(item.protein_bucket),
+        category_group=item.category_group,
+        active_cook_minutes=item.active_cook_minutes,
+        in_stock=item.in_stock,
+        step_multiple=max(1, item.step_multiple),
+        restaurant_name=item.restaurant_name,
+        protein_g_per_unit=round(item.protein_g, 2),
+        calories_kcal_per_unit=round(item.calories_kcal, 2),
+        carbs_g_per_unit=round(item.carbs_g, 2),
+        fat_g_per_unit=round(item.fat_g, 2),
+        total_protein_g=round(item.protein_g * qty, 1),
+        total_calories_kcal=round(item.calories_kcal * qty, 1),
+        nutrition_source=item.nutrition_source,
+        reason=reason,
+        spin_id=item.spin_id,
+        sku_id=item.sku_id,
+        menu_item_id=item.menu_item_id,
+        restaurant_id=item.restaurant_id,
+        image_url=item.image_url,
+        mrp_inr=item.mrp_inr,
+        rating=item.rating,
+        delivery_time=item.delivery_time,
     )
 
 
-def _select_salt_and_fat_essentials(
-    budget: float,
-    appliances: Iterable[Appliance],
-    allergies: Iterable[str],
-    all_eligible: list[CandidateItem],
-) -> list[PlannedCartItem]:
-    """Select at most 1 cooking salt and 1 cooking fat/oil within `budget`."""
-    if budget <= 0:
-        return []
-    chosen: list[PlannedCartItem] = []
-    spent = 0.0
-
-    salt_pool = sorted(
-        (it for it in all_eligible if _is_salt_essential(it) and it.price_inr <= budget),
-        key=lambda it: it.price_inr,
-    )
-    if salt_pool:
-        salt_item = salt_pool[0]
-        chosen.append(_build_planned_item(salt_item, 1))
-        spent = round(spent + salt_item.price_inr, 2)
-
-    remaining = round(budget - spent, 2)
-    avail = set(appliances)
-    stove_pan = bool(avail & {"induction", "gas_stove"}) and bool(avail & {"pan", "pot"})
-    dairy_allergic = "dairy" in {a.lower() for a in allergies}
-
-    def _fat_rank(it: CandidateItem) -> tuple[int, int, float]:
-        nl = it.name.lower()
-        is_niche_vegan = (
-            any(k in nl for k in ("vegan", "plant based", "plant-based", "avocado", "buttery spread"))
-            and not dairy_allergic
-        )
-        prefers_oil = stove_pan and "oil" in nl
-        return (0 if is_niche_vegan else 1, 1 if prefers_oil else 0, -it.price_inr)
-
-    fat_pool = [
-        it for it in all_eligible if _is_fat_essential(it) and it.price_inr <= remaining
-    ]
-    if fat_pool:
-        fat_item = max(fat_pool, key=_fat_rank)
-        chosen.append(_build_planned_item(fat_item, 1))
-
-    return chosen
-
-
-def _allocate_monthly_essentials(
+def _solve_horizon(
+    candidates: list[CatalogItem],
     intake: StudentIntake,
-    all_eligible: list[CandidateItem],
-) -> list[PlannedCartItem]:
-    """
-    Build a separate 1-month cooking essentials list (salt, butter/oil/ghee)
-    within intake.monthly_essentials_budget_inr without consuming weekly protein budget.
-    """
-    budget = round(float(intake.monthly_essentials_budget_inr or 0.0), 2)
-    if budget <= 0 or intake.channel_mode not in {"instamart_only", "hybrid"}:
-        return []
-    if not _has_cooking_appliances(intake.appliances):
-        return []
-    has_cookable_groceries = any(
-        it.channel == "instamart" and it.prep_time_min > 0 and not _is_cooking_essential(it)
-        for it in all_eligible
+    *,
+    horizon_days: int,
+    budget_inr: float,
+    target_protein_g: float,
+    target_calories_kcal: float,
+) -> HorizonSolution:
+    """Solve one horizon (28-day monthly or 7-day weekly). `horizon_days` is REQUIRED keyword-only."""
+    warnings: list[str] = []
+    if budget_inr <= 0 or not candidates:
+        return HorizonSolution(
+            horizon_days=horizon_days,
+            items=[],
+            total_cost_inr=0.0,
+            budget_inr=round(budget_inr, 2),
+            within_budget_tolerance=budget_inr <= 0,
+            below_band_after_rebalance=budget_inr > 0,
+            total_protein_g=0.0,
+            total_calories_kcal=0.0,
+            protein_target_g=round(target_protein_g, 1),
+            calories_target_kcal=round(target_calories_kcal, 1),
+            protein_pct=0.0,
+            calories_pct=0.0,
+            macro_status="under_target",
+            warnings=["No compatible in-stock items available for this profile."],
+        )
+
+    catalog_map = {c.item_id: c for c in candidates}
+    budget_min = budget_inr * BUDGET_LOW_FACTOR
+    budget_max = budget_inr * BUDGET_HIGH_FACTOR
+    protein_band_low = MONTHLY_PROTEIN_LOW if horizon_days >= 28 else WEEKLY_PROTEIN_LOW
+    protein_band_high = MONTHLY_PROTEIN_HIGH if horizon_days >= 28 else WEEKLY_PROTEIN_HIGH
+
+    counts: dict[str, int] = {}
+    reasons: dict[str, str] = {}
+    total_cost = 0.0
+    total_protein = 0.0
+    total_calories = 0.0
+    seen_buckets: set[str] = set()
+    seen_categories: set[str] = set()
+
+    def _add(item: CatalogItem, reason: str) -> None:
+        nonlocal total_cost, total_protein, total_calories
+        counts[item.item_id] = counts.get(item.item_id, 0) + 1
+        reasons.setdefault(item.item_id, reason)
+        total_cost += item.price_inr
+        total_protein += item.protein_g
+        total_calories += item.calories_kcal
+        seen_buckets.add(normalize_protein_bucket(item.protein_bucket))
+        seen_categories.add(item.category_group)
+
+    def _remove(item: CatalogItem) -> None:
+        nonlocal total_cost, total_protein, total_calories
+        if counts.get(item.item_id, 0) <= 0:
+            return
+        counts[item.item_id] -= 1
+        if counts[item.item_id] == 0:
+            del counts[item.item_id]
+        total_cost = max(0.0, total_cost - item.price_inr)
+        total_protein = max(0.0, total_protein - item.protein_g)
+        total_calories = max(0.0, total_calories - item.calories_kcal)
+
+    # Phase 0: Reserve core seasoning (salt + 1 cooking fat) when cooking enabled
+    if _has_cooking_capability(intake.appliances, intake.max_cook_minutes_per_day):
+        salt_item = next(
+            (c for c in candidates if _is_salt(c) and not _is_dairy_dessert_or_junk(c) and c.price_inr <= budget_max),
+            None,
+        )
+        if salt_item and salt_item.price_inr + total_cost <= budget_max:
+            _add(salt_item, "Reserved cooking essential (salt)")
+        fat_item = next(
+            (
+                c
+                for c in sorted(candidates, key=lambda x: (0 if "oil" in x.name.lower() else 1, x.price_inr))
+                if _is_cooking_fat(c)
+                and not _is_dairy_dessert_or_junk(c)
+                and c.price_inr + total_cost <= budget_max
+            ),
+            None,
+        )
+        if fat_item:
+            _add(fat_item, "Reserved cooking essential (oil/butter)")
+
+    # Phase 1: Greedy marginal-utility selection up to target protein / budget
+    max_iters = 160 if horizon_days >= 28 else 60
+    for _ in range(max_iters):
+        remaining_budget = budget_max - total_cost
+        if remaining_budget <= 1.0:
+            break
+        # Stop greedy protein packing if we're already inside budget band AND inside protein band
+        p_ratio = total_protein / max(target_protein_g, 1.0)
+        if total_cost >= budget_inr and p_ratio >= protein_band_low:
+            break
+
+        best_item: CatalogItem | None = None
+        best_score = 0.0
+        for item in candidates:
+            cur_qty = counts.get(item.item_id, 0)
+            if cur_qty >= _item_max_qty(item, horizon_days=horizon_days):
+                continue
+            if not _global_cap_ok(item, counts, catalog_map, horizon_days=horizon_days):
+                continue
+            score = _marginal_score(
+                item,
+                horizon_days=horizon_days,
+                current_protein=total_protein,
+                current_calories=total_calories,
+                target_protein=target_protein_g,
+                target_calories=target_calories_kcal,
+                seen_buckets=seen_buckets,
+                seen_categories=seen_categories,
+                current_qty=cur_qty,
+                remaining_budget=remaining_budget,
+            )
+            if score > best_score:
+                best_score = score
+                best_item = item
+
+        if best_item is None or best_score <= 0.0:
+            break
+
+        # If adding best_item would push protein past band ceiling when already near/at target, let Phase 3 use low-protein fillers
+        if target_protein_g > 0 and p_ratio >= protein_band_low:
+            if (total_protein + best_item.protein_g) / target_protein_g > protein_band_high and not _is_low_protein_filler(best_item):
+                break
+        if target_protein_g > 0 and p_ratio >= protein_band_high and not _is_low_protein_filler(best_item):
+            break
+
+        reason = (
+            "Core protein anchor"
+            if best_item.protein_g >= 25.0 and best_item.item_id not in counts
+            else ("Balanced produce/staple" if _is_low_protein_filler(best_item) else "Macro & variety boost")
+        )
+        _add(best_item, reason)
+
+    # Phase 2: Trim if over budget_max
+    trim_guard = 0
+    while total_cost > budget_max + 1e-6 and counts and trim_guard < 100:
+        trim_guard += 1
+        removable = [
+            catalog_map[iid]
+            for iid in counts
+            if not _is_salt(catalog_map[iid]) and not _is_cooking_fat(catalog_map[iid])
+        ]
+        if not removable:
+            removable = [catalog_map[iid] for iid in counts]
+        # Prefer trimming item with highest excess protein (if over target) or lowest protein/rupee
+        if target_protein_g > 0 and (total_protein / target_protein_g) > protein_band_high:
+            victim = max(removable, key=lambda x: (x.protein_g / max(x.price_inr, 1.0), x.price_inr))
+        else:
+            victim = min(removable, key=lambda x: (x.protein_g / max(x.price_inr, 1.0), -x.price_inr))
+        _remove(victim)
+
+    # Phase 3: Budget floor repair (MANDATORY Fix #4!)
+    # When below budget_min AND protein >= 105%, repair STRICTLY with zero/low-protein fillers.
+    # If none remain, stop cleanly and flag below_band_after_rebalance=True.
+    below_band_after_rebalance = False
+    repair_guard = 0
+    while total_cost < budget_min - 1e-6 and repair_guard < 100:
+        repair_guard += 1
+        remaining = budget_max - total_cost
+        p_ratio = total_protein / max(target_protein_g, 1.0) if target_protein_g > 0 else 1.0
+        high_protein_capped = target_protein_g > 0 and p_ratio >= 1.00
+
+        eligible: list[CatalogItem] = []
+        for item in candidates:
+            if item.price_inr > remaining + 1e-6:
+                continue
+            cur_qty = counts.get(item.item_id, 0)
+            if cur_qty >= _item_max_qty(item, horizon_days=horizon_days):
+                continue
+            if not _global_cap_ok(item, counts, catalog_map, horizon_days=horizon_days):
+                continue
+            if high_protein_capped:
+                if not _is_low_protein_filler(item):
+                    continue
+                # Keep protein strictly within the band ceiling (allow zero/tiny-protein items like salt/oil/apples)
+                projected_ratio = (total_protein + item.protein_g) / max(target_protein_g, 1.0)
+                if projected_ratio > protein_band_high and item.protein_g > 2.0:
+                    continue
+            eligible.append(item)
+
+        if not eligible:
+            below_band_after_rebalance = True
+            if high_protein_capped:
+                warnings.append(
+                    f"Stopped budget floor repair at ₹{total_cost:.0f} to avoid overshooting protein "
+                    f"({p_ratio * 100:.1f}% of target); no low-protein pantry fillers remained within caps."
+                )
+            break
+
+        # Pick best filler (prefer variety, low repeat count, and helpful calories)
+        if high_protein_capped:
+            chosen = max(
+                eligible,
+                key=lambda x: (
+                    1 if x.category_group in {"vegetables", "fruits"} else 0,
+                    -counts.get(x.item_id, 0),
+                    -x.protein_g,
+                    x.price_inr,
+                ),
+            )
+            _add(chosen, "Low-protein pantry filler (budget balance)")
+        else:
+            chosen = max(
+                eligible,
+                key=lambda x: (
+                    (x.protein_g * 2.0 + x.calories_kcal * 0.03) / max(x.price_inr, 1.0)
+                    * (1.0 / (1.0 + 0.5 * counts.get(x.item_id, 0)))
+                ),
+            )
+            _add(chosen, "Budget-band macro balance")
+
+    if total_cost < budget_min - 1e-6:
+        below_band_after_rebalance = True
+
+    items = [
+        _to_plan_item(catalog_map[iid], qty, reasons.get(iid, ""))
+        for iid, qty in counts.items()
+    ]
+    items.sort(key=lambda x: (0 if x.storage_kind == "bulk_shelf_stable" else 1, -x.total_protein_g, x.name))
+
+    total_cost_r = round(sum(i.total_price_inr for i in items), 2)
+    total_protein_r = round(sum(i.total_protein_g for i in items), 1)
+    total_calories_r = round(sum(i.total_calories_kcal for i in items), 1)
+    protein_pct = round((total_protein_r / target_protein_g) * 100.0, 1) if target_protein_g > 0 else 100.0
+    calories_pct = round((total_calories_r / target_calories_kcal) * 100.0, 1) if target_calories_kcal > 0 else 100.0
+
+    within_budget = (budget_min - 0.01) <= total_cost_r <= (budget_max + 0.01)
+    if protein_pct < protein_band_low * 100.0:
+        macro_status = "under_target"
+    elif protein_pct > protein_band_high * 100.0:
+        macro_status = "above_target"
+    else:
+        macro_status = "on_target"
+
+    return HorizonSolution(
+        horizon_days=horizon_days,
+        items=items,
+        total_cost_inr=total_cost_r,
+        budget_inr=round(budget_inr, 2),
+        within_budget_tolerance=within_budget,
+        below_band_after_rebalance=below_band_after_rebalance,
+        total_protein_g=total_protein_r,
+        total_calories_kcal=total_calories_r,
+        protein_target_g=round(target_protein_g, 1),
+        calories_target_kcal=round(target_calories_kcal, 1),
+        protein_pct=protein_pct,
+        calories_pct=calories_pct,
+        macro_status=macro_status,
+        warnings=warnings,
     )
-    if not has_cookable_groceries:
-        return []
-    return _select_salt_and_fat_essentials(
-        budget=budget,
-        appliances=intake.appliances,
-        allergies=intake.allergies,
-        all_eligible=all_eligible,
+
+
+def _slice_plan_item(src: PlanItem, qty: int) -> PlanItem:
+    return src.model_copy(
+        update={
+            "quantity": qty,
+            "total_price_inr": round(src.unit_price_inr * qty, 2),
+            "total_protein_g": round(src.protein_g_per_unit * qty, 1),
+            "total_calories_kcal": round(src.calories_kcal_per_unit * qty, 1),
+        }
+    )
+
+
+def _build_weekly_splits(
+    monthly_items: list[PlanItem],
+    weekly_protein_target_g: float,
+) -> list[WeeklyOrderSlice]:
+    """Split 28-day monthly basket into 4 shelf-life-aware weekly slices with EXACT conservation.
+
+    - `bulk_shelf_stable` -> 100% ordered in Week 1 (`bulk_items`); macros burned down 1/4 per week.
+    - `perishable` & `food_topup` -> base `q // 4`, remainder `q % 4` assigned to the week with
+      lowest `(consumed_protein_g, order_cost_inr, week_index)`.
+    - Week 4 absorbs any rounding residuals so sum(W1..W4) == monthly totals exactly.
+    """
+    week_items: list[list[PlanItem]] = [[], [], [], []]
+    order_cost = [0.0, 0.0, 0.0, 0.0]
+    consumed_protein = [0.0, 0.0, 0.0, 0.0]
+    consumed_calories = [0.0, 0.0, 0.0, 0.0]
+
+    # Step 1: Place 100% of bulk shelf-stable items in Week 1; share macros 1/4 per week
+    bulk_items = [i for i in monthly_items if i.storage_kind == "bulk_shelf_stable"]
+    perishable_items = [i for i in monthly_items if i.storage_kind != "bulk_shelf_stable"]
+
+    for item in bulk_items:
+        week_items[0].append(_slice_plan_item(item, item.quantity))
+        order_cost[0] += item.total_price_inr
+        share_p = item.total_protein_g / 4.0
+        share_c = item.total_calories_kcal / 4.0
+        for w in range(4):
+            consumed_protein[w] += share_p
+            consumed_calories[w] += share_c
+
+    # Step 2: Split perishables & food top-ups evenly, assigning remainders greedily
+    perishable_alloc: dict[str, list[int]] = {}
+    for item in sorted(perishable_items, key=lambda x: (-x.protein_g_per_unit, -x.unit_price_inr, x.item_id)):
+        base = item.quantity // 4
+        rem = item.quantity % 4
+        alloc = [base, base, base, base]
+        for w in range(4):
+            if base > 0:
+                order_cost[w] += base * item.unit_price_inr
+                consumed_protein[w] += base * item.protein_g_per_unit
+                consumed_calories[w] += base * item.calories_kcal_per_unit
+        for _ in range(rem):
+            target_w = min(range(4), key=lambda w: (consumed_protein[w], order_cost[w], w))
+            alloc[target_w] += 1
+            order_cost[target_w] += item.unit_price_inr
+            consumed_protein[target_w] += item.protein_g_per_unit
+            consumed_calories[target_w] += item.calories_kcal_per_unit
+        perishable_alloc[item.item_id] = alloc
+
+    for item in perishable_items:
+        alloc = perishable_alloc[item.item_id]
+        for w in range(4):
+            if alloc[w] > 0:
+                week_items[w].append(_slice_plan_item(item, alloc[w]))
+
+    # Step 3: Build WeeklyOrderSlice objects with exact conservation (W4 absorbs rounding residual)
+    monthly_total_cost = round(sum(i.total_price_inr for i in monthly_items), 2)
+    monthly_total_protein = round(sum(i.total_protein_g for i in monthly_items), 1)
+    monthly_total_calories = round(sum(i.total_calories_kcal for i in monthly_items), 1)
+
+    labels = [
+        "Week 1 (Monthly Bulk + Fresh)",
+        "Week 2 (Fresh Refill)",
+        "Week 3 (Fresh Refill)",
+        "Week 4 (Fresh Refill)",
+    ]
+
+    slices: list[WeeklyOrderSlice] = []
+    sum_order_cost = 0.0
+    sum_order_p = 0.0
+    sum_order_c = 0.0
+    sum_cons_p = 0.0
+    sum_cons_c = 0.0
+
+    for w in range(4):
+        items_w = week_items[w]
+        bulk_w = [i for i in items_w if i.storage_kind == "bulk_shelf_stable"]
+        perish_w = [i for i in items_w if i.storage_kind != "bulk_shelf_stable"]
+        im_w = [i for i in items_w if i.source == "instamart"]
+        food_w = [i for i in items_w if i.source == "food"]
+
+        if w < 3:
+            w_cost = round(sum(i.total_price_inr for i in items_w), 2)
+            w_order_p = round(sum(i.total_protein_g for i in items_w), 1)
+            w_order_c = round(sum(i.total_calories_kcal for i in items_w), 1)
+            w_cons_p = round(consumed_protein[w], 1)
+            w_cons_c = round(consumed_calories[w], 1)
+            sum_order_cost += w_cost
+            sum_order_p += w_order_p
+            sum_order_c += w_order_c
+            sum_cons_p += w_cons_p
+            sum_cons_c += w_cons_c
+        else:
+            w_cost = round(monthly_total_cost - sum_order_cost, 2)
+            w_order_p = round(monthly_total_protein - sum_order_p, 1)
+            w_order_c = round(monthly_total_calories - sum_order_c, 1)
+            w_cons_p = round(monthly_total_protein - sum_cons_p, 1)
+            w_cons_c = round(monthly_total_calories - sum_cons_c, 1)
+
+        bulk_cost = round(sum(i.total_price_inr for i in bulk_w), 2)
+        perish_cost = round(sum(i.total_price_inr for i in perish_w), 2)
+        wk_pct = (
+            round((w_cons_p / weekly_protein_target_g) * 100.0, 1)
+            if weekly_protein_target_g > 0
+            else 100.0
+        )
+
+        slices.append(
+            WeeklyOrderSlice(
+                week_number=w + 1,
+                label=labels[w],
+                items=items_w,
+                bulk_items=bulk_w,
+                perishable_items=perish_w,
+                instamart_items=im_w,
+                food_items=food_w,
+                total_cost_inr=w_cost,
+                bulk_cost_inr=bulk_cost,
+                perishable_cost_inr=perish_cost,
+                total_protein_g=w_order_p,
+                total_calories_kcal=w_order_c,
+                consumed_protein_g=w_cons_p,
+                consumed_calories_kcal=w_cons_c,
+                weekly_protein_pct=wk_pct,
+            )
+        )
+    return slices
+
+
+def _compute_diversity(items: list[PlanItem]) -> CategoryDiversity:
+    buckets: dict[str, int] = {}
+    groups: dict[str, int] = {}
+    for item in items:
+        b = normalize_protein_bucket(item.protein_bucket)
+        buckets[b] = buckets.get(b, 0) + item.quantity
+        groups[item.category_group] = groups.get(item.category_group, 0) + item.quantity
+    return CategoryDiversity(
+        protein_buckets=buckets,
+        category_groups=groups,
+        unique_protein_buckets=len(buckets),
+        unique_category_groups=len(groups),
     )
 
 
 def optimize_cart(
+    catalog: list[CatalogItem],
     intake: StudentIntake,
-    candidates: list[CandidateItem],
-    targets: MacroTargets,
-    mcp_mode: str = "mock",
+    excluded_item_ids: list[str] | None = None,
+    queries_used: list[str] | None = None,
 ) -> CartPlan:
-    """Select item quantities within [0.90 * budget, 1.10 * budget] targeting computed user macros."""
-    all_eligible = filter_candidates(candidates, intake)
-    eligible = [it for it in all_eligible if not _is_cooking_essential(it)] or all_eligible
-    budget_min = targets.budget_min_inr
-    budget_max = targets.budget_max_inr
-    warnings: list[str] = []
+    """Dual-horizon optimizer: solves 28-day monthly + 4-week split AND 7-day legacy plan."""
+    excluded = set(excluded_item_ids or [])
+    pg_macros, bmi_info = compute_pg_offsets(intake)
+    candidates = [item for item in catalog if _item_compatible(item, intake, excluded)]
 
-    if intake.single_restaurant_food and intake.channel_mode in {"food_only", "hybrid"}:
-        food_pool = [it for it in eligible if it.channel == "food"]
-        if food_pool:
-            by_rest: dict[str, list[CandidateItem]] = {}
-            for it in food_pool:
-                key = it.restaurant_id or it.brand_or_restaurant or "default"
-                by_rest.setdefault(key, []).append(it)
-            if len(by_rest) > 1:
-                def _rest_score(key: str) -> tuple[int, int, float, int, float]:
-                    items_r = by_rest[key]
-                    max_cap = sum(x.price_inr * x.max_weekly_units for x in items_r)
-                    can_reach_floor = 1 if (intake.channel_mode != "food_only" or max_cap >= budget_min) else 0
-                    hybrid_affordable = 1 if (
-                        intake.channel_mode != "hybrid"
-                        or any(x.price_inr <= budget_max * 0.55 for x in items_r)
-                    ) else 0
-                    total_protein_cap = sum(
-                        _item_macros(x)[0] * x.max_weekly_units for x in items_r
-                    )
-                    efficiency = sum(
-                        _item_macros(x)[0] / max(1.0, x.price_inr) for x in items_r
-                    )
-                    return (
-                        hybrid_affordable,
-                        can_reach_floor,
-                        min(total_protein_cap, targets.weekly_protein_g),
-                        len(items_r),
-                        efficiency,
-                    )
-
-                best_rest = max(by_rest, key=_rest_score)
-                eligible = [
-                    it
-                    for it in eligible
-                    if it.channel != "food"
-                    or (it.restaurant_id or it.brand_or_restaurant or "default") == best_rest
-                ]
-
-    if targets.underweight_fat_loss_warning:
-        warnings.append(targets.underweight_fat_loss_warning)
-
-    if not eligible:
-        warnings.append(
-            "No catalog items matched all dietary, allergy, and appliance constraints."
-        )
-        macro_status = evaluate_macro_status(
-            targets=targets,
-            total_protein_g=0.0,
-            total_calories_kcal=0.0,
-            total_cost_inr=0.0,
-            channel_mode=intake.channel_mode,
-            eligible_count=0,
-        )
-        return CartPlan(
-            plan_id=f"plan_{uuid.uuid4().hex[:10]}",
-            intake=intake,
-            targets=targets,
-            items=[],
-            instamart_items=[],
-            food_items=[],
-            total_cost_inr=0.0,
-            instamart_cost_inr=0.0,
-            food_cost_inr=0.0,
-            budget_min_inr=budget_min,
-            budget_max_inr=budget_max,
-            within_budget_tolerance=False,
-            budget_status="below_band",
-            below_band_after_rebalance=False,
-            budget_delta_pct=-100.0,
-            total_protein_g=0.0,
-            total_calories_kcal=0.0,
-            total_carbs_g=0.0,
-            total_fat_g=0.0,
-            protein_attainment_pct=0.0,
-            calorie_attainment_pct=0.0,
-            macro_status=macro_status,
-            monthly_essentials=[],
-            monthly_essentials_cost_inr=0.0,
-            monthly_essentials_budget_inr=(
-                round(float(intake.monthly_essentials_budget_inr), 2)
-                if intake.include_monthly_essentials
-                else 0.0
-            ),
-            warnings=warnings,
-            mcp_mode=mcp_mode,  # type: ignore[arg-type]
-        )
-
-    by_id: dict[str, CandidateItem] = {it.item_id: it for it in eligible}
-    counts: dict[str, int] = {it.item_id: 0 for it in eligible}
-    anchor_counts: dict[str, int] = {"egg": 0, "chicken": 0, "fish": 0}
-    compatible_recipes = get_compatible_recipe_ingredients(intake)
-
-    def _current_cart_corpus() -> str:
-        return " ".join(
-            f"{by_id[iid].name} {by_id[iid].category}".lower()
-            for iid, q in counts.items()
-            if q > 0
-        )
-
-    total_cost = 0.0
-    im_cost = 0.0
-    fd_cost = 0.0
-    total_protein = 0.0
-    total_calories = 0.0
-
-    def add_unit(item: CandidateItem) -> None:
-        nonlocal total_cost, im_cost, fd_cost, total_protein, total_calories
-        p, c, _, _ = _item_macros(item)
-        counts[item.item_id] += 1
-        total_cost = round(total_cost + item.price_inr, 2)
-        if item.channel == "instamart":
-            im_cost = round(im_cost + item.price_inr, 2)
-        else:
-            fd_cost = round(fd_cost + item.price_inr, 2)
-        total_protein += p
-        total_calories += c
-        anchor = _anchor_type(item)
-        if anchor in anchor_counts:
-            anchor_counts[anchor] += 1
-
-    def remove_unit(item: CandidateItem) -> None:
-        nonlocal total_cost, im_cost, fd_cost, total_protein, total_calories
-        p, c, _, _ = _item_macros(item)
-        counts[item.item_id] -= 1
-        total_cost = round(total_cost - item.price_inr, 2)
-        if item.channel == "instamart":
-            im_cost = round(im_cost - item.price_inr, 2)
-        else:
-            fd_cost = round(fd_cost - item.price_inr, 2)
-        total_protein -= p
-        total_calories -= c
-        anchor = _anchor_type(item)
-        if anchor in anchor_counts and anchor_counts[anchor] > 0:
-            anchor_counts[anchor] -= 1
-
-    # Phase 1: Hybrid seed — ensure both channels fit cleanly without single_restaurant conflict
-    if intake.channel_mode == "hybrid":
-        im_items = [
-            it
-            for it in eligible
-            if it.channel == "instamart"
-            and not _is_cooking_essential(it)
-            and it.price_inr <= budget_max
-        ]
-        fd_items = [it for it in eligible if it.channel == "food" and it.price_inr <= budget_max]
-        if im_items and fd_items:
-            best_im = max(
-                im_items,
-                key=lambda x: _marginal_score(
-                    x, 0, targets, total_protein, total_calories, intake, im_cost, fd_cost, anchor_counts
-                ),
-            )
-            fd_pool = [it for it in fd_items if it.price_inr <= budget_max * 0.65] or fd_items
-            best_fd = max(
-                fd_pool,
-                key=lambda x: _marginal_score(
-                    x, 0, targets, total_protein, total_calories, intake, im_cost, fd_cost, anchor_counts
-                ),
-            )
-            if total_cost + best_im.price_inr + best_fd.price_inr <= budget_max:
-                add_unit(best_im)
-                add_unit(best_fd)
-            else:
-                # Pick highest-scoring affordable pair so single_restaurant Food isn't crowded out
-                best_pair: tuple[float, CandidateItem, CandidateItem] | None = None
-                for im_c in sorted(im_items, key=lambda x: x.price_inr)[:8]:
-                    for fd_c in sorted(fd_items, key=lambda x: x.price_inr)[:6]:
-                        if round(im_c.price_inr + fd_c.price_inr, 2) <= budget_max:
-                            sc = _marginal_score(
-                                im_c, 0, targets, total_protein, total_calories, intake, im_cost, fd_cost, anchor_counts
-                            ) + _marginal_score(
-                                fd_c, 0, targets, total_protein, total_calories, intake, im_cost, fd_cost, anchor_counts
-                            )
-                            if best_pair is None or sc > best_pair[0]:
-                                best_pair = (sc, im_c, fd_c)
-                if best_pair is not None:
-                    add_unit(best_pair[1])
-                    add_unit(best_pair[2])
-                elif total_cost + best_im.price_inr <= budget_max:
-                    add_unit(best_im)
-
-    # Phase 1.2: Seed core protein anchors (eggs, chicken, fish) when diet/allergies/budget allow
-    if targets.weekly_budget_inr >= 900:
-        for anchor_name in ("egg", "chicken", "fish"):
-            if anchor_counts.get(anchor_name, 0) > 0:
-                continue
-            if total_protein >= targets.weekly_protein_g * 0.92:
-                break
-            anchor_pool = [
-                it
-                for it in eligible
-                if _anchor_type(it) == anchor_name
-                and counts[it.item_id] < _effective_max_units(it)
-                and round(total_cost + it.price_inr, 2) <= targets.weekly_budget_inr * 0.95
-            ]
-            if not anchor_pool:
-                continue
-            # Prefer Instamart anchor in instamart_only/hybrid when budget allows, else best protein/rupee
-            best_anchor = max(
-                anchor_pool,
-                key=lambda it: (
-                    1 if (intake.channel_mode != "food_only" and it.channel == "instamart") else 0,
-                    _item_macros(it)[0] / max(1.0, it.price_inr),
-                ),
-            )
-            add_unit(best_anchor)
-
-    # Phase 2: Two-stage greedy fill (Pass A: variety-capped, Pass B: sparse-pool / floor top-up)
-    aim_budget = targets.weekly_budget_inr
-    non_essential_eligible = [it for it in eligible if not _is_cooking_essential(it)]
-    n_eligible = len(non_essential_eligible) or len(eligible)
-
-    if n_eligible >= 4:
-        max_spend_share_inr = round(targets.weekly_budget_inr * 0.35, 2)
-        max_protein_share_g = round(targets.weekly_protein_g * 0.45, 2)
-    elif n_eligible == 3:
-        max_spend_share_inr = round(targets.weekly_budget_inr * 0.45, 2)
-        max_protein_share_g = round(targets.weekly_protein_g * 0.55, 2)
-    elif n_eligible == 2:
-        max_spend_share_inr = round(targets.weekly_budget_inr * 0.60, 2)
-        max_protein_share_g = float("inf")
-    else:
-        max_spend_share_inr = budget_max
-        max_protein_share_g = float("inf")
-
-    def _soft_qty_cap(item: CandidateItem) -> int:
-        eff_max = _effective_max_units(item)
-        if n_eligible >= 4:
-            return min(eff_max, 4, max(2, (eff_max + 1) // 2))
-        return eff_max
-
-    def _passes_variety_cap(item: CandidateItem) -> bool:
-        qty = counts[item.item_id]
-        if _is_cooking_essential(item):
-            # Avoid selecting duplicate fats if one cooking fat is already included
-            if _is_fat_essential(item) and any(
-                counts[x.item_id] > 0 for x in eligible if _is_fat_essential(x)
-            ):
-                return False
-            return qty == 0
-        if qty == 0:
-            # Consolidate whole eggs into a single Instamart egg SKU (scale quantity instead of duplicate lines)
-            if (
-                n_eligible >= 4
-                and item.channel == "instamart"
-                and _anchor_type(item) == "egg"
-                and any(
-                    counts[x.item_id] > 0 and x.item_id != item.item_id
-                    for x in eligible
-                    if x.channel == "instamart" and _anchor_type(x) == "egg"
-                )
-            ):
-                return False
-            # Consolidate Instamart spreads (peanut/nut butter, cheese/fat spreads) to 1 SKU
-            if (
-                n_eligible >= 4
-                and item.channel == "instamart"
-                and _is_spread_item(item)
-                and any(
-                    counts[x.item_id] > 0 and x.item_id != item.item_id
-                    for x in eligible
-                    if x.channel == "instamart" and _is_spread_item(x)
-                )
-            ):
-                return False
-            # Cap saturated ingredient families (e.g. multiple nearly identical Oats SKUs)
-            # during Pass A when diverse alternatives exist so carts aren't all-oats.
-            if n_eligible >= 6 and item.channel == "instamart" and any(
-                w in item.name.lower() for w in ("oats", "oatmeal", "muesli", "granola")
-            ):
-                oats_in_cart = [
-                    x for x in eligible
-                    if counts[x.item_id] > 0
-                    and x.channel == "instamart"
-                    and any(w in x.name.lower() for w in ("oats", "oatmeal", "muesli", "granola"))
-                ]
-                oats_spend = sum(counts[x.item_id] * x.price_inr for x in oats_in_cart)
-                if len(oats_in_cart) >= 2 or (oats_spend + item.price_inr) > targets.weekly_budget_inr * 0.35:
-                    return False
-            return True
-        if qty >= _soft_qty_cap(item):
-            return False
-        next_spend = round((qty + 1) * item.price_inr, 2)
-        if next_spend > max_spend_share_inr:
-            return False
-        item_p, _, _, _ = _item_macros(item)
-        if (qty + 1) * item_p > max_protein_share_g:
-            return False
-        return True
-
-    def _greedy_fill(enforce_variety: bool) -> None:
-        while True:
-            need_macros = (
-                total_protein < targets.weekly_protein_g * 0.95
-                or total_calories < targets.weekly_calories_kcal * 0.92
-            )
-            cap = budget_max if (total_cost < budget_min or need_macros) else aim_budget
-
-            affordable = [
-                it
-                for it in eligible
-                if counts[it.item_id] < _effective_max_units(it)
-                and round(total_cost + it.price_inr, 2) <= cap
-                and (not enforce_variety or _passes_variety_cap(it))
-            ]
-            if not affordable and total_cost < budget_min:
-                affordable = [
-                    it
-                    for it in eligible
-                    if counts[it.item_id] < _effective_max_units(it)
-                    and round(total_cost + it.price_inr, 2) <= budget_max
-                    and (not enforce_variety or _passes_variety_cap(it))
-                ]
-            if not affordable:
-                break
-
-            # Prefer non-essential foods while macros/floor are being filled
-            food_or_macro_candidates = [it for it in affordable if not _is_cooking_essential(it)]
-            pool = food_or_macro_candidates if food_or_macro_candidates else affordable
-
-            # Once weekly protein is near/at 100%, avoid crossing the 108% protein ceiling while topping up budget/calories
-            if total_protein >= targets.weekly_protein_g * 0.96:
-                non_overshoot = [
-                    it
-                    for it in pool
-                    if (total_protein + _item_macros(it)[0]) <= targets.weekly_protein_g * 1.08
-                ]
-                if non_overshoot:
-                    pool = non_overshoot
-
-            corpus = _current_cart_corpus()
-            best_item = max(
-                pool,
-                key=lambda it: _marginal_score(
-                    it,
-                    counts[it.item_id],
-                    targets,
-                    total_protein,
-                    total_calories,
-                    intake,
-                    im_cost,
-                    fd_cost,
-                    anchor_counts,
-                    compatible_recipes,
-                    corpus,
-                ),
-            )
-            add_unit(best_item)
-
-    # Pass A: Build a varied basket respecting soft per-item spend/protein/qty caps
-    _greedy_fill(enforce_variety=True)
-
-    # Pass B: Only top up past soft variety caps if budget floor or macro targets remain unmet
-    if (
-        total_cost < budget_min
-        or total_protein < targets.weekly_protein_g * 0.90
-        or total_calories < targets.weekly_calories_kcal * 0.88
-    ):
-        _greedy_fill(enforce_variety=False)
-
-    def _repair_budget_floor(respect_protein_cap: bool = False) -> None:
-        if total_cost >= budget_min:
-            return
-        for _ in range(25):
-            if total_cost >= budget_min:
-                break
-            in_cart = [by_id[iid] for iid, qty in counts.items() if qty > 0]
-            candidates_up = [
-                it for it in eligible if counts[it.item_id] < _effective_max_units(it)
-            ]
-            best_swap: tuple[float, CandidateItem, CandidateItem] | None = None
-            for rem in in_cart:
-                if _is_cooking_essential(rem):
-                    continue
-                for add in candidates_up:
-                    if rem.item_id == add.item_id or _is_cooking_essential(add):
-                        continue
-                    new_cost = round(total_cost - rem.price_inr + add.price_inr, 2)
-                    if total_cost < new_cost <= budget_max:
-                        add_p, add_c, _, _ = _item_macros(add)
-                        rem_p, rem_c, _, _ = _item_macros(rem)
-                        projected_p = total_protein - rem_p + add_p
-                        if respect_protein_cap and projected_p > targets.weekly_protein_g * 1.08:
-                            continue
-                        # Avoid creating protein overshoot when repairing budget floor
-                        p_gain = (
-                            (add_p - rem_p) * 0.5
-                            if projected_p <= targets.weekly_protein_g * 1.08
-                            else -abs(projected_p - targets.weekly_protein_g) * 0.4
-                        )
-                        c_gain = (add_c - rem_c) * 0.03 if total_calories < targets.weekly_calories_kcal else 0.0
-                        gain = (new_cost - total_cost) * 0.15 + p_gain + c_gain
-                        if best_swap is None or gain > best_swap[0]:
-                            best_swap = (gain, rem, add)
-            if best_swap is None:
-                break
-            _, rem_item, add_item = best_swap
-            remove_unit(rem_item)
-            add_unit(add_item)
-
-    # Phase 3: Initial budget floor repair — try staying <=108% protein first, then relax if needed
-    _repair_budget_floor(respect_protein_cap=True)
-    if total_cost < budget_min:
-        _repair_budget_floor(respect_protein_cap=False)
-
-    # Phase 3.5: Rebalance excess protein (>108% of target) toward balanced carbs/meals inside ±10% budget
-    protein_upper = targets.weekly_protein_g * 1.08
-    protein_floor = targets.weekly_protein_g * 0.90
-    rebalance_ran = False
-    cost_before_rebalance = total_cost
-    if total_protein > protein_upper:
-        rebalance_ran = True
-        for _ in range(15):
-            if total_protein <= protein_upper:
-                break
-            in_cart = [
-                by_id[iid]
-                for iid, qty in counts.items()
-                if qty > 0 and not _is_cooking_essential(by_id[iid])
-            ]
-            # Prefer replacing high-protein items that are not the sole unit of chicken/fish/egg anchor
-            candidates_add = [
-                it
-                for it in eligible
-                if counts[it.item_id] < _effective_max_units(it)
-                and not _is_cooking_essential(it)
-            ]
-            best_rebalance: tuple[float, CandidateItem, CandidateItem | None] | None = None
-            for rem in in_cart:
-                rem_p, rem_c, _, _ = _item_macros(rem)
-                if rem_p <= 8.0:
-                    continue
-                rem_anchor = _anchor_type(rem)
-                is_sole_anchor = bool(rem_anchor) and anchor_counts.get(rem_anchor, 0) <= 1
-                # Option A: Swap excess-protein unit for a balanced lower-protein staple/meal (or leaner same-anchor cut)
-                for add in candidates_add:
-                    if add.item_id == rem.item_id:
-                        continue
-                    if is_sole_anchor and _anchor_type(add) != rem_anchor:
-                        continue
-                    add_p, add_c, _, _ = _item_macros(add)
-                    if add_p >= rem_p:
-                        continue
-                    new_p = total_protein - rem_p + add_p
-                    new_cost = round(total_cost - rem.price_inr + add.price_inr, 2)
-                    new_cals = total_calories - rem_c + add_c
-                    if new_p < protein_floor or not (budget_min <= new_cost <= budget_max):
-                        continue
-                    if total_calories >= targets.weekly_calories_kcal * 0.90 and new_cals < targets.weekly_calories_kcal * 0.90:
-                        continue
-                    # Score how close new_p gets to target (100%) while preserving >=90% calories
-                    dist_before = abs(total_protein - targets.weekly_protein_g)
-                    dist_after = abs(new_p - targets.weekly_protein_g)
-                    cal_penalty = 0.02 * max(0.0, targets.weekly_calories_kcal * 0.92 - new_cals)
-                    improvement = (dist_before - dist_after) - cal_penalty
-                    if improvement > 0 and (best_rebalance is None or improvement > best_rebalance[0]):
-                        best_rebalance = (improvement, rem, add)
-
-                # Option B: Trim excess unit if budget floor and protein floor remain intact
-                if is_sole_anchor:
-                    continue
-                trim_p = total_protein - rem_p
-                trim_cost = round(total_cost - rem.price_inr, 2)
-                trim_cals = total_calories - rem_c
-                if (
-                    trim_p >= targets.weekly_protein_g * 0.92
-                    and trim_cost >= budget_min
-                    and trim_cals >= targets.weekly_calories_kcal * 0.86
-                ):
-                    dist_before = abs(total_protein - targets.weekly_protein_g)
-                    dist_after = abs(trim_p - targets.weekly_protein_g)
-                    improvement = dist_before - dist_after
-                    if improvement > 0 and (best_rebalance is None or improvement > best_rebalance[0]):
-                        best_rebalance = (improvement, rem, None)
-
-            if best_rebalance is not None:
-                _, rem_item, add_item = best_rebalance
-                remove_unit(rem_item)
-                if add_item is not None:
-                    add_unit(add_item)
-                continue
-
-            # Option C: 2-for-1 consolidation swap when 1-for-1 hits budget_min / unit ceilings
-            best_pair_rebalance: tuple[float, CandidateItem, CandidateItem, CandidateItem] | None = None
-            non_sole_rems = [
-                it
-                for it in in_cart
-                if _item_macros(it)[0] > 8.0
-                and not (bool(_anchor_type(it)) and anchor_counts.get(_anchor_type(it) or "", 0) <= 1)
-            ]
-            # Expand pairs cleanly across up to 8 candidate items in cart
-            rems_expanded: list[CandidateItem] = []
-            for it in non_sole_rems[:8]:
-                for _ in range(min(2, counts[it.item_id])):
-                    rems_expanded.append(it)
-            for idx_a in range(len(rems_expanded)):
-                for idx_b in range(idx_a + 1, len(rems_expanded)):
-                    r1 = rems_expanded[idx_a]
-                    r2 = rems_expanded[idx_b]
-                    if r1.item_id == r2.item_id and counts[r1.item_id] < 2:
-                        continue
-                    r_p = _item_macros(r1)[0] + _item_macros(r2)[0]
-                    r_c = _item_macros(r1)[1] + _item_macros(r2)[1]
-                    r_cost = r1.price_inr + r2.price_inr
-                    for add in candidates_add:
-                        if add.item_id in {r1.item_id, r2.item_id}:
-                            continue
-                        add_p, add_c, _, _ = _item_macros(add)
-                        if add_p >= r_p:
-                            continue
-                        new_p = total_protein - r_p + add_p
-                        new_cost = round(total_cost - r_cost + add.price_inr, 2)
-                        new_cals = total_calories - r_c + add_c
-                        if new_p < protein_floor or not (budget_min <= new_cost <= budget_max):
-                            continue
-                        if new_cals < targets.weekly_calories_kcal * 0.86:
-                            continue
-                        imp = (abs(total_protein - targets.weekly_protein_g) - abs(new_p - targets.weekly_protein_g))
-                        if imp > 0 and (best_pair_rebalance is None or imp > best_pair_rebalance[0]):
-                            best_pair_rebalance = (imp, r1, r2, add)
-            if best_pair_rebalance is None:
-                break
-            _, r1_item, r2_item, add_item = best_pair_rebalance
-            remove_unit(r1_item)
-            remove_unit(r2_item)
-            add_unit(add_item)
-
-    # Single unified post-rebalance ±10% band check & guardrail
-    if total_cost < budget_min:
-        _repair_budget_floor(respect_protein_cap=True)
-        # If still below floor after capped repair, try non-overshooting low-protein fill within budget_max
-        if total_cost < budget_min:
-            while True:
-                fill_opts = [
-                    it
-                    for it in eligible
-                    if not _is_cooking_essential(it)
-                    and counts[it.item_id] < _effective_max_units(it)
-                    and round(total_cost + it.price_inr, 2) <= budget_max
-                    and (total_protein + _item_macros(it)[0]) <= protein_upper
-                ]
-                if not fill_opts:
-                    break
-                best_fill = max(
-                    fill_opts,
-                    key=lambda it: (
-                        _item_macros(it)[1] / max(1.0, it.price_inr),
-                        it.price_inr,
-                    ),
-                )
-                add_unit(best_fill)
-                if total_cost >= budget_min:
-                    break
-
-    while total_cost > budget_max and any(q > 0 for q in counts.values()):
-        removable = [by_id[iid] for iid, qty in counts.items() if qty > 0]
-        worst = min(
-            removable,
-            key=lambda it: (
-                _item_macros(it)[0] / max(1.0, it.price_inr),
-                _item_macros(it)[0],
-                -counts[it.item_id],
-            ),
-        )
-        remove_unit(worst)
-
-    below_band_after_rebalance = bool(total_cost < budget_min and rebalance_ran)
-
-    # Separate 1-month cooking essentials allocation only when explicitly enabled on /plan
-    if intake.include_monthly_essentials:
-        monthly_essentials = _allocate_monthly_essentials(intake, all_eligible)
-        monthly_essentials_cost = round(sum(p.line_total_inr for p in monthly_essentials), 2)
-        monthly_essentials_budget = round(float(intake.monthly_essentials_budget_inr), 2)
-    else:
-        monthly_essentials = []
-        monthly_essentials_cost = 0.0
-        monthly_essentials_budget = 0.0
-
-    # Phase 4: Build final response
-    planned_items: list[PlannedCartItem] = []
-    for item in eligible:
-        qty = counts[item.item_id]
-        if qty > 0:
-            planned_items.append(_build_planned_item(item, qty))
-
-    planned_items.sort(key=lambda p: (p.item.channel, -p.line_total_inr))
-    instamart_items = [p for p in planned_items if p.item.channel == "instamart"]
-    food_items = [p for p in planned_items if p.item.channel == "food"]
-
-    total_carbs = round(sum(p.total_carbs_g for p in planned_items), 1)
-    total_fat = round(sum(p.total_fat_g for p in planned_items), 1)
-    total_protein = round(sum(p.total_protein_g for p in planned_items), 1)
-    total_calories = round(sum(p.total_calories_kcal for p in planned_items), 1)
-
-    within_tol = budget_min <= total_cost <= budget_max
-    budget_status: BudgetStatus = (
-        "below_band" if total_cost < budget_min else "above_band" if total_cost > budget_max else "in_band"
+    # Call 1: 28-day Monthly-First solve (explicit horizon_days=28)
+    monthly_sol = _solve_horizon(
+        candidates,
+        intake,
+        horizon_days=28,
+        budget_inr=intake.effective_monthly_budget,
+        target_protein_g=pg_macros.remaining_monthly_protein_g,
+        target_calories_kcal=pg_macros.remaining_monthly_calories_kcal,
     )
-    delta_pct = round(
-        ((total_cost - targets.weekly_budget_inr) / targets.weekly_budget_inr) * 100.0,
-        2,
+    weekly_splits = _build_weekly_splits(
+        monthly_sol.items,
+        weekly_protein_target_g=pg_macros.remaining_weekly_protein_g,
     )
 
-    if not within_tol:
-        if below_band_after_rebalance:
-            warnings.append(
-                f"Spend fell below -10% floor (INR {total_cost:.2f} < INR {budget_min:.2f}) after protein rebalance under current constraints."
-            )
-        else:
-            warnings.append(
-                f"Total spend INR {total_cost:.2f} is outside the +/-10% band "
-                f"[INR {budget_min:.2f}, INR {budget_max:.2f}] under current catalog & constraint limits."
-            )
-
-    if intake.channel_mode == "hybrid" and (not instamart_items or not food_items):
-        warnings.append(
-            "Hybrid mode requested, but constraints/budget favored a single channel."
-        )
-
-    protein_pct = round(
-        (total_protein / max(1.0, targets.weekly_protein_g)) * 100.0, 1
-    )
-    cal_pct = round(
-        (total_calories / max(1.0, targets.weekly_calories_kcal)) * 100.0, 1
-    )
-    macro_status = evaluate_macro_status(
-        targets=targets,
-        total_protein_g=total_protein,
-        total_calories_kcal=total_calories,
-        total_cost_inr=total_cost,
-        channel_mode=intake.channel_mode,
-        eligible_count=len(eligible),
+    # Call 2: 7-day Weekly legacy solve (explicit horizon_days=7)
+    weekly_sol = _solve_horizon(
+        candidates,
+        intake,
+        horizon_days=7,
+        budget_inr=intake.effective_weekly_budget,
+        target_protein_g=pg_macros.remaining_weekly_protein_g,
+        target_calories_kcal=pg_macros.remaining_weekly_calories_kcal,
     )
 
-    if planned_items and (protein_pct < 60.0 or cal_pct < 50.0):
-        gap_note = macro_status.get("calorie_gap_reason")
-        if gap_note:
-            warnings.append(gap_note)
-        else:
-            warnings.append(
-                f"Macro attainment is partial ({protein_pct}% protein, {cal_pct}% calories) "
-                f"under this budget/channel — consider increasing weekly budget or mixing Instamart groceries."
-            )
+    warnings = list(dict.fromkeys([*monthly_sol.warnings, *weekly_sol.warnings]))
+    if bmi_info.warning:
+        warnings.insert(0, bmi_info.warning)
 
     return CartPlan(
         plan_id=f"plan_{uuid.uuid4().hex[:10]}",
+        horizon_days=28 if intake.planner_mode == "monthly_first_4week_split" else 7,
+        planner_mode=intake.planner_mode,
+        # Legacy 7-day fields
+        items=weekly_sol.items,
+        total_cost_inr=weekly_sol.total_cost_inr,
+        weekly_budget_inr=weekly_sol.budget_inr,
+        within_budget_tolerance=weekly_sol.within_budget_tolerance,
+        below_band_after_rebalance=weekly_sol.below_band_after_rebalance,
+        total_protein_g=weekly_sol.total_protein_g,
+        total_calories_kcal=weekly_sol.total_calories_kcal,
+        protein_target_g=weekly_sol.protein_target_g,
+        calories_target_kcal=weekly_sol.calories_target_kcal,
+        protein_pct=weekly_sol.protein_pct,
+        calories_pct=weekly_sol.calories_pct,
+        macro_status=weekly_sol.macro_status,
+        # 28-day Monthly-First fields
+        monthly_items=monthly_sol.items,
+        monthly_budget_inr=monthly_sol.budget_inr,
+        monthly_total_cost_inr=monthly_sol.total_cost_inr,
+        monthly_within_budget_tolerance=monthly_sol.within_budget_tolerance,
+        monthly_below_band_after_rebalance=monthly_sol.below_band_after_rebalance,
+        monthly_total_protein_g=monthly_sol.total_protein_g,
+        monthly_total_calories_kcal=monthly_sol.total_calories_kcal,
+        monthly_protein_target_g=monthly_sol.protein_target_g,
+        monthly_calories_target_kcal=monthly_sol.calories_target_kcal,
+        monthly_protein_pct=monthly_sol.protein_pct,
+        monthly_calories_pct=monthly_sol.calories_pct,
+        monthly_macro_status=monthly_sol.macro_status,
+        weekly_splits=weekly_splits,
+        pg_baseline_macros=pg_macros,
+        category_diversity=_compute_diversity(monthly_sol.items),
+        bmi_info=bmi_info,
+        excluded_item_ids=sorted(excluded),
+        warnings=warnings,
+        queries_used=list(queries_used or []),
         intake=intake,
-        targets=targets,
-        items=planned_items,
-        instamart_items=instamart_items,
-        food_items=food_items,
-        total_cost_inr=round(total_cost, 2),
-        instamart_cost_inr=round(im_cost, 2),
-        food_cost_inr=round(fd_cost, 2),
-        budget_min_inr=budget_min,
-        budget_max_inr=budget_max,
-        within_budget_tolerance=within_tol,
-        budget_status=budget_status,
-        below_band_after_rebalance=below_band_after_rebalance,
-        budget_delta_pct=delta_pct,
-        total_protein_g=total_protein,
-        total_calories_kcal=total_calories,
-        total_carbs_g=total_carbs,
-        total_fat_g=total_fat,
-        protein_attainment_pct=protein_pct,
-        calorie_attainment_pct=cal_pct,
-        macro_status=macro_status,
-        monthly_essentials=monthly_essentials,
-        monthly_essentials_cost_inr=monthly_essentials_cost,
-        monthly_essentials_budget_inr=monthly_essentials_budget,
-        warnings=warnings,
-        mcp_mode=mcp_mode,  # type: ignore[arg-type]
     )
 
 
-def reroll_cart_item(
-    plan: CartPlan,
-    target_item_id: str,
-    candidates: list[CandidateItem],
-    excluded_item_ids: list[str] | None = None,
+def reroll_plan(
+    existing_plan: CartPlan,
+    exclude_item_id: str,
+    catalog: list[CatalogItem],
 ) -> CartPlan:
-    """
-    Replace a single disliked item strictly within its same nutritional/culinary line
-    (e.g., chicken/egg/fish -> only chicken/egg/fish, never oats/soya/bread),
-    keeping the weekly cart inside the ±10% budget band and near target protein.
-    """
-    intake = plan.intake
-    targets = plan.targets
-    budget_min = targets.budget_min_inr
-    budget_max = targets.budget_max_inr
-
-    target_row = next((p for p in plan.items if p.item.item_id == target_item_id), None)
-    essential_row = next(
-        (p for p in plan.monthly_essentials if p.item.item_id == target_item_id), None
-    )
-    if target_row is None and essential_row is None:
-        updated = plan.model_copy(deep=True)
-        updated.reroll_message = "Selected item was not found in the current plan."
-        return updated
-
-    merged_excluded = sorted(
-        {
-            *(eid.strip() for eid in intake.excluded_item_ids if eid.strip()),
-            *(eid.strip() for eid in (excluded_item_ids or []) if eid.strip()),
-            target_item_id,
-        }
-    )
-    updated_intake = intake.model_copy(update={"excluded_item_ids": merged_excluded})
-    all_eligible = filter_candidates(candidates, updated_intake)
-
-    if essential_row is not None:
-        ess_item = essential_row.item
-        other_ess = [p for p in plan.monthly_essentials if p.item.item_id != target_item_id]
-        spent_other = round(sum(p.line_total_inr for p in other_ess), 2)
-        ess_budget = round(float(intake.monthly_essentials_budget_inr or 300.0), 2)
-        remaining_ess = round(max(0.0, ess_budget - spent_other), 2)
-        same_salt = _is_salt_essential(ess_item)
-        ess_candidates = [
-            it
-            for it in all_eligible
-            if _is_cooking_essential(it)
-            and (_is_salt_essential(it) == same_salt)
-            and it.price_inr <= remaining_ess
-        ]
-        if not ess_candidates:
-            kept = plan.model_copy(deep=True)
-            kept.intake = updated_intake
-            kind_lbl = "salt" if same_salt else "cooking fat/oil"
-            kept.reroll_message = (
-                f"No other {kind_lbl} essential fits inside your ₹{ess_budget:.0f} 1-month essentials budget."
-            )
-            return kept
-        replacement = min(ess_candidates, key=lambda it: it.price_inr)
-        new_essentials = [*other_ess, _build_planned_item(replacement, 1)]
-        updated = plan.model_copy(deep=True)
-        updated.intake = updated_intake
-        updated.monthly_essentials = new_essentials
-        updated.monthly_essentials_cost_inr = round(
-            sum(p.line_total_inr for p in new_essentials), 2
-        )
-        updated.monthly_essentials_budget_inr = ess_budget
-        updated.reroll_message = (
-            f"Swapped 1-month essential {ess_item.name} → 1x {replacement.name}."
-        )
-        return updated
-
-    assert target_row is not None
-    target_item = target_row.item
-    target_group = item_reroll_group(target_item)
-    eligible = [it for it in all_eligible if not _is_cooking_essential(it)] or all_eligible
-    if updated_intake.single_restaurant_food and target_item.channel == "food":
-        rest_key = target_item.restaurant_id or target_item.brand_or_restaurant
-        if rest_key:
-            eligible = [
-                it
-                for it in eligible
-                if it.channel != "food"
-                or (it.restaurant_id or it.brand_or_restaurant) == rest_key
-            ]
-
-    # Strict category-line lock: only items in the exact same reroll group
-    group_candidates = [it for it in eligible if item_reroll_group(it) == target_group]
-    # In hybrid mode, if an animal_protein channel line runs out of fresh items, allow the other animal_protein channel
-    if not group_candidates and target_group.startswith("animal_protein_") and updated_intake.channel_mode == "hybrid":
-        group_candidates = [
-            it for it in eligible if item_reroll_group(it).startswith("animal_protein_")
-        ]
-
-    remaining_rows = [p for p in plan.items if p.item.item_id != target_item_id]
-    base_cost = round(sum(p.line_total_inr for p in remaining_rows), 2)
-    base_protein = round(sum(p.total_protein_g for p in remaining_rows), 1)
-    base_calories = round(sum(p.total_calories_kcal for p in remaining_rows), 1)
-
-    in_cart_counts = {p.item.item_id: p.quantity for p in remaining_rows}
-
-    desired_min_protein = min(plan.total_protein_g, targets.weekly_protein_g * 0.95)
-    best_choice: tuple[tuple[int, int, int, int, float, float], CandidateItem, int] | None = None
-    for cand in group_candidates:
-        existing_qty = in_cart_counts.get(cand.item_id, 0)
-        eff_max = _effective_max_units(cand)
-        max_add = eff_max - existing_qty
-        if max_add <= 0:
-            continue
-
-        cand_p, cand_c, _, _ = _item_macros(cand)
-        is_fresh = 1 if existing_qty == 0 else 0
-
-        for add_qty in range(1, max_add + 1):
-            new_cost = round(base_cost + cand.price_inr * add_qty, 2)
-            if new_cost > budget_max:
-                continue
-            within_band = 1 if new_cost >= budget_min else 0
-            new_protein = base_protein + cand_p * add_qty
-            new_calories = base_calories + cand_c * add_qty
-
-            keeps_min_protein = 1 if new_protein >= desired_min_protein else 0
-            protein_in_band = (
-                1
-                if targets.weekly_protein_g * 0.95 <= new_protein <= targets.weekly_protein_g * 1.08
-                else 0
-            )
-            protein_dist = abs(new_protein - targets.weekly_protein_g)
-            cost_dist = abs(new_cost - plan.total_cost_inr)
-            cal_dist = abs(new_calories - targets.weekly_calories_kcal)
-
-            score_key = (
-                within_band,
-                keeps_min_protein,
-                protein_in_band,
-                is_fresh,
-                -protein_dist - (0.04 * cost_dist) - (0.01 * cal_dist),
-                -abs(cand_p * add_qty - target_row.total_protein_g),
-            )
-            if best_choice is None or score_key > best_choice[0]:
-                best_choice = (score_key, cand, add_qty)
-
-    if best_choice is None:
-        kept = plan.model_copy(deep=True)
-        kept.intake = updated_intake
-        line_label = (
-            "chicken / egg / fish"
-            if target_group.startswith("animal_protein_")
-            else target_group.replace("_", " ")
-        )
-        kept.reroll_message = (
-            f"No other eligible replacement in the {line_label} line fits your constraints and ±10% budget."
-        )
-        return kept
-
-    _, chosen_cand, chosen_qty = best_choice
-    new_counts = dict(in_cart_counts)
-    new_counts[chosen_cand.item_id] = new_counts.get(chosen_cand.item_id, 0) + chosen_qty
-
-    item_lookup: dict[str, CandidateItem] = {p.item.item_id: p.item for p in remaining_rows}
-    item_lookup[chosen_cand.item_id] = chosen_cand
-
-    # Protein-preservation top-up: if swapped item had less protein than the disliked item
-    # and overall protein fell below desired_min_protein, top up with same-line or protein-dense items
-    # (or swap a low-protein carb extra) without violating budget_max or overshoot (>108%).
-    def _totals_from_counts() -> tuple[float, float]:
-        c_sum = round(sum(item_lookup[iid].price_inr * q for iid, q in new_counts.items() if q > 0), 2)
-        p_sum = round(sum(_item_macros(item_lookup[iid])[0] * q for iid, q in new_counts.items() if q > 0), 1)
-        return c_sum, p_sum
-
-    cur_cost, cur_protein = _totals_from_counts()
-    if cur_protein < desired_min_protein:
-        # Prefer adding same-line items first, then any eligible protein-rich item
-        topup_pool = sorted(
-            eligible,
-            key=lambda it: (
-                1 if item_reroll_group(it) == target_group else 0,
-                _item_macros(it)[0] / max(1.0, it.price_inr),
-            ),
-            reverse=True,
-        )
-        for cand in topup_pool:
-            if cur_protein >= desired_min_protein:
-                break
-            while new_counts.get(cand.item_id, 0) < _effective_max_units(cand):
-                cand_p = _item_macros(cand)[0]
-                if cand_p <= 5.0:
-                    break
-                if round(cur_cost + cand.price_inr, 2) > budget_max:
-                    break
-                if cur_protein + cand_p > targets.weekly_protein_g * 1.08:
-                    break
-                item_lookup[cand.item_id] = cand
-                new_counts[cand.item_id] = new_counts.get(cand.item_id, 0) + 1
-                cur_cost, cur_protein = _totals_from_counts()
-                if cur_protein >= desired_min_protein:
-                    break
-
-    if cur_protein < desired_min_protein:
-        # Swap excess low-protein carb/snack units if budget_max is tight
-        for _ in range(6):
-            if cur_protein >= desired_min_protein:
-                break
-            rem_pool = sorted(
-                (
-                    item_lookup[iid]
-                    for iid, q in new_counts.items()
-                    if q > 0
-                    and iid != chosen_cand.item_id
-                    and not _is_cooking_essential(item_lookup[iid])
-                ),
-                key=lambda x: _item_macros(x)[0] / max(1.0, x.price_inr),
-            )
-            add_pool = sorted(
-                (
-                    it
-                    for it in eligible
-                    if new_counts.get(it.item_id, 0) < _effective_max_units(it)
-                    and _item_macros(it)[0] > 10.0
-                ),
-                key=lambda it: (
-                    1 if item_reroll_group(it) == target_group else 0,
-                    _item_macros(it)[0] / max(1.0, it.price_inr),
-                ),
-                reverse=True,
-            )
-            swapped = False
-            for rem in rem_pool:
-                rem_p = _item_macros(rem)[0]
-                for add in add_pool:
-                    if add.item_id == rem.item_id:
-                        continue
-                    add_p = _item_macros(add)[0]
-                    if add_p <= rem_p:
-                        continue
-                    new_c = round(cur_cost - rem.price_inr + add.price_inr, 2)
-                    new_p = cur_protein - rem_p + add_p
-                    if budget_min <= new_c <= budget_max and new_p <= targets.weekly_protein_g * 1.08:
-                        new_counts[rem.item_id] -= 1
-                        if new_counts[rem.item_id] <= 0:
-                            new_counts.pop(rem.item_id, None)
-                        item_lookup[add.item_id] = add
-                        new_counts[add.item_id] = new_counts.get(add.item_id, 0) + 1
-                        cur_cost, cur_protein = _totals_from_counts()
-                        swapped = True
-                        break
-                if swapped:
-                    break
-            if not swapped:
-                break
-
-    planned_items = [
-        _build_planned_item(item_lookup[iid], qty)
-        for iid, qty in new_counts.items()
-        if qty > 0
-    ]
-    planned_items.sort(key=lambda p: (p.item.channel, -p.line_total_inr))
-    instamart_items = [p for p in planned_items if p.item.channel == "instamart"]
-    food_items = [p for p in planned_items if p.item.channel == "food"]
-
-    total_cost = round(sum(p.line_total_inr for p in planned_items), 2)
-    im_cost = round(sum(p.line_total_inr for p in instamart_items), 2)
-    fd_cost = round(sum(p.line_total_inr for p in food_items), 2)
-    total_protein = round(sum(p.total_protein_g for p in planned_items), 1)
-    total_calories = round(sum(p.total_calories_kcal for p in planned_items), 1)
-    total_carbs = round(sum(p.total_carbs_g for p in planned_items), 1)
-    total_fat = round(sum(p.total_fat_g for p in planned_items), 1)
-
-    within_tol = budget_min <= total_cost <= budget_max
-    budget_status: BudgetStatus = (
-        "below_band" if total_cost < budget_min else "above_band" if total_cost > budget_max else "in_band"
-    )
-    delta_pct = round(
-        ((total_cost - targets.weekly_budget_inr) / targets.weekly_budget_inr) * 100.0,
-        2,
-    )
-    warnings: list[str] = []
-    if targets.underweight_fat_loss_warning:
-        warnings.append(targets.underweight_fat_loss_warning)
-    if not within_tol:
-        warnings.append(
-            f"Total spend INR {total_cost:.2f} is outside the +/-10% band "
-            f"[INR {budget_min:.2f}, INR {budget_max:.2f}] after reroll."
-        )
-
-    macro_status = evaluate_macro_status(
-        targets=targets,
-        total_protein_g=total_protein,
-        total_calories_kcal=total_calories,
-        total_cost_inr=total_cost,
-        channel_mode=updated_intake.channel_mode,
-        eligible_count=len(eligible),
-    )
-
-    line_label = (
-        "chicken / egg / fish"
-        if target_group.startswith("animal_protein_")
-        else target_group.replace("_", " ")
-    )
-    return CartPlan(
-        plan_id=f"plan_{uuid.uuid4().hex[:10]}",
-        intake=updated_intake,
-        targets=targets,
-        items=planned_items,
-        instamart_items=instamart_items,
-        food_items=food_items,
-        total_cost_inr=total_cost,
-        instamart_cost_inr=im_cost,
-        food_cost_inr=fd_cost,
-        budget_min_inr=budget_min,
-        budget_max_inr=budget_max,
-        within_budget_tolerance=within_tol,
-        budget_status=budget_status,
-        below_band_after_rebalance=False,
-        budget_delta_pct=delta_pct,
-        total_protein_g=total_protein,
-        total_calories_kcal=total_calories,
-        total_carbs_g=total_carbs,
-        total_fat_g=total_fat,
-        protein_attainment_pct=round(
-            (total_protein / max(1.0, targets.weekly_protein_g)) * 100.0, 1
-        ),
-        calorie_attainment_pct=round(
-            (total_calories / max(1.0, targets.weekly_calories_kcal)) * 100.0, 1
-        ),
-        macro_status=macro_status,
-        monthly_essentials=plan.monthly_essentials,
-        monthly_essentials_cost_inr=plan.monthly_essentials_cost_inr,
-        monthly_essentials_budget_inr=plan.monthly_essentials_budget_inr,
-        warnings=warnings,
-        reroll_message=(
-            f"Swapped {target_item.name} → {chosen_qty}x {chosen_cand.name} (same {line_label} line)."
-        ),
-        mcp_mode=plan.mcp_mode,
-    )
-
-
-def filter_monthly_candidates(
-    candidates: list[CandidateItem], request: MonthlyEssentialsRequest
-) -> list[CandidateItem]:
-    """Filter Instamart catalog items for the independent monthly essentials planner."""
-    excluded = {eid.strip() for eid in request.excluded_item_ids if eid.strip()}
-    eligible: list[CandidateItem] = []
-    for item in candidates:
-        if item.channel != "instamart" or item.item_id in excluded:
-            continue
-        if not is_diet_compatible(item.diet_classification, request.dietary_preference):
-            continue
-        if not is_allergy_safe(
-            item.allergens,
-            request.allergies,
-            item_text=f"{item.name} {item.category} {item.description}",
-        ):
-            continue
-        if not is_appliance_compatible(
-            item.appliance_options, item.requires_fridge, request.appliances
-        ):
-            continue
-        eligible.append(item)
-    return eligible
-
-
-def _is_pantry_staple(item: CandidateItem) -> bool:
-    """Identify dry, shelf-friendly 1-month pantry staples (excludes fresh meat/eggs/curd)."""
-    if _is_cooking_essential(item) or _anchor_type(item) is not None:
-        return False
-    if item.requires_fridge:
-        return False
-    cat = item.category.lower()
-    if cat in {"spreads", "grains", "breakfast_grains", "pulses", "flour", "supplements"}:
-        return True
-    name_l = item.name.lower()
-    return any(
-        kw in name_l
-        for kw in (
-            "oats",
-            "quinoa",
-            "poha",
-            "sattu",
-            "chana",
-            "besan",
-            "dal",
-            "peanut butter",
-            "almond butter",
-            "whey",
-            "honey",
-            "masala",
-            "spice",
-            "turmeric",
-            "pepper",
-            "jeera",
-        )
-    )
-
-
-def optimize_monthly_essentials(
-    request: MonthlyEssentialsRequest,
-    candidates: list[CandidateItem],
-    mcp_mode: str = "mock",
-) -> MonthlyEssentialsPlan:
-    """
-    Independently build a 1-month cooking & pantry essentials cart strictly
-    within `request.monthly_budget_inr`, decoupled from the weekly ±10% plan.
-    """
-    budget = round(float(request.monthly_budget_inr), 2)
-    eligible = filter_monthly_candidates(candidates, request)
-    warnings: list[str] = []
-
-    chosen = _select_salt_and_fat_essentials(
-        budget=budget,
-        appliances=request.appliances,
-        allergies=request.allergies,
-        all_eligible=eligible,
-    )
-    chosen_ids = {p.item.item_id for p in chosen}
-    has_spread = any(_is_spread_item(p.item) for p in chosen)
-    spent = round(sum(p.line_total_inr for p in chosen), 2)
-    remaining = round(max(0.0, budget - spent), 2)
-
-    if request.scope == "pantry_staples" and remaining > 0:
-        pantry_pool = sorted(
-            (
-                it
-                for it in eligible
-                if it.item_id not in chosen_ids and _is_pantry_staple(it) and it.price_inr <= remaining
-            ),
-            key=lambda it: (
-                1 if _is_spread_item(it) else 0,
-                _item_macros(it)[0] / max(1.0, it.price_inr),
-                -it.price_inr,
-            ),
-            reverse=True,
-        )
-        for cand in pantry_pool:
-            if cand.price_inr > remaining:
-                continue
-            if _is_spread_item(cand) and has_spread:
-                continue
-            chosen.append(_build_planned_item(cand, 1))
-            chosen_ids.add(cand.item_id)
-            if _is_spread_item(cand):
-                has_spread = True
-            spent = round(spent + cand.price_inr, 2)
-            remaining = round(max(0.0, budget - spent), 2)
-
-    if not chosen:
-        if eligible:
-            warnings.append(
-                f"No eligible 1-month essentials fit within ₹{budget:.0f} under your appliance/allergy settings."
-            )
-        else:
-            warnings.append(
-                "No Instamart essentials matched your dietary, allergy, appliance, and cook-time constraints."
-            )
-    elif not _has_cooking_appliances(request.appliances) and request.scope == "cooking_basics":
-        warnings.append(
-            "No cooking appliances selected — showing only zero-prep essentials matching your setup."
-        )
-
-    return MonthlyEssentialsPlan(
-        plan_id=f"ess_{uuid.uuid4().hex[:10]}",
-        request=request,
-        items=chosen,
-        total_cost_inr=spent,
-        monthly_budget_inr=budget,
-        remaining_budget_inr=round(max(0.0, budget - spent), 2),
-        within_budget=spent <= budget,
-        scope=request.scope,
-        warnings=warnings,
-        mcp_mode=mcp_mode,  # type: ignore[arg-type]
-    )
-
-
-def reroll_monthly_essential(
-    plan: MonthlyEssentialsPlan,
-    target_item_id: str,
-    candidates: list[CandidateItem],
-    excluded_item_ids: list[str] | None = None,
-) -> MonthlyEssentialsPlan:
-    """Swap a single disliked monthly essential cleanly within `plan.monthly_budget_inr`."""
-    target_row = next((p for p in plan.items if p.item.item_id == target_item_id), None)
-    if target_row is None:
-        kept = plan.model_copy(deep=True)
-        kept.reroll_message = "Selected item was not found in the current monthly essentials list."
-        return kept
-
-    merged_excluded = sorted(
-        {
-            *(eid.strip() for eid in plan.request.excluded_item_ids if eid.strip()),
-            *(eid.strip() for eid in (excluded_item_ids or []) if eid.strip()),
-            target_item_id,
-        }
-    )
-    updated_req = plan.request.model_copy(update={"excluded_item_ids": merged_excluded})
-    eligible = filter_monthly_candidates(candidates, updated_req)
-
-    other_rows = [p for p in plan.items if p.item.item_id != target_item_id]
-    other_ids = {p.item.item_id for p in other_rows}
-    has_other_salt = any(_is_salt_essential(p.item) for p in other_rows)
-    has_other_fat = any(_is_fat_essential(p.item) for p in other_rows)
-    has_other_spread = any(_is_spread_item(p.item) for p in other_rows)
-
-    budget = round(float(plan.monthly_budget_inr), 2)
-    spent_other = round(sum(p.line_total_inr for p in other_rows), 2)
-    remaining = round(max(0.0, budget - spent_other), 2)
-
-    target_item = target_row.item
-    target_is_salt = _is_salt_essential(target_item)
-    target_is_fat = _is_fat_essential(target_item)
-
-    if target_is_salt:
-        pool = [
-            it
-            for it in eligible
-            if it.item_id not in other_ids and _is_salt_essential(it) and it.price_inr <= remaining
-        ]
-        kind_lbl = "salt"
-    elif target_is_fat:
-        pool = [
-            it
-            for it in eligible
-            if it.item_id not in other_ids and _is_fat_essential(it) and it.price_inr <= remaining
-        ]
-        kind_lbl = "cooking fat/oil"
-    else:
-        pool = [
-            it
-            for it in eligible
-            if it.item_id not in other_ids
-            and _is_pantry_staple(it)
-            and not (_is_salt_essential(it) and has_other_salt)
-            and not (_is_fat_essential(it) and has_other_fat)
-            and not (_is_spread_item(it) and has_other_spread)
-            and it.price_inr <= remaining
-        ]
-        kind_lbl = "pantry staple"
-
-    if not pool:
-        kept = plan.model_copy(deep=True)
-        kept.request = updated_req
-        kept.reroll_message = (
-            f"No other {kind_lbl} essential fits inside your ₹{budget:.0f} monthly budget."
-        )
-        return kept
-
-    replacement = (
-        min(pool, key=lambda it: it.price_inr)
-        if (target_is_salt or target_is_fat)
-        else max(pool, key=lambda it: (_item_macros(it)[0] / max(1.0, it.price_inr), -it.price_inr))
-    )
-    new_items = [*other_rows, _build_planned_item(replacement, 1)]
-    new_total = round(sum(p.line_total_inr for p in new_items), 2)
-    return MonthlyEssentialsPlan(
-        plan_id=f"ess_{uuid.uuid4().hex[:10]}",
-        request=updated_req,
-        items=new_items,
-        total_cost_inr=new_total,
-        monthly_budget_inr=budget,
-        remaining_budget_inr=round(max(0.0, budget - new_total), 2),
-        within_budget=new_total <= budget,
-        scope=plan.scope,
-        warnings=[],
-        reroll_message=f"Swapped 1-month essential {target_item.name} → 1x {replacement.name}.",
-        mcp_mode=plan.mcp_mode,
+    """Exclude an item and re-optimize so BOTH monthly/weekly splits and legacy 7-day items stay synced."""
+    updated_excluded = sorted({*existing_plan.excluded_item_ids, exclude_item_id})
+    return optimize_cart(
+        catalog=catalog,
+        intake=existing_plan.intake,
+        excluded_item_ids=updated_excluded,
+        queries_used=existing_plan.queries_used,
     )

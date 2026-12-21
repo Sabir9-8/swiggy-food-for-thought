@@ -1,0 +1,399 @@
+"""Dynamic Gemini AI recipe generator with strict deterministic Python validation.
+
+Turns `/plan/recipes` into a real hybrid AI planner:
+- Hands Gemini the user's exact budget (including ultra-saver ₹500/wk!), PG-adjusted
+  calorie/protein/fiber gaps, diet, allergies, appliances, cook-time limit, and
+  (when available) cheapest live in-stock Swiggy SKUs + pack prices.
+- Deterministically validates EVERY AI-generated recipe against strict word-boundary
+  diet/allergy regexes, appliance constraints, cook-time caps, and safe numeric bounds
+  before letting it enter the Reverse-BOM solver.
+- Caches validated recipe sets in SQLite (`ai_recipe_cache`) so repeat requests cost
+  0 tokens and 0 latency.
+- Falls back cleanly to `([], False)` (static `RECIPE_LIBRARY`) if Gemini is unconfigured,
+  rate-limited, unreachable, or returns fewer than 3 valid recipes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from app.auth import redact_secrets
+from app.gemini_curator import _call_gemini_json
+from app.config import Settings, get_settings
+from app.models import CatalogItem, MealSlot, PGBaselineMacros, RecipeIngredient, StudentIntake
+from app.recipes import RecipeSpec
+from app.taxonomy import (
+    DAIRY_REGEX,
+    EGG_REGEX,
+    FISH_REGEX,
+    JAIN_FORBIDDEN_REGEX,
+    MEAT_REGEX,
+    normalize_protein_bucket,
+    text_matches_allergen,
+)
+
+logger = logging.getLogger(__name__)
+
+_ESSENTIAL_PATTERN = re.compile(
+    r"\b(?:salt|namak|cooking\s+oil|sunflower\s+oil|mustard\s+oil|soybean\s+oil|olive\s+oil|oil|butter|ghee|turmeric|haldi|masala|spice|spices|jeera|cumin)\b",
+    re.IGNORECASE,
+)
+
+
+def _ensure_recipe_cache_table(db_path: Path) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ai_recipe_cache (
+                cache_key TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.commit()
+
+
+def _build_cache_key(
+    intake: StudentIntake,
+    pg: PGBaselineMacros,
+    catalog: list[CatalogItem] | None,
+) -> str:
+    cat_sig = ""
+    if catalog:
+        # Compact signature of cheapest ~20 in-stock SKUs
+        cheap = sorted(
+            (i for i in catalog if i.in_stock and i.source == "instamart" and i.price_inr > 0),
+            key=lambda x: x.price_inr,
+        )[:20]
+        cat_sig = "|".join(f"{x.name.lower()[:18]}:{int(x.price_inr)}" for x in cheap)
+    raw = json.dumps(
+        {
+            "v": 1,
+            "budget": round(intake.effective_weekly_budget / 25.0) * 25,
+            "diet": intake.diet,
+            "allergies": sorted(a.strip().lower() for a in intake.allergies),
+            "apps": sorted(a.strip().lower() for a in intake.appliances),
+            "cook_min": intake.max_cook_minutes_per_day,
+            "covered": sorted(pg.covered_slots),
+            "cal_gap": round(pg.remaining_weekly_calories_kcal / 500.0) * 500,
+            "prot_gap": round(pg.remaining_weekly_protein_g / 25.0) * 25,
+            "food": intake.allow_food_topup,
+            "cat": cat_sig,
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _read_recipe_cache(db_path: Path, key: str) -> list[dict[str, Any]] | None:
+    try:
+        _ensure_recipe_cache_table(db_path)
+        with sqlite3.connect(str(db_path)) as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM ai_recipe_cache WHERE cache_key = ?",
+                (key,),
+            ).fetchone()
+        if not row:
+            return None
+        parsed = json.loads(row[0])
+        return parsed if isinstance(parsed, list) else None
+    except Exception:
+        return None
+
+
+def _write_recipe_cache(db_path: Path, key: str, raw_recipes: list[dict[str, Any]]) -> None:
+    try:
+        _ensure_recipe_cache_table(db_path)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute(
+                """
+                INSERT INTO ai_recipe_cache (cache_key, payload_json, updated_at)
+                VALUES (?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    payload_json = excluded.payload_json,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (key, json.dumps(raw_recipes)),
+            )
+            conn.commit()
+    except Exception as exc:
+        logger.debug("ai_recipe_cache write skipped: %s", exc)
+
+
+def _clamp_float(val: Any, default: float, low: float, high: float) -> float:
+    try:
+        num = float(val)
+    except Exception:
+        return default
+    return round(max(low, min(high, num)), 1)
+
+
+def _clamp_int(val: Any, default: int, low: int, high: int) -> int:
+    try:
+        num = int(round(float(val)))
+    except Exception:
+        return default
+    return max(low, min(high, num))
+
+
+def _validate_ai_recipe(
+    raw: dict[str, Any],
+    idx: int,
+    intake: StudentIntake,
+    allowed_slots: set[MealSlot],
+) -> RecipeSpec | None:
+    """Strictly validate one Gemini-generated recipe against diet, allergies, appliances & bounds."""
+    if not isinstance(raw, dict):
+        return None
+    title = str(raw.get("title") or "").strip()
+    slot = str(raw.get("slot") or "").strip().lower()
+    if not title or slot not in allowed_slots:
+        return None
+
+    raw_ings = raw.get("ingredients")
+    if not isinstance(raw_ings, list) or not raw_ings:
+        return None
+
+    avail_apps = {a.strip().lower() for a in intake.appliances}
+    req_apps_raw = raw.get("required_appliances") or []
+    req_apps = tuple(
+        str(a).strip().lower()
+        for a in req_apps_raw
+        if isinstance(a, str) and str(a).strip()
+    )
+    if any(app not in avail_apps for app in req_apps):
+        return None
+
+    cook_min = _clamp_int(raw.get("active_cook_minutes"), 10, 0, max(0, intake.max_cook_minutes_per_day + 10))
+    if cook_min > intake.max_cook_minutes_per_day:
+        return None
+
+    ingredients: list[RecipeIngredient] = []
+    non_essential_count = 0
+    for ing_raw in raw_ings[:8]:
+        if not isinstance(ing_raw, dict):
+            continue
+        name = str(ing_raw.get("canonical_name") or ing_raw.get("name") or "").strip()
+        if not name or len(name) > 80:
+            continue
+        is_ess = bool(ing_raw.get("is_essential", False)) or (
+            bool(_ESSENTIAL_PATTERN.search(name)) and "peanut butter" not in name.lower() and "almond butter" not in name.lower()
+        )
+        storage = str(ing_raw.get("storage_kind") or "perishable").strip().lower()
+        if storage not in {"bulk_shelf_stable", "perishable", "food_topup"}:
+            storage = "perishable"
+        if storage == "food_topup" and not intake.allow_food_topup:
+            return None
+        cat_group = str(ing_raw.get("category_group") or ("pantry_seasoning" if is_ess else "staples")).strip().lower()
+        bucket = normalize_protein_bucket(ing_raw.get("protein_bucket") or "plant_legume")
+        search_q = str(ing_raw.get("search_query") or name).strip().lower()[:50]
+
+        ingredients.append(
+            RecipeIngredient(
+                canonical_name=name,
+                qty_grams=_clamp_float(ing_raw.get("qty_grams"), 60.0, 2.0, 500.0),
+                unit_count=_clamp_float(ing_raw.get("unit_count"), 0.0, 0.0, 12.0),
+                storage_kind=storage,  # type: ignore[arg-type]
+                category_group=cat_group,
+                protein_bucket=bucket,
+                is_essential=is_ess,
+                search_query=search_q,
+                pack_grams=_clamp_float(ing_raw.get("pack_grams"), 500.0, 50.0, 5000.0),
+                unit_price_est_inr=_clamp_float(ing_raw.get("unit_price_est_inr"), 55.0, 5.0, 1000.0),
+            )
+        )
+        if not is_ess:
+            non_essential_count += 1
+
+    if non_essential_count == 0:
+        return None
+
+    desc = str(raw.get("description") or "").strip()[:240]
+    combined = f"{title} {desc} " + " ".join(i.canonical_name for i in ingredients)
+
+    # Hard word-boundary diet safety check (never trust AI labels blindly!)
+    diet = intake.diet
+    if diet == "veg":
+        if EGG_REGEX.search(combined) or MEAT_REGEX.search(combined) or FISH_REGEX.search(combined):
+            return None
+        diet_tags: tuple[str, ...] = ("veg", "egg", "non_veg")
+    elif diet == "jain":
+        if JAIN_FORBIDDEN_REGEX.search(combined):
+            return None
+        diet_tags = ("veg", "egg", "non_veg", "jain")
+    elif diet == "vegan":
+        if EGG_REGEX.search(combined) or MEAT_REGEX.search(combined) or FISH_REGEX.search(combined) or DAIRY_REGEX.search(combined):
+            return None
+        diet_tags = ("veg", "egg", "non_veg", "vegan")
+    elif diet == "egg":
+        if MEAT_REGEX.search(combined) or FISH_REGEX.search(combined):
+            return None
+        diet_tags = ("egg", "non_veg")
+    else:
+        diet_tags = ("non_veg",)
+
+    # Hard allergy safety check
+    for al in intake.allergies:
+        if al.strip() and text_matches_allergen(combined, al):
+            return None
+
+    slug = re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_")[:28] or f"meal_{idx}"
+    return RecipeSpec(
+        recipe_id=f"ai_{slot[:2]}_{slug}_{idx}",
+        title=title[:90],
+        slot=slot,  # type: ignore[arg-type]
+        description=desc or "AI-curated budget-adaptive Indian student meal.",
+        calories_kcal=_clamp_float(raw.get("calories_kcal"), 420.0, 120.0, 1100.0),
+        protein_g=_clamp_float(raw.get("protein_g"), 18.0, 3.0, 75.0),
+        fiber_g=_clamp_float(raw.get("fiber_g"), 5.5, 0.5, 30.0),
+        carbs_g=_clamp_float(raw.get("carbs_g"), 55.0, 5.0, 160.0),
+        fat_g=_clamp_float(raw.get("fat_g"), 10.0, 1.0, 60.0),
+        est_cost_inr=_clamp_float(raw.get("est_cost_inr"), 28.0, 8.0, 450.0),
+        active_cook_minutes=cook_min,
+        required_appliances=req_apps,
+        diet_tags=diet_tags,
+        allergens=tuple(str(a).strip().lower() for a in (raw.get("allergens") or []) if isinstance(a, str)),
+        ingredients=tuple(ingredients),
+    )
+
+
+def _build_prompt(
+    intake: StudentIntake,
+    pg: PGBaselineMacros,
+    allowed_slots: list[MealSlot],
+    catalog: list[CatalogItem] | None,
+) -> str:
+    non_pg_slots = max(1, len(allowed_slots) * 7)
+    per_meal_cost = round(intake.effective_weekly_budget / non_pg_slots, 1)
+    per_meal_cal = round(pg.remaining_weekly_calories_kcal / non_pg_slots, 0)
+    per_meal_prot = round(pg.remaining_weekly_protein_g / non_pg_slots, 1)
+
+    ultra_saver = per_meal_cost <= 35.0
+    sku_hint = ""
+    if catalog:
+        cheap_skus = sorted(
+            (i for i in catalog if i.in_stock and i.source == "instamart" and i.price_inr > 0),
+            key=lambda x: x.price_inr,
+        )[:30]
+        if cheap_skus:
+            lines = [f"- {s.name} ({s.pack_size_text}, ₹{int(s.price_inr)}, {s.protein_bucket})" for s in cheap_skus]
+            sku_hint = "\nLive in-stock Swiggy Instamart SKUs (prioritize reusing these):\n" + "\n".join(lines) + "\n"
+
+    tier_guidance = (
+        "ULTRA-SAVER BUDGET: Design realistic ₹14-₹28/meal Indian hostel meals sharing ONLY 6-8 ultra-cheap pantry staples "
+        "(e.g., rice, poha, dal, sattu, roasted chana, soya chunks, atta, besan, curd, eggs if diet allows, seasonal veg). "
+        "Do NOT suggest expensive bowls, almonds, makhana, or salmon."
+        if ultra_saver
+        else "BUDGET-CONSCIOUS: Mix affordable home-cooked Indian hostel meals with varied protein sources allowed by the diet, "
+        "sharing overlapping pantry staples to minimize total retail packs."
+    )
+
+    return f"""You are a nutrition-savvy Indian hostel meal planner designing Swiggy Instamart home-cooked recipes.
+
+Target profile:
+- Weekly budget: ₹{round(intake.effective_weekly_budget)} across {non_pg_slots} meals (~₹{per_meal_cost}/meal target)
+- Per-meal targets: ~{int(per_meal_cal)} kcal, ~{per_meal_prot}g protein
+- Remaining weekly fiber target: {round(pg.remaining_weekly_fiber_g)}g
+- Diet: {intake.diet} (STRICT: never include forbidden items; for jain exclude onion/garlic/potato/root veg; for vegan exclude all dairy/eggs/meat/fish)
+- Allergies to EXCLUDE: {", ".join(intake.allergies) if intake.allergies else "none"}
+- Allowed appliances ONLY: {", ".join(intake.appliances) if intake.appliances else "none (no-cook only)"}
+- Max active cook time per meal: {intake.max_cook_minutes_per_day} minutes
+- Slots needed: {", ".join(allowed_slots)}
+- Strategy: {tier_guidance}
+{sku_hint}
+Return STRICT JSON: an object {{"recipes": [ ... ]}} with 12 to 15 recipes (4 to 5 per needed slot).
+Each recipe MUST follow this exact schema:
+{{
+  "title": "Short realistic Indian meal name",
+  "slot": "breakfast" | "lunch" | "dinner",
+  "description": "1 short line",
+  "calories_kcal": number,
+  "protein_g": number,
+  "fiber_g": number,
+  "carbs_g": number,
+  "fat_g": number,
+  "est_cost_inr": number (realistic consumed portion cost in INR),
+  "active_cook_minutes": integer <= {intake.max_cook_minutes_per_day},
+  "required_appliances": ["subset of allowed appliances"],
+  "allergens": ["dairy"|"egg"|"gluten"|"soy"|"peanut"|"fish"],
+  "ingredients": [
+    {{
+      "canonical_name": "Simple staple name e.g. Basmati Rice",
+      "qty_grams": number,
+      "unit_count": number (0 unless countable like eggs/bread/banana),
+      "storage_kind": "bulk_shelf_stable" | "perishable",
+      "category_group": "grains"|"legumes"|"eggs"|"poultry"|"fish"|"dairy"|"vegetables"|"fruits"|"pantry_seasoning",
+      "protein_bucket": "eggs"|"meat"|"fish"|"dairy"|"plant_legume",
+      "is_essential": boolean (true ONLY for salt/oil/butter/ghee/spices),
+      "search_query": "short 1-2 word Swiggy Instamart search term",
+      "pack_grams": number (typical retail pack e.g. 500 or 1000),
+      "unit_price_est_inr": number (typical Indian retail pack price)
+    }}
+  ]
+}}"""
+
+
+async def generate_ai_recipes_with_gemini(
+    intake: StudentIntake,
+    pg: PGBaselineMacros,
+    *,
+    catalog: list[CatalogItem] | None = None,
+    settings: Settings | None = None,
+    http_client: httpx.AsyncClient | None = None,
+) -> tuple[list[RecipeSpec], bool]:
+    """Generate & deterministically validate dynamic recipes via Gemini AI (+ SQLite cache).
+
+    Returns `(validated_recipes, ai_used_bool)`. Never raises.
+    """
+    cfg = settings or get_settings()
+    if not cfg.gemini_api_key:
+        return [], False
+
+    covered = set(pg.covered_slots)
+    allowed_slots: list[MealSlot] = [s for s in ("breakfast", "lunch", "dinner") if s not in covered]  # type: ignore[misc]
+    if not allowed_slots:
+        return [], False
+    allowed_set = set(allowed_slots)
+
+    cache_key = _build_cache_key(intake, pg, catalog)
+    raw_list = _read_recipe_cache(cfg.nutrition_db_path, cache_key)
+    from_cache = raw_list is not None
+
+    if raw_list is None:
+        prompt = _build_prompt(intake, pg, allowed_slots, catalog)
+        try:
+            data = await _call_gemini_json(prompt, settings=cfg, http_client=http_client)
+            if isinstance(data, dict) and isinstance(data.get("recipes"), list):
+                raw_list = data["recipes"]
+            elif isinstance(data, list):
+                raw_list = data
+            else:
+                return [], False
+        except Exception as exc:
+            logger.warning("Gemini recipe generation failed; falling back to static library: %s", redact_secrets(str(exc)))
+            return [], False
+
+    validated: list[RecipeSpec] = []
+    for idx, item in enumerate(raw_list[:20]):
+        spec = _validate_ai_recipe(item, idx, intake, allowed_set)
+        if spec is not None:
+            validated.append(spec)
+
+    if len(validated) < 3:
+        logger.warning("Only %d valid Gemini recipes passed safety checks; falling back to static library.", len(validated))
+        return [], False
+
+    if not from_cache:
+        _write_recipe_cache(cfg.nutrition_db_path, cache_key, raw_list[:20])
+
+    return validated, True

@@ -1,371 +1,195 @@
+"""Tests for root-cause bug fixes: horizon_days kw-only, word-boundary regex, 6-query tiers, floor-repair cap."""
+
 from __future__ import annotations
 
-import asyncio
-from pathlib import Path
+import inspect
+import pytest
 
-from fastapi.testclient import TestClient
-
-import app.main as main_mod
-from app.mcp_client import SwiggyMCPGateway
-from app.models import CandidateItem, NutritionBreakdown, StudentIntake
-from app.nutrition import compute_macro_targets
-from app.optimizer import filter_candidates, optimize_cart
-from data.seed_nutrition import seed_database
+from app.mcp_client import _default_live_queries
+from app.models import CatalogItem, StudentIntake
+from app.optimizer import _marginal_score, _solve_horizon
+from app.taxonomy import has_egg_reference
+from data.seed_nutrition import REFERENCE_FOODS
 
 
-def test_dynamic_mcp_query_pruning_by_diet_allergies_and_appliances(
-    tmp_path: Path,
-) -> None:
-    db_file = tmp_path / "query_prune.db"
-    seed_database(db_file, force=True)
-    gw = SwiggyMCPGateway(db_path=db_file, use_mock=True)
+def test_horizon_days_is_required_keyword_only() -> None:
+    ms_param = inspect.signature(_marginal_score).parameters["horizon_days"]
+    sh_param = inspect.signature(_solve_horizon).parameters["horizon_days"]
 
-    # 1. Jain + kettle-only + no fridge + dairy allergy -> no chicken/eggs/butter/paneer/curd
-    q_jain = gw.instamart._default_live_queries(
-        dietary_preference="jain",
-        allergies=["dairy"],
-        appliances=["kettle"],
+    assert ms_param.kind == inspect.Parameter.KEYWORD_ONLY
+    assert ms_param.default is inspect.Parameter.empty
+    assert sh_param.kind == inspect.Parameter.KEYWORD_ONLY
+    assert sh_param.default is inspect.Parameter.empty
+
+    dummy = CatalogItem(
+        item_id="x",
+        name="Test Item",
+        price_inr=50.0,
+        protein_g=10.0,
+        calories_kcal=100.0,
     )
-    assert "chicken" not in q_jain
-    assert "eggs" not in q_jain
-    assert "butter" not in q_jain
-    assert "paneer" not in q_jain
-    assert "curd" not in q_jain
-    assert any(q in q_jain for q in ("chana", "soya chunks", "oats"))
-    assert "salt" in q_jain
-
-    # 2. Veg + dairy allergy + stove/pan/fridge -> drops butter/paneer/curd, injects tofu + soya chunks + cooking oil
-    q_veg_df = gw.instamart._default_live_queries(
-        dietary_preference="veg",
-        allergies=["dairy"],
-        appliances=["induction", "pan", "fridge"],
-    )
-    assert "butter" not in q_veg_df
-    assert "paneer" not in q_veg_df
-    assert "curd" not in q_veg_df
-    assert "tofu" in q_veg_df
-    assert "soya chunks" in q_veg_df
-    assert "cooking oil" in q_veg_df
-
-    # 3. Eggetarian + dairy allergy + kettle -> keeps eggs, drops butter/paneer/chicken
-    q_egg_df = gw.instamart._default_live_queries(
-        dietary_preference="eggetarian",
-        allergies=["dairy"],
-        appliances=["kettle"],
-    )
-    assert "eggs" in q_egg_df
-    assert "butter" not in q_egg_df
-    assert "chicken" not in q_egg_df
-
-    # 4. Veg + gluten allergy -> injects chana/dal dry staples cleanly
-    q_veg_gf = gw.instamart._default_live_queries(
-        dietary_preference="veg",
-        allergies=["gluten"],
-        appliances=["kettle", "induction", "pot", "fridge"],
-    )
-    assert "chana" in q_veg_gf
-    assert "dal" in q_veg_gf
-    assert "curd" in q_veg_gf
-
-    # 5. Food queries respect allergies & diet
-    f_veg_df = gw.food._default_live_queries(dietary_preference="veg", allergies=["dairy"])
-    assert "paneer" not in f_veg_df
-    assert any("tofu" in q or "dal" in q for q in f_veg_df)
-
-    # 6. Live search_catalog still passes vegFilter=1 for veg/jain
-    seen_food_calls: list[tuple[str, dict]] = []
-
-    async def fake_food(tool: str, args: dict):
-        seen_food_calls.append((tool, args))
-        return {
-            "ok": True,
-            "data": {
-                "items": [
-                    {
-                        "menu_item_id": "f_dal",
-                        "name": "Jain Moong Dal Bowl",
-                        "price": 160,
-                        "isVeg": 1,
-                        "inStock": 1,
-                    }
-                ]
-            },
-            "isError": False,
-        }
-
-    gw.food.use_mock = False
-    gw.food.oauth.save_tokens("default", {"access_token": "tok_test"})
-    gw.food._call_live_mcp = fake_food  # type: ignore[method-assign]
-    gw.food._cached_default_address = (9e12, "addr_1")
-    asyncio.run(
-        gw.food.search_catalog(
-            dietary_preference="jain",
-            allergies=["dairy"],
-            appliances=["kettle"],
+    with pytest.raises(TypeError):
+        _marginal_score(  # type: ignore[call-arg]
+            dummy,
+            current_protein=0.0,
+            current_calories=0.0,
+            target_protein=100.0,
+            target_calories=2000.0,
+            seen_buckets=set(),
+            seen_categories=set(),
+            current_qty=0,
+            remaining_budget=500.0,
         )
-    )
-    assert seen_food_calls
-    assert all(call_args.get("vegFilter") == 1 for _, call_args in seen_food_calls)
-    assert all("paneer" not in str(call_args.get("query", "")).lower() for _, call_args in seen_food_calls)
 
 
-def test_raw_grocery_skus_survive_tight_cook_time_and_hidden_allergen_rules(
-    tmp_path: Path,
-) -> None:
-    db_file = tmp_path / "raw_cook_time.db"
-    seed_database(db_file, force=True)
-    gw = SwiggyMCPGateway(db_path=db_file, use_mock=True)
-    base_pool = asyncio.run(gw.fetch_candidates("hybrid"))
+def test_word_boundary_regex_ignores_veggies_and_seed_renamed() -> None:
+    assert has_egg_reference("Mixed Veggies Pack") is False
+    assert has_egg_reference("Fresh veggies combo") is False
+    assert has_egg_reference("Mixed Vegetables Pack") is False
+    assert has_egg_reference("Farm Fresh Eggs 12 pcs") is True
+    assert has_egg_reference("Double Egg Omelette Box") is True
+    assert has_egg_reference("Anda Curry") is True
 
-    # Add synthetic items with missing allergen tags + a >5 min Food meal
-    hidden_gluten = CandidateItem(
-        item_id="IM_HIDDEN_ROTI",
-        name="Whole Wheat Chapati Pack",
-        channel="instamart",
-        category="bakery",
-        pack_or_portion="400 g",
-        price_inr=65.0,
-        diet_classification="jain",
-        allergens=[],  # intentionally missing tag!
-        prep_time_min=2,
-        appliance_options=[],
-        requires_fridge=False,
-    )
-    hidden_dairy = CandidateItem(
-        item_id="IM_HIDDEN_DAIRY",
-        name="Fresh Malai Cheese Spread",
-        channel="instamart",
-        category="spreads",
-        pack_or_portion="200 g",
-        price_inr=95.0,
-        diet_classification="veg",
-        allergens=[],  # intentionally missing tag!
-        prep_time_min=0,
-        appliance_options=[],
-        requires_fridge=False,
-    )
-    slow_food = CandidateItem(
-        item_id="FD_REHEAT_20",
-        name="Slow-Cooked Veg Biryani",
-        channel="food",
-        category="food_bowl",
-        pack_or_portion="1 bowl",
-        price_inr=210.0,
-        diet_classification="veg",
-        allergens=[],
-        prep_time_min=20,
-        appliance_options=[],
-        requires_fridge=False,
-    )
-    pool = [*base_pool, hidden_gluten, hidden_dairy, slow_food]
+    names = [f["canonical_name"] for f in REFERENCE_FOODS]
+    assert "Mixed Vegetables Pack" in names
+    assert "Mixed Veggies Pack" not in names
+    veg_entry = next(f for f in REFERENCE_FOODS if f["canonical_name"] == "Mixed Vegetables Pack")
+    assert "mixed veggies" in veg_entry["aliases"]
 
+
+def test_six_query_cap_preserves_curd_and_salt_for_veg_gluten() -> None:
     intake = StudentIntake(
-        height_cm=170,
-        weight_kg=64,
-        age=20,
-        dietary_preference="eggetarian",
-        allergies=["gluten", "dairy"],
-        appliances=["kettle"],
-        max_cook_time_min=4,  # super tight cook time + kettle-only + no fridge
-        weekly_budget_inr=1200,
-        channel_mode="hybrid",
+        diet="veg",
+        allergies=["gluten"],
+        appliances=["kettle", "induction", "pan", "pot", "fridge"],
+        max_cook_minutes_per_day=20,
     )
-    filtered = filter_candidates(pool, intake)
-    ids = {it.item_id for it in filtered}
-
-    # Raw grocery SKUs compatible with kettle + no fridge MUST survive despite prep_time_min > 4
-    assert "IM_OATS_500" in ids      # prep_time 5 > 4
-    assert "IM_SOYA_200" in ids      # prep_time 12 > 4
-    assert "IM_MOONG_500" in ids     # prep_time 18 > 4
-    assert "IM_EGGS_6" in ids        # prep_time 10 > 4
-
-    # Hard fridge, appliance, cooked Food prep_time, and hidden allergen rules MUST reject
-    assert "IM_PANEER_200" not in ids
-    assert "IM_CHICKEN_500" not in ids
-    assert "FD_REHEAT_20" not in ids
-    assert "IM_HIDDEN_ROTI" not in ids
-    assert "IM_HIDDEN_DAIRY" not in ids
-    assert "IM_PB_350" in ids        # peanut butter must NOT trigger hidden dairy!
+    queries = _default_live_queries(intake, max_queries=6)
+    assert len(queries) <= 6
+    assert "curd" in queries
+    assert "salt" in queries
+    # Tier 1/2 anchors must stay ahead of Tier 3 soya chunks
+    assert queries.index("curd") < queries.index("soya chunks")
+    assert queries.index("salt") < queries.index("soya chunks")
 
 
-def test_hybrid_single_restaurant_compatibility_and_post_rebalance_band_flag() -> None:
-    # 1. Restaurant A has only 1 expensive platter (₹750); Restaurant B has affordable ₹180 bowls
-    # Under hybrid (₹1000 budget, ±10% [900, 1100]) + single_restaurant_food=True, optimizer must pick Restaurant B
-    im_oats = CandidateItem(
-        item_id="IM_OATS",
-        name="Rolled Oats",
-        channel="instamart",
-        category="breakfast_grains",
-        pack_or_portion="1 kg",
-        price_inr=180.0,
-        diet_classification="jain",
-        allergens=[],
-        prep_time_min=5,
-        appliance_options=[["kettle"]],
-        max_weekly_units=4,
-        nutrition=NutritionBreakdown(
-            calories_kcal=3700.0, protein_g=130.0, carbs_g=660.0, fat_g=65.0, source="ifct_indb_exact"
-        ),
-    )
-    im_soya = CandidateItem(
-        item_id="IM_SOYA",
-        name="Soya Chunks",
-        channel="instamart",
-        category="pulses",
-        pack_or_portion="200 g",
-        price_inr=55.0,
-        diet_classification="jain",
-        allergens=["soy"],
-        prep_time_min=10,
-        appliance_options=[["kettle"]],
-        max_weekly_units=4,
-        nutrition=NutritionBreakdown(
-            calories_kcal=690.0, protein_g=104.0, carbs_g=66.0, fat_g=1.0, source="ifct_indb_exact"
-        ),
-    )
-    rest_expensive = CandidateItem(
-        item_id="FD_EXP_PLATTER",
-        name="Giant Feast Platter",
-        channel="food",
-        category="high_protein_meal",
-        brand_or_restaurant="Expensive Bistro",
-        restaurant_id="r_exp",
-        pack_or_portion="1 platter",
-        price_inr=750.0,
-        diet_classification="veg",
-        allergens=[],
-        max_weekly_units=2,
-        nutrition=NutritionBreakdown(
-            calories_kcal=1400.0, protein_g=90.0, carbs_g=120.0, fat_g=50.0, source="structured_fallback"
-        ),
-    )
-    rest_cheap_1 = CandidateItem(
-        item_id="FD_BOWL_1",
-        name="High Protein Paneer Rice Bowl",
-        channel="food",
-        category="high_protein_meal",
-        brand_or_restaurant="Student Kitchen",
-        restaurant_id="r_student",
-        pack_or_portion="1 bowl",
-        price_inr=180.0,
-        diet_classification="veg",
-        allergens=["dairy"],
-        max_weekly_units=3,
-        nutrition=NutritionBreakdown(
-            calories_kcal=620.0, protein_g=35.0, carbs_g=65.0, fat_g=22.0, source="structured_fallback"
-        ),
-    )
-    rest_cheap_2 = CandidateItem(
-        item_id="FD_BOWL_2",
-        name="Dal Khichdi Protein Bowl",
-        channel="food",
-        category="food_bowl",
-        brand_or_restaurant="Student Kitchen",
-        restaurant_id="r_student",
-        pack_or_portion="1 bowl",
-        price_inr=160.0,
-        diet_classification="veg",
-        allergens=[],
-        max_weekly_units=3,
-        nutrition=NutritionBreakdown(
-            calories_kcal=580.0, protein_g=24.0, carbs_g=82.0, fat_g=16.0, source="structured_fallback"
-        ),
-    )
+def test_six_query_cap_non_veg_includes_eggs_chicken_curd_salt() -> None:
+    intake = StudentIntake(diet="non_veg", appliances=["induction", "pan", "pot", "fridge"])
+    queries = _default_live_queries(intake, max_queries=6)
+    assert len(queries) <= 6
+    assert "eggs" in queries
+    assert "chicken" in queries
+    assert "curd" in queries
+    assert "salt" in queries
 
+
+def test_floor_repair_stops_cleanly_instead_of_overshooting_protein() -> None:
+    # Catalog contains ONLY a high-protein item and NO zero/low-protein pantry fillers
+    only_high_protein = [
+        CatalogItem(
+            item_id="chicken_only",
+            name="Chicken Breast 500g",
+            price_inr=200.0,
+            pack_grams=500.0,
+            storage_kind="perishable",
+            protein_bucket="meat",
+            category_group="poultry",
+            required_appliances=["fridge", "pan"],
+            active_cook_minutes=15,
+            diet_tags=["non_veg"],
+            protein_g=115.0,
+            calories_kcal=600.0,
+        )
+    ]
     intake = StudentIntake(
-        height_cm=172,
-        weight_kg=66,
-        age=20,
-        dietary_preference="veg",
-        appliances=["kettle"],
-        max_cook_time_min=15,
-        weekly_budget_inr=1000,
-        include_monthly_essentials=False,
-        channel_mode="hybrid",
-        single_restaurant_food=True,
+        weekly_budget_inr=1500.0,
+        diet="non_veg",
+        target_daily_protein_g=50.0,  # 350g/wk
+        target_daily_calories_kcal=2000.0,
     )
-    targets = compute_macro_targets(intake)
-    plan = optimize_cart(
+    sol = _solve_horizon(
+        only_high_protein,
         intake,
-        [im_oats, im_soya, rest_expensive, rest_cheap_1, rest_cheap_2],
-        targets,
-        mcp_mode="mock",
+        horizon_days=7,
+        budget_inr=1500.0,
+        target_protein_g=350.0,
+        target_calories_kcal=14000.0,
     )
-    assert plan.within_budget_tolerance is True
-    assert plan.budget_status == "in_band"
-    assert len(plan.instamart_items) > 0
-    assert len(plan.food_items) > 0
-    assert all(p.item.restaurant_id == "r_student" for p in plan.food_items)
+    # Must NOT force-feed chicken to fill budget once protein >= 105%
+    assert sol.below_band_after_rebalance is True
+    assert sol.total_cost_inr < 1500.0 * 0.90
+    assert sol.total_protein_g <= 350.0 * 1.40
 
-    # 2. Verify below_band_after_rebalance flag when excess protein rebalance leaves spend below 0.90 * budget
-    huge_protein_item = CandidateItem(
-        item_id="IM_MEGA_WHEY",
-        name="2kg Whey Isolate Tub",
-        channel="instamart",
-        category="supplements",
-        pack_or_portion="2 kg",
-        price_inr=1200.0,
-        diet_classification="jain",
-        allergens=["dairy"],
-        max_weekly_units=1,
-        nutrition=NutritionBreakdown(
-            calories_kcal=7400.0, protein_g=1600.0, carbs_g=100.0, fat_g=30.0, source="structured_fallback"
+
+def test_global_dal_bread_oil_caps_and_junk_blocked() -> None:
+    noisy_live_catalog = [
+        CatalogItem(
+            item_id=f"dal_{i}",
+            name=f"Brand{i} Yellow Moong Dal",
+            price_inr=120.0,
+            pack_grams=1000.0,
+            storage_kind="bulk_shelf_stable",
+            protein_bucket="plant_legume",
+            category_group="legumes",
+            required_appliances=["pot"],
+            active_cook_minutes=15,
+            diet_tags=["veg", "vegan", "jain"],
+            protein_g=240.0,
+            calories_kcal=3480.0,
+        )
+        for i in range(6)
+    ] + [
+        CatalogItem(
+            item_id=f"bread_{i}",
+            name=f"Brand{i} White Bread",
+            price_inr=45.0,
+            pack_grams=400.0,
+            storage_kind="perishable",
+            protein_bucket="plant_legume",
+            category_group="grains",
+            diet_tags=["veg", "vegan"],
+            protein_g=36.0,
+            calories_kcal=1040.0,
+        )
+        for i in range(5)
+    ] + [
+        CatalogItem(
+            item_id="chips_dahi",
+            name="Too Yumm Dahi Papdi Chaat Multigrain Chips",
+            price_inr=30.0,
+            pack_grams=86.0,
+            storage_kind="bulk_shelf_stable",
+            protein_bucket="dairy",
+            category_group="dairy",
+            diet_tags=["veg"],
+            protein_g=4.0,
+            calories_kcal=380.0,
         ),
+        CatalogItem(
+            item_id="amrakhand",
+            name="Amul Real Mango Amrakhand",
+            price_inr=60.0,
+            pack_grams=200.0,
+            storage_kind="perishable",
+            protein_bucket="dairy",
+            category_group="dairy",
+            diet_tags=["veg"],
+            protein_g=8.0,
+            calories_kcal=450.0,
+        ),
+    ]
+    intake = StudentIntake(weekly_budget_inr=1500.0, diet="veg")
+    sol = _solve_horizon(
+        noisy_live_catalog,
+        intake,
+        horizon_days=28,
+        budget_inr=6000.0,
+        target_protein_g=2520.0,
+        target_calories_kcal=58800.0,
     )
-    rebalance_intake = StudentIntake(
-        height_cm=170,
-        weight_kg=60,
-        age=21,
-        dietary_preference="veg",
-        appliances=["kettle"],
-        weekly_budget_inr=2000,  # band [1800, 2200], target ~600g P -> mega whey jumps to 1600g > 108%
-        include_monthly_essentials=False,
-        channel_mode="instamart_only",
-    )
-    reb_targets = compute_macro_targets(rebalance_intake)
-    reb_plan = optimize_cart(rebalance_intake, [huge_protein_item], reb_targets, mcp_mode="mock")
-    assert reb_plan.budget_status == "below_band"
-    assert reb_plan.within_budget_tolerance is False
-    assert reb_plan.below_band_after_rebalance is True
-
-
-def test_underweight_fat_loss_guardrail_and_tight_budget_macro_status(
-    tmp_path: Path, monkeypatch
-) -> None:
-    db_file = tmp_path / "underweight_bmi.db"
-    seed_database(db_file, force=True)
-    monkeypatch.setenv("DATABASE_PATH", str(db_file))
-    monkeypatch.setenv("USE_MOCK_MCP", "true")
-
-    client = TestClient(main_mod.app)
-
-    # BMI = 48 / (1.75^2) = 15.7 (< 18.5) with goal=fat_loss -> warning surfaced
-    resp = client.post(
-        "/plan",
-        json={
-            "height_cm": 175,
-            "weight_kg": 48,
-            "age": 20,
-            "sex": "male",
-            "activity_level": "moderate",
-            "goal": "fat_loss",
-            "dietary_preference": "veg",
-            "allergies": [],
-            "appliances": ["kettle"],
-            "max_cook_time_min": 10,
-            "weekly_budget_inr": 1000,
-            "include_monthly_essentials": False,
-            "channel_mode": "food_only",
-        },
-    )
-    assert resp.status_code == 200
-    data = resp.json()
-    assert data["targets"]["bmi"] < 18.5
-    assert data["targets"]["underweight_fat_loss_warning"]
-    assert "maintenance" in data["targets"]["underweight_fat_loss_warning"].lower()
-    assert any("underweight" in w.lower() for w in data["warnings"])
-    assert data["budget_status"] in {"in_band", "below_band", "above_band"}
-    assert "protein_met" in data["macro_status"]
-    assert "calories_met" in data["macro_status"]
-    if not data["macro_status"]["calories_met"]:
-        assert data["macro_status"]["calorie_gap_reason"]
+    dal_grams = sum(i.pack_grams * i.quantity for i in sol.items if "moong dal" in i.name.lower())
+    bread_packs = sum(i.quantity for i in sol.items if "bread" in i.name.lower())
+    names_lower = [i.name.lower() for i in sol.items]
+    assert dal_grams <= 1500.0
+    assert bread_packs <= 3
+    assert all("chips" not in n and "amrakhand" not in n for n in names_lower)

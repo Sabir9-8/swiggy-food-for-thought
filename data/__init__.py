@@ -1,1 +1,1 @@
-"""Data seeding utilities for IFCT/INDB reference, mock catalog, and starter recipes."""
+"""Nutrition data seeding and reference catalog package."""

@@ -1,29 +1,10 @@
-# Python
-.venv/
 __pycache__/
 *.py[cod]
-*$py.class
+.venv/
 .pytest_cache/
-*.egg-info/
-dist/
-build/
-
-# Env & local secrets
-.env
-.env.local
-
-# Generated SQLite DB & token cache
-data/*.db
-data/*.sqlite*
 .tokens/
-.swiggy-session.json
-
-# Node / UI
-ui/node_modules/
+*.db
+.env
+node_modules/
 ui/dist/
 ui/.vite/
-
-# OS / Editor
-.DS_Store
-.vscode/
-.idea/
