@@ -278,6 +278,20 @@ async def test_swiggy_auth_callback_cookie_and_incognito_isolation(
         put_resp = await client.put("/profile", json=UserProfileData(diet="jain").model_dump())
         assert put_resp.status_code == 200
 
+        # Switching active profile to Phone MUST preserve Swiggy OAuth connection (`authenticated: True`)
+        phone_resp = await client.post("/auth/phone", json={"phone": "9876543210"})
+        assert phone_resp.status_code == 200
+        st_after_phone = (await client.get("/auth/status")).json()
+        assert st_after_phone["authenticated"] is True
+        assert st_after_phone["profile_authenticated"] is True
+        assert st_after_phone["auth_method"] == "phone"
+
+        # Logout clears BOTH cookies
+        await client.post("/auth/logout")
+        st_logged_out = (await client.get("/auth/status")).json()
+        assert st_logged_out["authenticated"] is False
+        assert st_logged_out["profile_authenticated"] is False
+
     # Cookie-less incognito browser hitting the same app MUST NOT inherit the stored Swiggy token or profile
     async with real_async_client(transport=transport, base_url="http://localhost:8000") as incognito:
         inc_st = (await incognito.get("/auth/status")).json()

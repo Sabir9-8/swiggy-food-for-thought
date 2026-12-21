@@ -40,6 +40,7 @@ from app.optimizer import optimize_cart, reroll_plan
 from app.pg_offsets import PG_PRESETS, compute_pg_offsets
 from app.profile_store import (
     SESSION_COOKIE_NAME,
+    SWIGGY_COOKIE_NAME,
     InMemoryProfileStore,
     ProfileStoreError,
     ProfileStoreProtocol,
@@ -109,11 +110,12 @@ def _attach_session_cookie(
     account_key: str,
     cfg: Settings,
     request: Request | None = None,
+    cookie_name: str = SESSION_COOKIE_NAME,
 ) -> None:
     token = sign_session_token(account_key, secret=cfg.profile_hash_secret or None)
     secure, samesite = _resolve_cookie_settings(cfg, request=request)
     response.set_cookie(
-        key=SESSION_COOKIE_NAME,
+        key=cookie_name,
         value=token,
         httponly=True,
         samesite=samesite,
@@ -127,10 +129,11 @@ def _clear_session_cookie(
     response: JSONResponse | RedirectResponse,
     cfg: Settings,
     request: Request | None = None,
+    cookie_name: str = SESSION_COOKIE_NAME,
 ) -> None:
     secure, samesite = _resolve_cookie_settings(cfg, request=request)
     response.delete_cookie(
-        SESSION_COOKIE_NAME,
+        cookie_name,
         path="/",
         secure=secure,
         samesite=samesite,
@@ -162,8 +165,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def _get_profile_store() -> ProfileStoreProtocol:
         return get_profile_store(cfg, fallback_store=fallback_profile_store)
 
-    def _resolve_active_account_key(request: Request) -> str | None:
-        cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
+    def _resolve_active_account_key(request: Request, cookie_name: str = SESSION_COOKIE_NAME) -> str | None:
+        cookie_token = request.cookies.get(cookie_name)
         return verify_session_token(cookie_token, secret=cfg.profile_hash_secret or None)
 
     application = FastAPI(
@@ -228,17 +231,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @application.get("/auth/status")
     async def auth_status(request: Request) -> JSONResponse:
         summary = oauth.status()
-        cookie_key = _resolve_active_account_key(request)
+        cookie_key = _resolve_active_account_key(request, SESSION_COOKIE_NAME)
+        swiggy_cookie_key = _resolve_active_account_key(request, SWIGGY_COOKIE_NAME)
         auth_method: Literal["phone", "swiggy"] | None = None
         if cookie_key:
             auth_method = "phone" if cookie_key.startswith("phone:") else "swiggy"
-        has_swiggy_cookie = bool(cookie_key and cookie_key.startswith("swiggy:"))
-        swiggy_authenticated = bool(summary.get("authenticated")) and (
-            has_swiggy_cookie or not cookie_key
+        has_swiggy_cookie = bool(
+            (cookie_key and cookie_key.startswith("swiggy:"))
+            or (swiggy_cookie_key and swiggy_cookie_key.startswith("swiggy:"))
         )
-        # Never expose another browser's disk token_store into a cookie-less incognito window
-        if not has_swiggy_cookie:
-            swiggy_authenticated = False
+        # Never expose another browser's disk token_store into a cookie-less incognito window,
+        # but preserve Swiggy live connection even if user switches profile key to phone:...
+        swiggy_authenticated = bool(summary.get("authenticated")) and has_swiggy_cookie
         payload = {
             "use_mock_mcp": cfg.use_mock_mcp,
             "authenticated": swiggy_authenticated,
@@ -279,7 +283,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             else:
                 resp = RedirectResponse(url=redirect_target, status_code=302)
             if record.account_key:
-                _attach_session_cookie(resp, record.account_key, cfg, request=request)
+                _attach_session_cookie(resp, record.account_key, cfg, request=request, cookie_name=SESSION_COOKIE_NAME)
+                _attach_session_cookie(resp, record.account_key, cfg, request=request, cookie_name=SWIGGY_COOKIE_NAME)
             return resp
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
@@ -293,7 +298,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             status_code=200,
             content={"status": "logged_out", "authenticated": False, "profile_authenticated": False},
         )
-        _clear_session_cookie(resp, cfg, request=request)
+        _clear_session_cookie(resp, cfg, request=request, cookie_name=SESSION_COOKIE_NAME)
+        _clear_session_cookie(resp, cfg, request=request, cookie_name=SWIGGY_COOKIE_NAME)
         return resp
 
     @application.post("/auth/phone", response_model=PhoneLoginResponse)

@@ -23,6 +23,7 @@ from app.models import ProfileMergeResponse, UserProfileData
 logger = logging.getLogger(__name__)
 
 SESSION_COOKIE_NAME = "fft_account_session"
+SWIGGY_COOKIE_NAME = "fft_swiggy_session"
 _DEFAULT_DEV_SECRET = "dev-local-profile-hash-secret"
 
 
