@@ -7,6 +7,7 @@ const API_BASE =
 
 async function request(path, options = {}) {
   const resp = await fetch(`${API_BASE}${path}`, {
+    credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
       ...(options.headers || {}),
@@ -17,6 +18,8 @@ async function request(path, options = {}) {
   if (!resp.ok) {
     const err = new Error(data.detail || `Request failed (${resp.status})`)
     err.status = resp.status
+    err.code = data.code
+    err.upstreamStatus = data.upstream_status
     err.loginUrl = data.login_url
     throw err
   }
@@ -25,6 +28,41 @@ async function request(path, options = {}) {
 
 export function fetchHealth() {
   return request('/health')
+}
+
+export function fetchAuthStatus() {
+  return request('/auth/status', { cache: 'no-store' })
+}
+
+export function phoneLogin(phone) {
+  return request('/auth/phone', {
+    method: 'POST',
+    body: JSON.stringify({ phone }),
+  })
+}
+
+export function fetchProfile() {
+  return request('/profile', { cache: 'no-store' })
+}
+
+export function saveProfile(profile) {
+  return request('/profile', {
+    method: 'PUT',
+    body: JSON.stringify(profile),
+  })
+}
+
+export function mergeProfile(payload) {
+  return request('/profile/merge', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function deleteProfile() {
+  return request('/profile', {
+    method: 'DELETE',
+  })
 }
 
 export function fetchAddresses() {

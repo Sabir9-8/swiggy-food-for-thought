@@ -44,6 +44,12 @@ class Settings:
         default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"]
     )
     max_live_queries: int = 6
+    supabase_url: str = ""
+    supabase_service_role_key: str = ""
+    profile_hash_secret: str = ""
+    ui_redirect_url: str = ""
+    cookie_secure: str = ""
+    cookie_samesite: str = ""
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -85,6 +91,12 @@ class Settings:
             gemini_api_key=gemini_key,
             gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
             cors_origins=cors_list,
+            supabase_url=os.getenv("SUPABASE_URL", "").strip().rstrip("/"),
+            supabase_service_role_key=os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip(),
+            profile_hash_secret=os.getenv("PROFILE_HASH_SECRET", "").strip(),
+            ui_redirect_url=os.getenv("UI_REDIRECT_URL", "").strip().rstrip("/"),
+            cookie_secure=os.getenv("COOKIE_SECURE", "").strip().lower(),
+            cookie_samesite=os.getenv("COOKIE_SAMESITE", "").strip().lower(),
         )
 
 

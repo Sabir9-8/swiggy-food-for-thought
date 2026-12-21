@@ -19,45 +19,44 @@ const QUICK_LAUNCH_CARDS = [
     id: 'recipes_pg',
     badge: 'RECOMMENDED',
     title: '7×3 Recipe Planner',
-    subtitle: 'PG-aware meals → Reverse-BOM → live Swiggy cart',
+    subtitle: 'Uses your saved Profile & PG meals → Reverse-BOM → live cart',
     gradient: 'from-swiggy-500 to-amber-500',
     icon: Calendar,
     action: 'recipes',
-    preset: { pgPreset: 'breakfast_and_dinner', plannerEngine: 'recipes' },
+    preset: { plannerEngine: 'recipes' },
   },
   {
     id: 'monthly_bulk',
     badge: 'SAVE MORE',
     title: 'Monthly 4-Wk Split',
-    subtitle: 'Bulk pantry once in Week 1, fresh refills Weeks 2–4',
+    subtitle: 'Bulk pantry once in Week 1, fresh refills Weeks 2–4 (uses Profile)',
     gradient: 'from-instamart-500 to-teal-600',
     icon: Package,
     action: 'cart',
-    preset: { plannerEngine: 'cart', pgPreset: 'none' },
+    preset: { plannerEngine: 'cart' },
   },
   {
-    id: 'dorm_kettle',
-    badge: 'HOSTEL HACK',
-    title: 'Kettle-Only Plan',
-    subtitle: 'Zero-gas meals in ≤10 mins using just a kettle & fridge',
+    id: 'budget_saver',
+    badge: 'TIGHT BUDGET',
+    title: '₹1,000/wk Student Saver',
+    subtitle: 'High protein-per-rupee cart calibrated to your saved Profile',
     gradient: 'from-indigo-500 to-violet-600',
     icon: Zap,
     action: 'recipes',
     preset: {
       plannerEngine: 'recipes',
-      appliances: ['kettle', 'fridge'],
-      maxCookMinutes: 10,
+      weeklyBudget: 1000,
     },
   },
   {
-    id: 'high_protein_veg',
+    id: 'protein_boost',
     badge: 'HIGH PROTEIN',
-    title: 'Pure Veg Gains',
-    subtitle: 'Paneer, curd, soya, dal & oats matched to 95–105% P',
+    title: '₹2,000/wk Macro Boost',
+    subtitle: 'Expanded weekly budget for 95–105% protein using your saved Profile',
     gradient: 'from-emerald-600 to-lime-600',
     icon: Flame,
     action: 'recipes',
-    preset: { plannerEngine: 'recipes', diet: 'veg', weeklyBudget: 1500 },
+    preset: { plannerEngine: 'recipes', weeklyBudget: 2000 },
   },
 ]
 
@@ -191,12 +190,12 @@ export default function DiscoverLayer({
 
             <SpotlightCard
               as="button"
-              onClick={onOpenConfigure}
+              onClick={onOpenProfile}
               glowColor="rgba(16,156,114,0.3)"
               className="rounded-3xl bg-white/10 p-5 text-left ring-1 ring-white/15 backdrop-blur-md transition hover:bg-white/15"
             >
               <div className="text-[11px] font-bold uppercase tracking-wider text-white/60">
-                PG Offset
+                PG Offset (Profile)
               </div>
               <div className="mt-1.5 font-display text-2xl font-extrabold text-instamart-100 sm:text-3xl">
                 -<AnimatedNumber value={pg.p} suffix="g" />
@@ -208,17 +207,17 @@ export default function DiscoverLayer({
 
             <SpotlightCard
               as="button"
-              onClick={onOpenConfigure}
+              onClick={onOpenProfile}
               glowColor="rgba(252,128,25,0.25)"
               className="rounded-3xl bg-white/10 p-5 text-left ring-1 ring-white/15 backdrop-blur-md transition hover:bg-white/15"
             >
               <div className="text-[11px] font-bold uppercase tracking-wider text-white/60">
-                Active Diet
+                Active Diet (Profile)
               </div>
               <div className="mt-1.5 font-display text-xl font-extrabold sm:text-2xl">
                 {dietLabel}
               </div>
-              <div className="mt-1 text-xs text-white/65">Strict regex & allergy guard</div>
+              <div className="mt-1 text-xs text-white/65">Tap to edit in Profile</div>
             </SpotlightCard>
 
             <SpotlightCard
@@ -345,8 +344,8 @@ export default function DiscoverLayer({
       {/* LAYERED HOW-IT-WORKS STRIP */}
       <section className="grid gap-4 rounded-3xl bg-white p-6 shadow-card ring-1 ring-line md:grid-cols-4">
         {[
-          { step: '01', title: 'Discover & Pick Mode', desc: 'Choose Recipes → BOM, Monthly Split, or Kettle-only.' },
-          { step: '02', title: 'Layer Your Setup', desc: '3-step slide-over: Budget & PG, Diet, and BMI/Kitchen.' },
+          { step: '01', title: 'Save Profile Once', desc: 'Diet, allergies, PG meals, BMI & kitchen always load from Profile.' },
+          { step: '02', title: 'Set Budget & Mode', desc: 'Pick weekly/monthly budget & 7×3 Recipes or 4-Wk Cart.' },
           { step: '03', title: 'Interactive 7×3 Studio', desc: 'Full-screen weekly menu with one-tap single-slot reroll.' },
           { step: '04', title: 'Preview & Fill Cart', desc: 'Slide-over Swiggy cart maps every recipe to live SKUs.' },
         ].map((item) => (
