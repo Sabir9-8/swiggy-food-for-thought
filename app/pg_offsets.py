@@ -280,7 +280,7 @@ PG_PRESETS: dict[PGMealPreset, PGPresetSpec] = {
     "breakfast_and_dinner": PGPresetSpec(
         preset="breakfast_and_dinner",
         label="PG Breakfast + Dinner",
-        description="Two PG meals included (~40g protein, 1,150 kcal, 13g fiber/day)",
+        description="PG assumption: about 40 g protein and 1,150 kcal a day (13g fiber).",
         daily_protein_g=40.0,
         daily_calories_kcal=1150.0,
         daily_fiber_g=13.0,

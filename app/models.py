@@ -50,7 +50,7 @@ class StudentIntake(BaseModel):
     goal: GoalType = "maintenance"
     max_cook_minutes_per_day: int = Field(default=20, ge=0, le=180)
     appliances: list[str] = Field(default_factory=lambda: list(DEFAULT_APPLIANCES))
-    allow_food_topup: bool = True
+    allow_food_topup: bool = False
     planner_mode: PlannerMode = "monthly_first_4week_split"
 
     # Explicit overrides (optional)
@@ -86,6 +86,8 @@ class StudentIntake(BaseModel):
         # Normalize lowercase allergies and appliances
         self.allergies = sorted({a.strip().lower() for a in self.allergies if a.strip()})
         self.appliances = [a.strip().lower() for a in self.appliances if a.strip()]
+        if self.goal == "fat_loss" and (self.height_cm is None or self.weight_kg is None):
+            raise ValueError("Height and weight are required for fat_loss goal so BMI safety guardrails can run.")
         return self
 
     @property
@@ -602,7 +604,7 @@ class UserProfileData(BaseModel):
     goal: GoalType = "maintenance"
     max_cook_minutes_per_day: int = Field(default=20, ge=0, le=180)
     appliances: list[str] = Field(default_factory=lambda: list(DEFAULT_APPLIANCES))
-    allow_food_topup: bool = True
+    allow_food_topup: bool = False
     planner_mode: PlannerMode = "monthly_first_4week_split"
     target_daily_protein_g: Optional[float] = Field(default=None, gt=0)
     target_daily_calories_kcal: Optional[float] = Field(default=None, gt=0)

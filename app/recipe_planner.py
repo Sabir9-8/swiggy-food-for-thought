@@ -539,6 +539,20 @@ def _match_sku_for_bom(
         if bom.storage_kind != "food_topup" and sku.source == "food":
             return False
         low = f"{sku.name} {sku.brand}".lower()
+        t_low = bom.canonical_name.lower()
+        # Hard anti-confusion guards: never swap soy/plant milk for dairy milk or peanut butter for butter!
+        is_plant_milk_sku = bool(re.search(r"\b(?:soy|soya|almond|oat|sofit|coconut)\s*(?:milk|drink|beverage)\b", low))
+        is_plant_milk_target = bool(re.search(r"\b(?:soy|soya|almond|oat|sofit|coconut)\s*(?:milk|drink|beverage)\b", t_low))
+        if "milk" in t_low and not is_plant_milk_target and is_plant_milk_sku:
+            return False
+        if is_plant_milk_target and not is_plant_milk_sku:
+            return False
+        is_nut_butter_sku = bool(re.search(r"\b(?:peanut|almond|cashew|hazelnut|walnut|seed)\s+butter\b", low))
+        is_nut_butter_target = bool(re.search(r"\b(?:peanut|almond|cashew|hazelnut|walnut|seed)\s+butter\b", t_low))
+        if "butter" in t_low and not is_nut_butter_target and is_nut_butter_sku:
+            return False
+        if is_nut_butter_target and not is_nut_butter_sku:
+            return False
         tags = {t.lower() for t in sku.diet_tags}
         if intake.diet == "veg":
             if EGG_REGEX.search(low) or MEAT_REGEX.search(low) or FISH_REGEX.search(low):
@@ -2039,31 +2053,60 @@ def build_recipe_plan(
                 else 1.0
             )
             target_scale = max(desired_cal_scale, desired_prot_scale)
-            scale = max(1.0, min(1.75, target_scale, max_prot_scale, max_budget_scale))
-            if scale > 1.03:
+            # Enforce shared 250g/wk soya chunks cap during portion scaling
+            cur_soya_g = sum(
+                ing.qty_grams
+                for idx in non_pg_cookable_indices
+                for ing in matrix[idx].ingredients
+                if not ing.is_essential and "soya" in ing.canonical_name.lower()
+            )
+            max_soya_scale = (250.0 / cur_soya_g) if cur_soya_g > 0 else 1.75
+            scale_base = max(1.0, min(1.75, target_scale, max_prot_scale, max_budget_scale))
+            scale_soya = max(1.0, min(scale_base, max_soya_scale))
+            if scale_base > 1.03:
                 for idx in non_pg_cookable_indices:
                     e = matrix[idx]
+                    has_soya = any(
+                        not ing.is_essential and "soya" in ing.canonical_name.lower()
+                        for ing in e.ingredients
+                    )
+                    item_scale = scale_soya if has_soya else scale_base
+                    if item_scale <= 1.03:
+                        continue
                     scaled_ings = [
                         ing
                         if ing.is_essential
                         else ing.model_copy(
                             update={
-                                "qty_grams": round(ing.qty_grams * scale, 1),
-                                "unit_count": round(ing.unit_count * scale, 1) if ing.unit_count > 0 else 0.0,
+                                "qty_grams": round(ing.qty_grams * item_scale, 1),
+                                "unit_count": round(ing.unit_count * item_scale, 1) if ing.unit_count > 0 else 0.0,
                             }
                         )
                         for ing in e.ingredients
                     ]
                     matrix[idx] = e.model_copy(
                         update={
-                            "calories_kcal": round(e.calories_kcal * scale, 1),
-                            "protein_g": round(e.protein_g * scale, 1),
-                            "fiber_g": round(e.fiber_g * scale, 1),
-                            "carbs_g": round(e.carbs_g * scale, 1),
-                            "fat_g": round(e.fat_g * scale, 1),
-                            "est_cost_inr": round(e.est_cost_inr * scale, 2),
+                            "calories_kcal": round(e.calories_kcal * item_scale, 1),
+                            "protein_g": round(e.protein_g * item_scale, 1),
+                            "fiber_g": round(e.fiber_g * item_scale, 1),
+                            "carbs_g": round(e.carbs_g * item_scale, 1),
+                            "fat_g": round(e.fat_g * item_scale, 1),
+                            "est_cost_inr": round(e.est_cost_inr * item_scale, 2),
                             "ingredients": scaled_ings,
                         }
+                    )
+            # Show actual soya grams per meal in title (never hardcoded)
+            for idx, e in enumerate(matrix):
+                if e.is_pg_covered:
+                    continue
+                soya_meal_g = sum(
+                    ing.qty_grams
+                    for ing in e.ingredients
+                    if not ing.is_essential and "soya" in ing.canonical_name.lower()
+                )
+                if soya_meal_g > 0 and "soya)" not in e.title.lower():
+                    matrix[idx] = e.model_copy(
+                        update={"title": f"{e.title} ({int(round(soya_meal_g))}g soya)"}
                     )
 
     # Step B: Rebalance weekly budget ±10% via recipe swaps ONLY if still over/under budget
@@ -2292,11 +2335,38 @@ def resolve_recipe_plan_skus(
         updated_matrix, plan.pg_baseline_macros, plan.intake, bom_items, weekly_cart, monthly_cart
     )
     prior_warnings = (
-        [w for w in plan.warnings if "Swiggy MCP returned 0 live SKUs" not in w]
+        [
+            w
+            for w in plan.warnings
+            if "Swiggy MCP returned 0 live SKUs" not in w
+            and "Protected cooking essential" not in w
+        ]
         if catalog
         else list(plan.warnings)
     )
-    merged_warnings = list(dict.fromkeys([*prior_warnings, *rec_warnings]))
+    filtered_rec_warnings = [
+        w for w in rec_warnings if "Protected cooking essential" not in w
+    ]
+    # Demo & safety guardrails: warn if protein/calories < 90% of target or cart > hard budget
+    extra_warnings: list[str] = []
+    if any(b.is_essential for b in bom_items):
+        extra_warnings.append("You need at home: salt, oil, turmeric/masala")
+    if plan.pg_baseline_macros.preset == "breakfast_and_dinner":
+        extra_warnings.append(
+            "PG nutrition is an assumption (about 40 g protein and 1,150 kcal a day)."
+        )
+    prot_pct = float(totals.get("protein_pct") or 0.0)
+    cal_pct = float(totals.get("calories_pct") or 0.0)
+    if prot_pct < 90.0:
+        extra_warnings.append(f"Protein is {prot_pct:.1f}% of target (below 90% floor).")
+    if cal_pct < 90.0:
+        extra_warnings.append(f"Calories are {cal_pct:.1f}% of target (below 90% floor).")
+    wk_cart_total = round(sum(i.total_price_inr for i in weekly_cart), 2)
+    if plan.weekly_budget_inr > 0 and wk_cart_total > plan.weekly_budget_inr + 0.01:
+        extra_warnings.append(
+            f"Real cart total ₹{wk_cart_total:.0f} exceeds ₹{plan.weekly_budget_inr:.0f} hard budget cap."
+        )
+    merged_warnings = list(dict.fromkeys([*prior_warnings, *filtered_rec_warnings, *extra_warnings]))
     return plan.model_copy(
         update={
             "meal_matrix": updated_matrix,

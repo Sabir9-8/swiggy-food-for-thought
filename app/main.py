@@ -308,29 +308,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @application.post("/auth/phone", response_model=PhoneLoginResponse)
     async def phone_login(request: Request, body: PhoneLoginRequest):
-        """Attach an HttpOnly session cookie keyed by HMAC-SHA256 phone hash."""
-        try:
-            account_key = derive_phone_account_key(
-                body.phone, secret=cfg.profile_hash_secret or None
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from None
-
-        store = _get_profile_store()
-        try:
-            existing = await store.get_profile(account_key)
-        except ProfileStoreError as exc:
-            return _profile_store_error_response(exc)
-
-        payload = PhoneLoginResponse(
-            authenticated=True,
-            auth_method="phone",
-            account_key=account_key,
-            has_saved_profile=existing is not None,
+        """Disabled until OTP verification is added."""
+        raise HTTPException(
+            status_code=403,
+            detail="Phone login is disabled pending OTP verification. Sign in with Swiggy OAuth instead.",
         )
-        resp = JSONResponse(status_code=200, content=payload.model_dump())
-        _attach_session_cookie(resp, account_key, cfg, request=request)
-        return resp
 
     @application.get("/profile", response_model=ProfileResponse)
     async def get_user_profile(request: Request):

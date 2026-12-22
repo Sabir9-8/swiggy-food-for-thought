@@ -319,28 +319,7 @@ export default function CartDrawer({
                             ) : (
                               <MiniStockBadge status={m.stock_status || 'unmatched'} />
                             )}
-                            {m.carryover_from_week && (
-                              <RecoveryBadge status="carried_over" title={`Carried over from Week ${m.carryover_from_week}`} />
-                            )}
-                            <FoodEstimatePill
-                              nutritionSource={sku?.nutrition_source}
-                              variancePct={sku?.estimate_variance_pct}
-                              confidence={sku?.portion_confidence}
-                            />
                             <SwapDiffPopover item={m} note={m.swap_suggestion || ''} />
-                            <button
-                              type="button"
-                              onClick={() => togglePin(m.bom_id)}
-                              aria-pressed={pinnedIds.has(m.bom_id)}
-                              title={pinnedIds.has(m.bom_id) ? 'Pinned (locked from Safe Plan batch)' : 'Pin item'}
-                              className={`inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[9px] font-bold ring-1 transition ${
-                                pinnedIds.has(m.bom_id)
-                                  ? 'bg-indigo-50 text-indigo-700 ring-indigo-200'
-                                  : 'bg-canvas text-muted ring-line hover:text-ink'
-                              }`}
-                            >
-                              <Pin className="h-2.5 w-2.5" />
-                            </button>
                             {sku && (!m.is_essential || essQty > 0) && <SyncBadge result={syncMap[sku.item_id]} />}
                           </div>
                           <div className="truncate font-display text-xs font-extrabold text-ink">
@@ -477,22 +456,9 @@ export default function CartDrawer({
                   </span>
                 </div>
               )}
-              {isRecipes && pendingNonAnchorSwaps.length > 0 && (
-                <button
-                  type="button"
-                  onClick={handleAcceptSafePlan}
-                  className={`mb-2 flex h-9 w-full items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-bold ring-1 transition ${
-                    safePlanAccepted
-                      ? 'bg-emerald-50 text-emerald-700 ring-emerald-200'
-                      : 'bg-amber-50 text-amber-900 ring-amber-200 hover:bg-amber-100'
-                  }`}
-                >
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  {safePlanAccepted
-                    ? `Safe Plan Accepted (${acceptedCount} non-anchor swap${acceptedCount === 1 ? '' : 's'})`
-                    : `Accept Safe Plan (${pendingNonAnchorSwaps.length} non-anchor swap${pendingNonAnchorSwaps.length === 1 ? '' : 's'})`}
-                </button>
-              )}
+              <p className="mb-2 text-center text-[10px] font-bold text-amber-900">
+                Check labels for allergens.
+              </p>
               <button
                 type="button"
                 onClick={onFillCart}

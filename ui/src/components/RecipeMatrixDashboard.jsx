@@ -122,17 +122,9 @@ function SlotCard({ entry, loadingSlotKey, onRerollSlot }) {
         </div>
         {(entry.recovery_status === 'food_fallback' ||
           entry.recovery_status === 'rerolled' ||
-          entry.recovery_status === 'substituted' ||
-          entry.carryover_from_week) && (
+          entry.recovery_status === 'substituted') && (
           <div className="mt-1.5 flex flex-wrap items-center gap-1">
-            {(entry.recovery_status === 'food_fallback' ||
-              entry.recovery_status === 'rerolled' ||
-              entry.recovery_status === 'substituted') && (
-              <RecoveryBadge status={entry.recovery_status} title={entry.recovery_note || ''} />
-            )}
-            {entry.carryover_from_week && (
-              <RecoveryBadge status="carried_over" title={`Carried over from Week ${entry.carryover_from_week}`} />
-            )}
+            <RecoveryBadge status={entry.recovery_status} title={entry.recovery_note || ''} />
           </div>
         )}
         <div className="mt-1.5 flex flex-wrap gap-1 text-[10px] font-semibold tabular-nums">
@@ -276,14 +268,9 @@ export default function RecipeMatrixDashboard({
                 <span className="inline-flex items-center gap-1 rounded-full bg-swiggy-50 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-swiggy-700">
                   Recipe-First → BOM
                 </span>
-                {plan.pool_metadata?.pool_hit_count > 0 && (
-                  <span
-                    title="Reused from your 63-recipe rolling pool"
-                    className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[10px] font-bold text-emerald-700 ring-1 ring-emerald-200"
-                  >
-                    Pool: {plan.pool_metadata.pool_hit_count} reused
-                  </span>
-                )}
+                <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-[10px] font-bold text-amber-900 ring-1 ring-amber-200">
+                  Check labels for allergens
+                </span>
                 {coveredCount > 0 && (
                   <span className="rounded-full bg-instamart-50 px-2.5 py-0.5 text-[10px] font-bold text-instamart-700">
                     {coveredCount}/21 PG slots · {plan.pg_baseline_macros?.included_in_rent ? '₹0 extra' : 'fee deducted'}
@@ -597,29 +584,7 @@ export default function RecipeMatrixDashboard({
                         ) : (
                           <StockBadge status={bom.stock_status || 'unmatched'} />
                         )}
-                        {bom.carryover_from_week && (
-                          <RecoveryBadge status="carried_over" title={`Carried over from Week ${bom.carryover_from_week}`} />
-                        )}
-                        <FoodEstimatePill
-                          nutritionSource={bom.matched_sku?.nutrition_source || bom.nutrition_source}
-                          variancePct={bom.matched_sku?.estimate_variance_pct ?? bom.estimate_variance_pct}
-                          confidence={bom.matched_sku?.portion_confidence ?? bom.portion_confidence}
-                        />
                         <SwapDiffPopover item={bom} note={bom.recovery_note || ''} />
-                        <button
-                          type="button"
-                          onClick={() => togglePinBom(bom.bom_id)}
-                          aria-pressed={pinnedBomIds.has(bom.bom_id)}
-                          title={pinnedBomIds.has(bom.bom_id) ? 'Pinned (locked from swaps)' : 'Pin ingredient'}
-                          className={`inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[9px] font-bold ring-1 transition ${
-                            pinnedBomIds.has(bom.bom_id)
-                              ? 'bg-indigo-50 text-indigo-700 ring-indigo-200'
-                              : 'bg-canvas text-muted ring-line hover:text-ink'
-                          }`}
-                        >
-                          <Pin className="h-2.5 w-2.5" />
-                          {pinnedBomIds.has(bom.bom_id) ? 'Pinned' : 'Pin'}
-                        </button>
                       </div>
                       <p className="mt-0.5 text-xs text-muted">
                         Need <strong>{Math.round(bom.required_grams)}g</strong>

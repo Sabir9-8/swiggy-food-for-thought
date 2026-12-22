@@ -239,17 +239,8 @@ export function RolePill({ role }) {
   )
 }
 
-export function FoodEstimatePill({ nutritionSource, variancePct, confidence }) {
-  if (nutritionSource !== 'food_estimate') return null
-  const pct = typeof variancePct === 'number' ? Math.round(variancePct * 100) : 22
-  return (
-    <span
-      title={`Restaurant estimate${confidence ? ` (${confidence} confidence)` : ''}: macros may vary ±${pct}%`}
-      className="inline-flex items-center gap-0.5 rounded-full bg-orange-50 px-1.5 py-0.5 text-[9px] font-bold text-orange-800 ring-1 ring-orange-200 tabular-nums"
-    >
-      <UtensilsCrossed className="h-2.5 w-2.5" /> Est. ±{pct}%
-    </span>
-  )
+export function FoodEstimatePill() {
+  return null
 }
 
 export function SwapDiffPopover({ item, note = '' }) {
@@ -332,85 +323,8 @@ export function SwapDiffPopover({ item, note = '' }) {
   )
 }
 
-export function TelemetryChip({ windowHours = 24 }) {
-  const [open, setOpen] = useState(false)
-  const [metrics, setMetrics] = useState(null)
-  const [loading, setLoading] = useState(false)
-  const [err, setErr] = useState('')
-
-  async function toggle() {
-    const next = !open
-    setOpen(next)
-    if (next && !metrics && !loading) {
-      setLoading(true)
-      setErr('')
-      try {
-        const data = await fetchPlannerMetrics(windowHours)
-        setMetrics(data)
-      } catch (e) {
-        setErr(e?.message || 'Unavailable')
-      } finally {
-        setLoading(false)
-      }
-    }
-  }
-
-  async function refresh() {
-    setLoading(true)
-    setErr('')
-    try {
-      const data = await fetchPlannerMetrics(windowHours)
-      setMetrics(data)
-    } catch (e) {
-      setErr(e?.message || 'Unavailable')
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  return (
-    <div className="flex flex-wrap items-center gap-2">
-      <button
-        type="button"
-        onClick={toggle}
-        className="inline-flex items-center gap-1 rounded-full bg-canvas px-2.5 py-1 text-[10px] font-bold text-muted ring-1 ring-line transition hover:bg-white hover:text-ink"
-      >
-        <Activity className="h-3 w-3 text-swiggy-600" />
-        {open ? 'Hide Telemetry' : 'Telemetry'}
-      </button>
-      {open && (
-        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-xl bg-canvas/90 px-3 py-1.5 text-[10px] text-ink ring-1 ring-line tabular-nums">
-          {loading ? (
-            <span className="text-muted">Loading…</span>
-          ) : err ? (
-            <span className="text-rose-700">{err}</span>
-          ) : metrics ? (
-            <>
-              <span>
-                429s: <strong className={metrics.mcp_429_count > 0 ? 'text-amber-800' : 'text-instamart-700'}>{metrics.mcp_429_count}</strong>
-              </span>
-              <span>
-                Cache: <strong>{Math.round((metrics.ai_cache_hit_ratio || 0) * 100)}%</strong>
-              </span>
-              <span>
-                MCP avg: <strong>{Math.round(metrics.mcp_avg_latency_ms || 0)}ms</strong>
-              </span>
-              <span>
-                Recoveries: <strong>{metrics.recovery_total}</strong>
-              </span>
-              <button
-                type="button"
-                onClick={refresh}
-                className="font-bold text-swiggy-600 hover:underline"
-              >
-                Refresh
-              </button>
-            </>
-          ) : null}
-        </div>
-      )}
-    </div>
-  )
+export function TelemetryChip() {
+  return null
 }
 
 export function RecoverySummaryRibbon({ summary, compact = false }) {

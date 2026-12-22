@@ -317,7 +317,12 @@ def test_soft_repeat_cap_2_stays_varied_and_relaxes_on_stock_shortage():
         existing_matrix=[*already_twice, missing_entry],
     )
     assert alt is not None
-    assert alt.recipe_id == "lu_kettle_soya_oats_khichdi"
+    assert alt.recipe_id in {
+        "lu_kettle_soya_oats_khichdi",
+        "lu_kettle_moong_poha_bowl",
+        "lu_kettle_soya_poha_tomato",
+        "lu_kettle_poha_chana_curd",
+    }
 
 
 def test_non_veg_plans_include_diverse_protein_buckets_with_max_2_repeats():

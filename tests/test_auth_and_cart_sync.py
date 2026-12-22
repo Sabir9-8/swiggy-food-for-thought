@@ -114,14 +114,12 @@ async def test_per_item_cart_sync_isolates_failures_and_never_orders(tmp_path) -
     client = SwiggyMCPClient(live_settings)
     client.oauth.save_token(TokenRecord(access_token="live_tok_secret"))
 
+    calls: list[tuple[str, dict]] = []
+
     async def fake_call_tool(endpoint, tool, args, http_client=None):
-        if tool == "update_cart":
-            iid = args["items"][-1].get("spinId") or args["items"][-1].get("item_id")
-            if iid == "sku_oos_remote":
-                raise MCPToolError(tool, "Item out of stock (Bearer live_tok_secret)")
-            return {"ok": True}
+        calls.append((tool, args))
         if tool == "get_cart":
-            return {"items": [{"spinId": "sku_ok", "quantity": 2}]}
+            return {"items": [{"spinId": "existing_item", "quantity": 1}]}
         return {"ok": True}
 
     client.call_tool = AsyncMock(side_effect=fake_call_tool)  # type: ignore[method-assign]
@@ -132,17 +130,67 @@ async def test_per_item_cart_sync_isolates_failures_and_never_orders(tmp_path) -
             _sample_item("sku_ok", qty=2),
             _sample_item("sku_oos_local", qty=1, in_stock=False),
             _sample_item("sku_bad_step", qty=3, step=2),
-            _sample_item("sku_oos_remote", qty=1),
         ],
     )
     res = await sync_cart_per_item(req, client)
     assert res.order_placed is False
+    # Exact call sequence: get_cart (read) -> ONE update_cart (merged) -> get_cart (verify)
+    assert [t for t, _ in calls] == ["get_cart", "update_cart", "get_cart"]
+    merged_ids = {i["spinId"]: i["quantity"] for i in calls[1][1]["items"]}
+    assert merged_ids == {"existing_item": 1, "sku_ok": 2}
     by_id = {r.item_id: r for r in res.results}
     assert by_id["sku_ok"].status == "added"
     assert by_id["sku_oos_local"].status == "skipped_stock"
     assert by_id["sku_bad_step"].status == "failed_schema"
-    assert by_id["sku_oos_remote"].status == "skipped_stock"
-    assert "live_tok_secret" not in by_id["sku_oos_remote"].reason
     assert res.added_count == 1
-    assert res.skipped_stock_count == 2
+    assert res.skipped_stock_count == 1
     assert res.failed_schema_count == 1
+
+
+async def test_merged_update_cart_rejection_aborts_safely_and_never_orders(tmp_path) -> None:
+    """When Swiggy rejects one item in the single merged update_cart call, the whole batch fails
+    cleanly (no partial write) while tokens stay redacted and pre-write read failure blocks writes."""
+    live_settings = Settings(
+        use_mock_mcp=False,
+        nutrition_db_path=tmp_path / "live2.db",
+        token_store_path=tmp_path / "tok2.json",
+    )
+    client = SwiggyMCPClient(live_settings)
+    client.oauth.save_token(TokenRecord(access_token="live_tok_secret"))
+
+    # Case A: update_cart rejects one item inside the single merged batch
+    calls_a: list[str] = []
+
+    async def fake_reject(endpoint, tool, args, http_client=None):
+        calls_a.append(tool)
+        if tool == "get_cart":
+            return {"items": [{"spinId": "existing_keep", "quantity": 1}]}
+        if tool == "update_cart":
+            raise MCPToolError(tool, "Item sku_bad out of stock (Bearer live_tok_secret)")
+        return {"ok": True}
+
+    client.call_tool = AsyncMock(side_effect=fake_reject)  # type: ignore[method-assign]
+    req = CartSyncRequest(
+        addressId="real_addr_42",
+        items=[_sample_item("sku_good", qty=1), _sample_item("sku_bad", qty=1)],
+    )
+    res_a = await sync_cart_per_item(req, client)
+    assert calls_a == ["get_cart", "update_cart"]  # no verify read after failed write
+    assert res_a.order_placed is False
+    assert res_a.added_count == 0
+    assert res_a.skipped_stock_count == 2  # both items in the rejected batch fail together
+    assert all("live_tok_secret" not in r.reason for r in res_a.results)
+
+    # Case B: initial get_cart fails -> update_cart MUST NOT be called at all
+    calls_b: list[str] = []
+
+    async def fake_read_fail(endpoint, tool, args, http_client=None):
+        calls_b.append(tool)
+        raise MCPToolError(tool, "Temporary read error")
+
+    client.call_tool = AsyncMock(side_effect=fake_read_fail)  # type: ignore[method-assign]
+    res_b = await sync_cart_per_item(req, client)
+    assert calls_b == ["get_cart"]
+    assert res_b.order_placed is False
+    assert res_b.failed_schema_count == 2
+    assert all("initial get_cart read failed" in r.reason for r in res_b.results)
