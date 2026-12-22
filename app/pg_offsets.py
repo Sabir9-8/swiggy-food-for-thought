@@ -138,12 +138,25 @@ async def parse_custom_pg_menu_with_gemini(
             "Parse this Indian college hostel/PG menu note into realistic DAILY totals.\n"
             f"Student diet: {intake.diet}\n"
             f"PG menu note: {desc}\n"
+            "CRITICAL RULES:\n"
+            "- Add a slot (breakfast/lunch/dinner) to `covered_slots` ONLY if the PG provides a "
+            "complete standalone meal for that slot (e.g., full thali/curry/protein + carbs) so the "
+            "student does NOT need a complementary meal for that slot.\n"
+            "- If the PG provides ONLY a partial item or single staple (e.g., 'only rice at lunch "
+            "and dinner', 'just roti', 'only plain dal', 'only milk in the morning', etc.), leave that "
+            "slot OUT of `covered_slots` (return `[]` if no slot is a complete meal!) so the planner "
+            "still creates a complementary protein/side meal for that slot.\n"
+            "- Put ALL food/staple ingredients the PG already gives (any item — rice, atta/roti, dal, "
+            "poha, oats, bread, curd, milk, eggs, paneer, sprouts, etc.) into `provided_staples` as "
+            "canonical lowercase singular names so the app does NOT buy duplicates.\n"
+            "- Estimate realistic partial macros (e.g. 1 bowl plain cooked rice ~ 3-4g protein, ~200 kcal; "
+            "NEVER pretend plain rice is a 24g protein meal!).\n"
             "Return JSON with:\n"
-            "- covered_slots: subset of [breakfast, lunch, dinner] fully covered by PG\n"
-            "- daily_protein_g: realistic total protein (0-120)\n"
-            "- daily_calories_kcal: realistic total calories (0-2400)\n"
-            "- daily_fiber_g: realistic total fiber (0-35)\n"
-            "- provided_staples: canonical staple names already provided by PG (e.g. rice, atta, moong_dal, poha, bread, curd, egg, paneer)\n"
+            "- covered_slots: subset of [breakfast, lunch, dinner] FULLY covered by PG (empty [] if partial only)\n"
+            "- daily_protein_g: realistic total daily protein from ONLY what the PG actually gives (0-120)\n"
+            "- daily_calories_kcal: realistic total daily calories from ONLY what the PG actually gives (0-2400)\n"
+            "- daily_fiber_g: realistic total daily fiber (0-35)\n"
+            "- provided_staples: canonical staple names already provided by PG\n"
             "- notes: short 1-line summary"
         )
         try:
@@ -187,7 +200,9 @@ async def parse_custom_pg_menu_with_gemini(
         for s in raw_slots:
             if s in ("breakfast", "lunch", "dinner") and s not in slots:
                 slots.append(s)  # type: ignore[arg-type]
-    if not slots:
+    else:
+        # Only fall back to heuristic slots if Gemini omitted/corrupted the field;
+        # an explicit [] means the PG gives partial staples only and still needs complementary meals!
         slots = list(base_pg.covered_slots)
 
     pg_p = _clamp_pg(parsed.get("daily_protein_g"), base_pg.daily_protein_g, 0.0, 120.0)
@@ -384,30 +399,37 @@ def estimate_daily_targets(intake: StudentIntake) -> tuple[float, float, BMIInfo
     return round(protein, 1), round(kcal, 1), bmi_info
 
 
+_PARTIAL_PG_RE = re.compile(
+    r"\b(?:only|just|plain|compl[ei]mentary|no\s+protein|not\s+(?:a\s+)?full|carbs?\s+only)\b",
+    re.IGNORECASE,
+)
+
+
 def _estimate_custom_pg_macros(description: str | None) -> tuple[float, float]:
     """Deterministic keyword estimator for free-text custom PG menus."""
     if not description or not description.strip():
         return 20.0, 600.0
     text = description.lower()
+    is_partial = bool(_PARTIAL_PG_RE.search(text))
     protein = 0.0
     kcal = 0.0
 
     meals = 0
     if re.search(r"\bbreakfast\b", text):
-        protein += 12.0
-        kcal += 420.0
+        protein += 4.0 if is_partial else 12.0
+        kcal += 180.0 if is_partial else 420.0
         meals += 1
     if re.search(r"\blunch\b", text):
-        protein += 22.0
-        kcal += 650.0
+        protein += 4.0 if is_partial else 22.0
+        kcal += 200.0 if is_partial else 650.0
         meals += 1
     if re.search(r"\bdinner\b", text):
-        protein += 25.0
-        kcal += 680.0
+        protein += 4.0 if is_partial else 25.0
+        kcal += 200.0 if is_partial else 680.0
         meals += 1
     if meals == 0:
-        protein = 18.0
-        kcal = 550.0
+        protein = 4.0 if is_partial else 18.0
+        kcal = 200.0 if is_partial else 550.0
 
     # Extra protein mentions in PG description
     if re.search(r"\b(?:eggs?|omelette|anda)\b", text):
@@ -442,6 +464,8 @@ def _resolve_covered_slots(intake: StudentIntake) -> list[MealSlot]:
         return seen
     if intake.pg_preset == "custom" and intake.pg_custom_description:
         low = intake.pg_custom_description.lower()
+        if _PARTIAL_PG_RE.search(low):
+            return []
         slots: list[MealSlot] = []
         if re.search(r"\bbreakfast\b", low):
             slots.append("breakfast")

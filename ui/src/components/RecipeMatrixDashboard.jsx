@@ -1,10 +1,12 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowRight,
+  Bell,
   CheckCircle2,
   Clock,
   Flame,
+  Info,
   Leaf,
   Lock,
   Minus,
@@ -16,6 +18,7 @@ import {
   ShoppingCart,
   Star,
   UtensilsCrossed,
+  X,
   XCircle,
 } from 'lucide-react'
 import {
@@ -40,6 +43,28 @@ const REBALANCE_LABELS = {
   below_band: 'Under budget',
   above_band: 'Over budget',
   pg_only: 'PG covered',
+}
+
+function classifyAlert(message) {
+  const low = String(message || '').toLowerCase()
+  if (
+    low.includes('exceeds') ||
+    low.includes('hard budget cap') ||
+    low.includes('0 live skus') ||
+    low.includes('rate limit')
+  ) {
+    return { severity: 'critical', label: 'Budget', icon: 'alert' }
+  }
+  if (low.includes('you need at home') || low.includes('already provided by pg')) {
+    return { severity: 'info', label: low.includes('pg') ? 'PG Covered' : 'Pantry', icon: 'info' }
+  }
+  if (low.includes('below 90%') || low.includes('budget floor') || low.includes('protein')) {
+    return { severity: 'warning', label: 'Nutrition', icon: 'alert' }
+  }
+  if (low.includes('assumption') || low.includes('estimate')) {
+    return { severity: 'info', label: 'Note', icon: 'info' }
+  }
+  return { severity: 'warning', label: 'Heads up', icon: 'alert' }
 }
 
 function StockBadge({ status }) {
@@ -184,8 +209,40 @@ export default function RecipeMatrixDashboard({
   const [localSubTab, setLocalSubTab] = useState('matrix')
   const [selectedDay, setSelectedDay] = useState('all')
   const [pinnedBomIds, setPinnedBomIds] = useState(() => new Set())
+  const [alertsOpen, setAlertsOpen] = useState(false)
+  const [seenAlertsKey, setSeenAlertsKey] = useState('')
+  const alertsRef = useRef(null)
   const subTab = controlledSubTab || localSubTab
   const setSubTab = setControlledSubTab || setLocalSubTab
+
+  const warningItems = useMemo(() => {
+    const raw = plan?.warnings || []
+    return raw.map((text, idx) => ({ id: `${idx}-${text.slice(0, 24)}`, text, ...classifyAlert(text) }))
+  }, [plan?.warnings])
+  const alertsKey = useMemo(() => (plan?.warnings || []).join('||'), [plan?.warnings])
+  const hasUnreadAlerts = warningItems.length > 0 && seenAlertsKey !== alertsKey
+  const criticalAlertCount = useMemo(
+    () => warningItems.filter((a) => a.severity === 'critical').length,
+    [warningItems],
+  )
+
+  useEffect(() => {
+    if (!alertsOpen) return undefined
+    function handlePointerDown(e) {
+      if (alertsRef.current && !alertsRef.current.contains(e.target)) {
+        setAlertsOpen(false)
+      }
+    }
+    function handleKeyDown(e) {
+      if (e.key === 'Escape') setAlertsOpen(false)
+    }
+    document.addEventListener('mousedown', handlePointerDown)
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown)
+      document.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [alertsOpen])
 
   function togglePinBom(bomId) {
     setPinnedBomIds((prev) => {
@@ -243,20 +300,8 @@ export default function RecipeMatrixDashboard({
 
   return (
     <div className="space-y-4 animate-fade-up">
-      {/* Warnings */}
-      {plan.warnings?.length > 0 && (
-        <div className="space-y-1.5 rounded-2xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900">
-          {plan.warnings.map((w, idx) => (
-            <div key={idx} className="flex items-start gap-2">
-              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
-              <span>{w}</span>
-            </div>
-          ))}
-        </div>
-      )}
-
       {/* Hero Satiety Summary Card */}
-      <section className="overflow-hidden rounded-3xl bg-white p-4 shadow-card ring-1 ring-line/80 sm:p-5">
+      <section className="rounded-3xl bg-white p-4 shadow-card ring-1 ring-line/80 sm:p-5">
         <div className="flex flex-col gap-5 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex flex-col items-start gap-4 sm:flex-row sm:items-center">
             <div className="flex items-center gap-3 shrink-0">
@@ -275,6 +320,119 @@ export default function RecipeMatrixDashboard({
                   <span className="rounded-full bg-instamart-50 px-2.5 py-0.5 text-[10px] font-bold text-instamart-700">
                     {coveredCount}/21 PG slots · {plan.pg_baseline_macros?.included_in_rent ? '₹0 extra' : 'fee deducted'}
                   </span>
+                )}
+                {warningItems.length > 0 && (
+                  <div className="relative" ref={alertsRef}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAlertsOpen((prev) => !prev)
+                        setSeenAlertsKey(alertsKey)
+                      }}
+                      aria-expanded={alertsOpen}
+                      aria-haspopup="dialog"
+                      aria-label={`View ${warningItems.length} plan alerts`}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10px] font-extrabold ring-1 transition ${
+                        criticalAlertCount > 0
+                          ? 'bg-rose-50 text-rose-700 ring-rose-200 hover:bg-rose-100'
+                          : 'bg-amber-50 text-amber-900 ring-amber-200 hover:bg-amber-100'
+                      }`}
+                    >
+                      <span className="relative inline-flex">
+                        <Bell className="h-3 w-3" />
+                        {hasUnreadAlerts && (
+                          <span
+                            className={`absolute -right-0.5 -top-0.5 h-1.5 w-1.5 rounded-full ${
+                              criticalAlertCount > 0 ? 'bg-rose-600' : 'bg-amber-600'
+                            }`}
+                          />
+                        )}
+                      </span>
+                      <span>Alerts</span>
+                      <span
+                        className={`inline-flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 text-[9px] font-extrabold text-white ${
+                          criticalAlertCount > 0 ? 'bg-rose-600' : 'bg-amber-600'
+                        }`}
+                      >
+                        {warningItems.length}
+                      </span>
+                    </button>
+
+                    {alertsOpen && (
+                      <div
+                        role="dialog"
+                        aria-label="Plan alerts"
+                        className="absolute left-0 top-full z-40 mt-2 w-[min(90vw,24rem)] overflow-hidden rounded-2xl bg-white shadow-2xl ring-1 ring-line sm:left-0"
+                      >
+                        <div className="flex items-center justify-between border-b border-line bg-canvas/70 px-3.5 py-2.5">
+                          <div className="flex items-center gap-2">
+                            <Bell className="h-3.5 w-3.5 text-ink" />
+                            <span className="font-display text-xs font-extrabold text-ink">
+                              Plan Alerts
+                            </span>
+                            <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-bold text-muted ring-1 ring-line">
+                              {warningItems.length}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setAlertsOpen(false)}
+                            className="inline-flex h-6 w-6 items-center justify-center rounded-lg text-muted hover:bg-white hover:text-ink"
+                            aria-label="Close alerts"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+
+                        <ul className="max-h-72 divide-y divide-line overflow-y-auto">
+                          {warningItems.map((alert) => {
+                            const isCritical = alert.severity === 'critical'
+                            const isInfo = alert.severity === 'info'
+                            return (
+                              <li
+                                key={alert.id}
+                                className="flex items-start gap-2.5 px-3.5 py-3 text-xs text-ink"
+                              >
+                                <span
+                                  className={`mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-xl ${
+                                    isCritical
+                                      ? 'bg-rose-50 text-rose-600'
+                                      : isInfo
+                                        ? 'bg-sky-50 text-sky-600'
+                                        : 'bg-amber-50 text-amber-600'
+                                  }`}
+                                >
+                                  {isInfo ? (
+                                    <Info className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <AlertTriangle className="h-3.5 w-3.5" />
+                                  )}
+                                </span>
+                                <div className="min-w-0 flex-1">
+                                  <span
+                                    className={`inline-block rounded-full px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wide ${
+                                      isCritical
+                                        ? 'bg-rose-50 text-rose-700'
+                                        : isInfo
+                                          ? 'bg-sky-50 text-sky-700'
+                                          : 'bg-amber-50 text-amber-800'
+                                    }`}
+                                  >
+                                    {alert.label}
+                                  </span>
+                                  <p className="mt-1 leading-relaxed text-ink/90">{alert.text}</p>
+                                </div>
+                              </li>
+                            )
+                          })}
+                        </ul>
+
+                        <div className="border-t border-line bg-canvas/50 px-3.5 py-2 text-[10px] font-medium text-muted">
+                          Click outside or press Esc to dismiss.
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
               <h2 className="mt-1 font-display text-lg font-extrabold tracking-tight text-ink">
