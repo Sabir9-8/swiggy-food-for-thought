@@ -280,6 +280,12 @@ export default function App() {
         ...prev,
         use_mock_mcp: Boolean(statusData.use_mock_mcp),
         authenticated: Boolean(statusData.authenticated),
+        ...(statusData.gemini_enabled !== undefined
+          ? {
+              gemini_enabled: Boolean(statusData.gemini_enabled),
+              gemini_model: statusData.gemini_model || null,
+            }
+          : {}),
       }))
       const activeKey = statusData.account_key || null
       if (activeKey && hydratedAccountRef.current !== activeKey) {
@@ -296,21 +302,22 @@ export default function App() {
   useEffect(() => {
     let active = true
     async function boot() {
-      try {
-        const h = await fetchHealth()
-        if (!active) return
-        setHealth(h)
-
-        const params = new URLSearchParams(window.location.search)
-        if (params.get('auth') === 'success') {
-          showToast('Connected to Swiggy! Syncing profile & loading delivery addresses…')
-          window.history.replaceState({}, '', window.location.pathname)
-        }
-        await refreshAuthStatus()
-        await loadAddresses()
-      } catch {
-        // Standalone preview
+      const params = new URLSearchParams(window.location.search)
+      if (params.get('auth') === 'success') {
+        showToast('Connected to Swiggy! Syncing profile & loading delivery addresses…')
+        window.history.replaceState({}, '', window.location.pathname)
       }
+
+      // Run auth/status + health independently so extension blockers on /health cannot block boot
+      const [h] = await Promise.all([
+        fetchHealth().catch(() => null),
+        refreshAuthStatus(),
+      ])
+      if (!active) return
+      if (h) {
+        setHealth((prev) => ({ ...prev, ...h }))
+      }
+      await loadAddresses().catch(() => {})
     }
     boot()
     return () => {

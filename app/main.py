@@ -282,6 +282,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "profile_authenticated": bool(cookie_key),
             "auth_method": auth_method,
             "account_key": cookie_key,
+            "gemini_enabled": bool(cfg.gemini_api_key),
+            "gemini_model": cfg.gemini_model if cfg.gemini_api_key else None,
         }
         return JSONResponse(status_code=200, content=payload, headers={"Cache-Control": "no-store"})
 
@@ -780,7 +782,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def serve_root():
         index_file = ui_dist / "index.html"
         if index_file.exists():
-            return FileResponse(str(index_file))
+            return FileResponse(str(index_file), headers={"Cache-Control": "no-store"})
         return {"status": "ok", "message": "Swiggy Food for Thought 2.0 API. Build ui/ to serve frontend here."}
 
     return application
