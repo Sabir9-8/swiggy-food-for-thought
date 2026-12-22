@@ -585,6 +585,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 settings=cfg,
                 extra_recipes=ai_recipes,
                 ai_curated=ai_rec_used,
+                pg_override=pg_preview,
             )
             # Step 3: Fetch ONLY the exact Reverse-BOM ingredients live from Swiggy MCP
             im_queries, food_queries = extract_bom_queries(draft)

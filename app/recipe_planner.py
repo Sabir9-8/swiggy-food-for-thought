@@ -728,19 +728,27 @@ def _rebuild_carts_from_boms(
 
     pg_staple_set = {str(s).strip().lower().replace("_", " ") for s in (pg_provided_staples or ()) if str(s).strip()}
 
+    def _matches_pg_staple(canonical_name: str) -> bool:
+        low_c = (canonical_name or "").strip().lower()
+        for st in pg_staple_set:
+            if matches_same_alias_group(low_c, st):
+                return True
+            if len(st) >= 3 and re.search(rf"\b{re.escape(st)}\b", low_c):
+                return True
+        return False
+
     for bom in bom_items:
         sku = bom.matched_sku
         if sku is None or not sku.in_stock or bom.recovery_status == "dropped":
             continue
-        if pg_staple_set and not bom.is_essential:
-            if any(matches_same_alias_group(bom.canonical_name, st) for st in pg_staple_set):
-                bom.weekly_packs = 0
-                bom.monthly_packs = 0
-                bom.est_weekly_cost_inr = 0.0
-                bom.est_monthly_cost_inr = 0.0
-                bom.cash_outflow_inr = 0.0
-                bom.recovery_note = "Provided by PG menu — skipped duplicate buy"
-                continue
+        if pg_staple_set and not bom.is_essential and _matches_pg_staple(bom.canonical_name):
+            bom.weekly_packs = 0
+            bom.monthly_packs = 0
+            bom.est_weekly_cost_inr = 0.0
+            bom.est_monthly_cost_inr = 0.0
+            bom.cash_outflow_inr = 0.0
+            bom.recovery_note = "Provided by PG menu — skipped duplicate buy"
+            continue
         net_g, net_u, src_week = apply_carryover_to_bom(
             bom,
             carryover_map,
@@ -1029,6 +1037,7 @@ def _apply_partial_bom_recovery(
     intake: StudentIntake,
     resolver: NutritionResolver,
     excluded_by_slot: dict[str, list[str]] | None = None,
+    pg_provided_staples: list[str] | set[str] | None = None,
 ) -> tuple[
     list[MealSlotEntry],
     list[BOMItem],
@@ -1061,7 +1070,10 @@ def _apply_partial_bom_recovery(
                 "Swiggy MCP returned 0 live SKUs (likely temporary HTTP 429 rate limit). "
                 "Wait ~30 seconds and click Rebuild Plan to match real Instamart products."
             )
-        weekly_cart, monthly_cart = _rebuild_carts_from_boms(bom_items)
+        weekly_cart, monthly_cart = _rebuild_carts_from_boms(
+            bom_items,
+            pg_provided_staples=pg_provided_staples,
+        )
         return updated_matrix, bom_items, weekly_cart, monthly_cart, events, summarize_recovery(bom_items, events), recovery_warnings
 
     cooking_enabled = _has_cooking_capability(intake.appliances, intake.max_cook_minutes_per_day)
@@ -1336,7 +1348,10 @@ def _apply_partial_bom_recovery(
             )
         )
 
-    weekly_cart, monthly_cart = _rebuild_carts_from_boms(bom_items)
+    weekly_cart, monthly_cart = _rebuild_carts_from_boms(
+        bom_items,
+        pg_provided_staples=pg_provided_staples,
+    )
     # 2-pass marginal pack-cost optimization: when real whole-pack checkout exceeds +10% budget,
     # swap isolated specialty slots toward already-owned staple recipes to cut redundant retail packs!
     updated_matrix, bom_items, weekly_cart, monthly_cart, opt_events = _optimize_for_marginal_pack_cost(
@@ -1354,6 +1369,11 @@ def _apply_partial_bom_recovery(
     weekly_cart, monthly_cart, cap_warnings = _enforce_retail_budget_cap(
         bom_items, weekly_cart, monthly_cart, intake, events
     )
+    if pg_provided_staples:
+        weekly_cart, monthly_cart = _rebuild_carts_from_boms(
+            bom_items,
+            pg_provided_staples=pg_provided_staples,
+        )
     recovery_warnings.extend(cap_warnings)
     summary = summarize_recovery(bom_items, events)
     return updated_matrix, bom_items, weekly_cart, monthly_cart, events, summary, recovery_warnings
@@ -1904,9 +1924,12 @@ def build_recipe_plan(
     excluded_by_slot: dict[str, list[str]] | None = None,
     ai_curated: bool = False,
     extra_recipes: list[RecipeSpec] | None = None,
+    pg_override: PGBaselineMacros | None = None,
 ) -> RecipePlan:
     """Solve the full Recipe-First -> Reverse-BOM -> Cart plan."""
     pg, bmi_info = compute_pg_offsets(intake)
+    if pg_override is not None:
+        pg = pg_override
     resolver = NutritionResolver(settings)
     warnings: list[str] = []
     if bmi_info.warning:
@@ -2360,6 +2383,7 @@ def resolve_recipe_plan_skus(
             plan.intake,
             resolver,
             excluded_by_slot=plan.excluded_recipe_ids_by_slot,
+            pg_provided_staples=plan.pg_baseline_macros.provided_staples,
         )
     )
     totals = _recompute_totals(
@@ -2410,6 +2434,15 @@ def resolve_recipe_plan_skus(
     if plan.weekly_budget_inr > 0 and wk_cart_total > plan.weekly_budget_inr + 0.01:
         extra_warnings.append(
             f"Real cart total ₹{wk_cart_total:.0f} exceeds ₹{plan.weekly_budget_inr:.0f} hard budget cap."
+        )
+    pg_skipped = [
+        b.canonical_name
+        for b in bom_items
+        if "Provided by PG menu" in (b.recovery_note or "")
+    ]
+    if pg_skipped:
+        extra_warnings.append(
+            f"Already provided by PG (skipped in cart): {', '.join(pg_skipped)}."
         )
     merged_warnings = list(dict.fromkeys([*prior_warnings, *filtered_rec_warnings, *extra_warnings]))
     return plan.model_copy(
