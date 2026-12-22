@@ -7,14 +7,16 @@ Falls back cleanly to deterministic Python logic if `GEMINI_API_KEY` is unset or
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
-import sqlite3
 from pathlib import Path
 from typing import Any
 
 import httpx
+
+from app.sqlite_utils import connect_sqlite
 
 from app.auth import redact_secrets
 from app.config import Settings, get_settings
@@ -66,9 +68,63 @@ _CATEGORY_TO_GROUP = {
 }
 
 
+_CURATOR_BATCH_SIZE = 25
+_CURATOR_CONCURRENCY = 3
+
+_CURATOR_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "ARRAY",
+    "items": {
+        "type": "OBJECT",
+        "properties": {
+            "item_id": {"type": "STRING"},
+            "is_edible_food": {"type": "BOOLEAN"},
+            "is_junk_snack": {"type": "BOOLEAN"},
+            "true_category": {"type": "STRING"},
+            "diet_type": {"type": "STRING"},
+            "unit_count": {"type": "INTEGER"},
+            "storage_kind": {"type": "STRING"},
+            "active_cook_minutes": {"type": "INTEGER"},
+            "protein_g": {"type": "NUMBER"},
+            "calories_kcal": {"type": "NUMBER"},
+            "carbs_g": {"type": "NUMBER"},
+            "fat_g": {"type": "NUMBER"},
+        },
+        "required": [
+            "item_id",
+            "is_edible_food",
+            "is_junk_snack",
+            "true_category",
+            "diet_type",
+            "unit_count",
+            "storage_kind",
+            "active_cook_minutes",
+            "protein_g",
+            "calories_kcal",
+            "carbs_g",
+            "fat_g",
+        ],
+    },
+}
+
+_SCHEDULE_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "ARRAY",
+    "items": {
+        "type": "OBJECT",
+        "properties": {
+            "day": {"type": "STRING"},
+            "breakfast": {"type": "STRING"},
+            "lunch": {"type": "STRING"},
+            "snack": {"type": "STRING"},
+            "dinner": {"type": "STRING"},
+            "tip": {"type": "STRING"},
+        },
+        "required": ["day", "breakfast", "lunch", "snack", "dinner", "tip"],
+    },
+}
+
+
 def _ensure_cache_table(db_path: Path) -> None:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(str(db_path)) as conn:
+    with connect_sqlite(db_path) as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS ai_catalog_cache (
@@ -93,7 +149,7 @@ def _read_cache(db_path: Path, items: list[CatalogItem]) -> dict[str, dict[str, 
     if not key_list:
         return {}
     found_by_hash: dict[str, dict[str, Any]] = {}
-    with sqlite3.connect(str(db_path)) as conn:
+    with connect_sqlite(db_path) as conn:
         placeholders = ",".join("?" for _ in key_list)
         rows = conn.execute(
             f"SELECT cache_key, payload_json FROM ai_catalog_cache WHERE cache_key IN ({placeholders})",
@@ -115,7 +171,7 @@ def _write_cache(db_path: Path, items_by_id: dict[str, CatalogItem], records: di
     if not records:
         return
     _ensure_cache_table(db_path)
-    with sqlite3.connect(str(db_path)) as conn:
+    with connect_sqlite(db_path) as conn:
         for item_id, rec in records.items():
             item = items_by_id.get(item_id)
             if not item:
@@ -245,6 +301,23 @@ async def _call_gemini_json(
             await client.aclose()
 
 
+async def _call_with_optional_schema(
+    prompt: str,
+    cfg: Settings,
+    http_client: httpx.AsyncClient | None,
+    response_schema: dict[str, Any],
+) -> Any:
+    try:
+        return await _call_gemini_json(
+            prompt,
+            cfg,
+            http_client=http_client,
+            response_schema=response_schema,
+        )
+    except TypeError:
+        return await _call_gemini_json(prompt, cfg, http_client=http_client)
+
+
 async def curate_catalog_with_gemini(
     catalog: list[CatalogItem],
     settings: Settings | None = None,
@@ -282,9 +355,15 @@ async def curate_catalog_with_gemini(
                 curated_cached.append(updated)
         return (curated_cached or catalog), ai_used
 
-    # Batch up to 60 uncached SKUs per call (usually just 1 Gemini call per search!)
-    for start in range(0, len(uncached), 60):
-        batch = uncached[start : start + 60]
+    batches = [uncached[start : start + _CURATOR_BATCH_SIZE] for start in range(0, len(uncached), _CURATOR_BATCH_SIZE)]
+    owns_client = http_client is None
+    shared_client = http_client or httpx.AsyncClient(
+        timeout=25.0,
+        limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+    )
+    sem = asyncio.Semaphore(_CURATOR_CONCURRENCY)
+
+    async def _curate_batch(batch: list[CatalogItem]) -> list[dict[str, Any]]:
         compact = [
             {
                 "item_id": i.item_id,
@@ -310,16 +389,29 @@ async def curate_catalog_with_gemini(
             "- protein_g, calories_kcal, carbs_g, fat_g (realistic TOTAL macros for the entire pack/serving)\n\n"
             f"Items JSON:\n{json.dumps(compact)}"
         )
-        try:
-            parsed = await _call_gemini_json(prompt, cfg, http_client=http_client)
-            if isinstance(parsed, list):
-                for entry in parsed:
-                    if isinstance(entry, dict) and entry.get("item_id"):
-                        new_records[str(entry["item_id"])] = entry
-                ai_used = True
-        except Exception as exc:
-            logger.warning("Gemini curation fallback triggered: %s", redact_secrets(str(exc)))
-            break
+        async with sem:
+            parsed = await _call_with_optional_schema(
+                prompt,
+                cfg,
+                shared_client,
+                _CURATOR_RESPONSE_SCHEMA,
+            )
+        return [entry for entry in parsed if isinstance(entry, dict) and entry.get("item_id")] if isinstance(parsed, list) else []
+
+    try:
+        results = await asyncio.gather(*(_curate_batch(b) for b in batches), return_exceptions=True)
+    finally:
+        if owns_client:
+            await shared_client.aclose()
+
+    for res in results:
+        if isinstance(res, Exception):
+            logger.warning("Gemini curation fallback triggered: %s", redact_secrets(str(res)))
+            continue
+        if res:
+            for entry in res:
+                new_records[str(entry["item_id"])] = entry
+            ai_used = True
 
     if new_records:
         items_by_id = {i.item_id: i for i in uncached}
@@ -368,7 +460,12 @@ async def generate_meal_schedule_with_gemini(
         f"Basket:\n{json.dumps(basket_summary)}"
     )
     try:
-        parsed = await _call_gemini_json(prompt, cfg, http_client=http_client)
+        parsed = await _call_with_optional_schema(
+            prompt,
+            cfg,
+            http_client,
+            _SCHEDULE_RESPONSE_SCHEMA,
+        )
         if isinstance(parsed, list):
             return [row for row in parsed[:7] if isinstance(row, dict)]
     except Exception as exc:

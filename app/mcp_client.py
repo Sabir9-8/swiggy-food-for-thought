@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import sqlite3
 import time
 from typing import Any
 
@@ -15,6 +14,7 @@ from app.auth import SwiggyOAuthManager, redact_secrets
 from app.config import Settings, get_settings
 from app.models import CatalogItem, StudentIntake
 from app.nutrition import NutritionResolver
+from app.sqlite_utils import connect_sqlite
 from app.taxonomy import count_egg_units, extract_weight_grams, normalize_protein_bucket
 from app.telemetry import parse_retry_after_ms, record_mcp_response
 from data.seed_nutrition import MOCK_CATALOG
@@ -130,25 +130,53 @@ class SwiggyMCPClient:
         settings: Settings | None = None,
         oauth: SwiggyOAuthManager | None = None,
         nutrition: NutritionResolver | None = None,
+        http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.oauth = oauth or SwiggyOAuthManager(self.settings)
         self.nutrition = nutrition or NutritionResolver(self.settings)
+        self._shared_http_client: httpx.AsyncClient | None = http_client
+        self._owns_http_client: bool = http_client is None
         self._rpc_id = 0
         self._sessions: dict[str, str] = {}
         self._rate_limit_until: float = 0.0
+        self._rate_limit_until_by_url: dict[str, float] = {}
+        self._in_flight: dict[str, asyncio.Task[Any]] = {}
         self._ensure_mcp_cache()
 
-    def _in_rate_limit_cooldown(self) -> bool:
-        return time.monotonic() < self._rate_limit_until
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._shared_http_client is None or self._shared_http_client.is_closed:
+            self._shared_http_client = httpx.AsyncClient(
+                timeout=20.0,
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            )
+            self._owns_http_client = True
+        return self._shared_http_client
 
-    def _note_rate_limited(self, cooldown_seconds: float = 60.0) -> None:
-        self._rate_limit_until = max(self._rate_limit_until, time.monotonic() + cooldown_seconds)
+    async def aclose(self) -> None:
+        """Close the client-owned persistent HTTP pool cleanly."""
+        if self._owns_http_client and self._shared_http_client is not None and not self._shared_http_client.is_closed:
+            await self._shared_http_client.aclose()
+
+    def _in_rate_limit_cooldown(self, endpoint_url: str | None = None) -> bool:
+        now = time.monotonic()
+        if endpoint_url:
+            return now < max(self._rate_limit_until, self._rate_limit_until_by_url.get(endpoint_url, 0.0))
+        max_url_until = max(self._rate_limit_until_by_url.values(), default=0.0)
+        return now < max(self._rate_limit_until, max_url_until)
+
+    def _note_rate_limited(self, cooldown_seconds: float = 60.0, endpoint_url: str | None = None) -> None:
+        until = time.monotonic() + cooldown_seconds
+        if endpoint_url:
+            self._rate_limit_until_by_url[endpoint_url] = max(
+                self._rate_limit_until_by_url.get(endpoint_url, 0.0),
+                until,
+            )
+        else:
+            self._rate_limit_until = max(self._rate_limit_until, until)
 
     def _ensure_mcp_cache(self) -> None:
-        db = self.settings.nutrition_db_path
-        db.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(str(db)) as conn:
+        with connect_sqlite(self.settings.nutrition_db_path) as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS mcp_response_cache (
@@ -163,7 +191,7 @@ class SwiggyMCPClient:
 
     def _cache_get(self, key: str, *, allow_stale: bool = False) -> Any | None:
         now = time.time()
-        with sqlite3.connect(str(self.settings.nutrition_db_path)) as conn:
+        with connect_sqlite(self.settings.nutrition_db_path) as conn:
             row = conn.execute(
                 "SELECT payload_json, expires_at FROM mcp_response_cache WHERE cache_key = ?",
                 (key,),
@@ -188,7 +216,7 @@ class SwiggyMCPClient:
             logger.debug("Skipping mcp_response_cache write for error payload on %s", key)
             return
         now = time.time()
-        with sqlite3.connect(str(self.settings.nutrition_db_path)) as conn:
+        with connect_sqlite(self.settings.nutrition_db_path) as conn:
             conn.execute(
                 """
                 INSERT INTO mcp_response_cache (cache_key, payload_json, created_at, expires_at)
@@ -205,7 +233,7 @@ class SwiggyMCPClient:
     def clear_address_cache(self) -> int:
         """Invalidate cached Swiggy addresses and MCP session IDs when accounts change."""
         self._sessions.clear()
-        with sqlite3.connect(str(self.settings.nutrition_db_path)) as conn:
+        with connect_sqlite(self.settings.nutrition_db_path) as conn:
             cur = conn.execute(
                 "DELETE FROM mcp_response_cache WHERE cache_key = 'real_addresses_v1' OR cache_key LIKE 'real_addresses_v2::%'"
             )
@@ -258,68 +286,63 @@ class SwiggyMCPClient:
             "method": "tools/call",
             "params": {"name": tool_name, "arguments": arguments},
         }
-        owns_client = http_client is None
-        client = http_client or httpx.AsyncClient(timeout=20.0)
-        try:
-            for attempt in range(2):
-                headers = {
-                    **self._require_auth_header(),
-                    "Content-Type": "application/json",
-                    "Accept": "application/json, text/event-stream",
-                }
-                if endpoint_url in self._sessions:
-                    headers["Mcp-Session-Id"] = self._sessions[endpoint_url]
-                t0 = time.perf_counter()
-                resp = await client.post(endpoint_url, json=rpc_body, headers=headers)
-                latency_ms = (time.perf_counter() - t0) * 1000.0
-                retry_after_ms = parse_retry_after_ms(
-                    resp.headers.get("retry-after") or resp.headers.get("Retry-After")
-                )
-                record_mcp_response(
-                    self.settings.nutrition_db_path,
-                    endpoint_url=endpoint_url,
-                    tool_name=tool_name,
-                    status_code=resp.status_code,
-                    latency_ms=latency_ms,
-                    retry_after_ms=retry_after_ms,
-                    reason=(f"HTTP {resp.status_code}" if resp.status_code >= 400 else None),
-                    jsonl_path=self.settings.telemetry_jsonl_path,
-                )
-                session_id = resp.headers.get("mcp-session-id") or resp.headers.get("Mcp-Session-Id")
-                if session_id:
-                    self._sessions[endpoint_url] = session_id
-                if resp.status_code == 401 and attempt == 0:
+        client = http_client or self._get_http_client()
+        for attempt in range(2):
+            headers = {
+                **self._require_auth_header(),
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            }
+            if endpoint_url in self._sessions:
+                headers["Mcp-Session-Id"] = self._sessions[endpoint_url]
+            t0 = time.perf_counter()
+            resp = await client.post(endpoint_url, json=rpc_body, headers=headers)
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            retry_after_ms = parse_retry_after_ms(
+                resp.headers.get("retry-after") or resp.headers.get("Retry-After")
+            )
+            record_mcp_response(
+                self.settings.nutrition_db_path,
+                endpoint_url=endpoint_url,
+                tool_name=tool_name,
+                status_code=resp.status_code,
+                latency_ms=latency_ms,
+                retry_after_ms=retry_after_ms,
+                reason=(f"HTTP {resp.status_code}" if resp.status_code >= 400 else None),
+                jsonl_path=self.settings.telemetry_jsonl_path,
+            )
+            session_id = resp.headers.get("mcp-session-id") or resp.headers.get("Mcp-Session-Id")
+            if session_id:
+                self._sessions[endpoint_url] = session_id
+            if resp.status_code == 401 and attempt == 0:
+                await self.oauth.refresh_access_token(client)
+                continue
+            if resp.status_code == 401:
+                login = self.oauth.build_authorization_url()["authorization_url"]
+                raise MCPAuthRequiredError("Swiggy MCP session expired.", login_url=login)
+            if resp.status_code == 429 and attempt == 0:
+                await asyncio.sleep(1.5)
+                continue
+            if resp.status_code >= 400:
+                safe_text = redact_secrets(resp.text)
+                logger.warning("MCP HTTP error on %s (%s): %s", tool_name, resp.status_code, safe_text)
+                raise MCPToolError(tool_name, f"HTTP {resp.status_code}: {safe_text}", payload=safe_text)
+
+            data = self._parse_mcp_response(resp)
+            if "error" in data and data["error"]:
+                err = data["error"]
+                code = err.get("code")
+                if code == -32001 and attempt == 0:
                     await self.oauth.refresh_access_token(client)
                     continue
-                if resp.status_code == 401:
+                safe_err = redact_secrets(str(err))
+                logger.warning("MCP JSON-RPC error on %s: %s", tool_name, safe_err)
+                if code == -32001:
                     login = self.oauth.build_authorization_url()["authorization_url"]
-                    raise MCPAuthRequiredError("Swiggy MCP session expired.", login_url=login)
-                if resp.status_code == 429 and attempt == 0:
-                    await asyncio.sleep(1.5)
-                    continue
-                if resp.status_code >= 400:
-                    safe_text = redact_secrets(resp.text)
-                    logger.warning("MCP HTTP error on %s (%s): %s", tool_name, resp.status_code, safe_text)
-                    raise MCPToolError(tool_name, f"HTTP {resp.status_code}: {safe_text}", payload=safe_text)
-
-                data = self._parse_mcp_response(resp)
-                if "error" in data and data["error"]:
-                    err = data["error"]
-                    code = err.get("code")
-                    if code == -32001 and attempt == 0:
-                        await self.oauth.refresh_access_token(client)
-                        continue
-                    safe_err = redact_secrets(str(err))
-                    logger.warning("MCP JSON-RPC error on %s: %s", tool_name, safe_err)
-                    if code == -32001:
-                        login = self.oauth.build_authorization_url()["authorization_url"]
-                        raise MCPAuthRequiredError("Swiggy MCP authentication expired.", login_url=login)
-                    raise MCPToolError(tool_name, safe_err, payload=err)
-                return data.get("result")
-            raise MCPToolError(tool_name, "Exhausted authentication retry.")
-        finally:
-            if owns_client:
-                await client.aclose()
+                    raise MCPAuthRequiredError("Swiggy MCP authentication expired.", login_url=login)
+                raise MCPToolError(tool_name, safe_err, payload=err)
+            return data.get("result")
+        raise MCPToolError(tool_name, "Exhausted authentication retry.")
 
     @staticmethod
     def _unwrap_tool_result(result: Any) -> Any:
@@ -772,6 +795,110 @@ class SwiggyMCPClient:
             nutrition_source=str(raw.get("nutrition_source") or est.source),
         )
 
+    async def _fetch_cached_or_single_flight(
+        self,
+        ckey: str,
+        *,
+        endpoint_url: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        sem: asyncio.Semaphore,
+        lane_pacing_s: float,
+        lane_state: dict[str, int],
+    ) -> Any | None:
+        """Return fresh cached MCP payload or coalesce concurrent uncached requests via `_in_flight`."""
+        cached = self._cache_get(ckey)
+        if cached is not None:
+            return cached
+
+        existing = self._in_flight.get(ckey)
+        if existing is not None:
+            return await asyncio.shield(existing)
+
+        async def _leader() -> Any | None:
+            try:
+                if lane_state.get("consecutive_429", 0) >= 2 or self._in_rate_limit_cooldown(endpoint_url):
+                    return self._cache_get(ckey, allow_stale=True)
+
+                async with sem:
+                    cached_inner = self._cache_get(ckey)
+                    if cached_inner is not None:
+                        return cached_inner
+                    if lane_state.get("consecutive_429", 0) >= 2 or self._in_rate_limit_cooldown(endpoint_url):
+                        return self._cache_get(ckey, allow_stale=True)
+
+                    if lane_state.get("live_calls", 0) > 0 and lane_pacing_s > 0:
+                        await asyncio.sleep(lane_pacing_s)
+                    lane_state["live_calls"] = lane_state.get("live_calls", 0) + 1
+
+                    try:
+                        raw_res = await self.call_tool(endpoint_url, tool_name, arguments)
+                        lane_state["consecutive_429"] = 0
+                        parsed = self._unwrap_tool_result(raw_res)
+                        if isinstance(parsed, (dict, list)):
+                            self._cache_set(ckey, parsed, ttl_seconds=3600)
+                        return parsed
+                    except MCPAuthRequiredError:
+                        raise
+                    except MCPToolError as exc:
+                        if "429" in str(exc):
+                            lane_state["consecutive_429"] = lane_state.get("consecutive_429", 0) + 1
+                            self._note_rate_limited(60.0, endpoint_url=endpoint_url)
+                            stale = self._cache_get(ckey, allow_stale=True)
+                            if stale is not None:
+                                return stale
+                        logger.warning("%s lookup failed (%s): %s", tool_name, ckey, redact_secrets(str(exc)))
+                        return None
+            finally:
+                if self._in_flight.get(ckey) is asyncio.current_task():
+                    self._in_flight.pop(ckey, None)
+
+        task = asyncio.create_task(_leader())
+        self._in_flight[ckey] = task
+        return await asyncio.shield(task)
+
+    @staticmethod
+    def _merge_catalog_payloads(
+        normalize_im: Any,
+        normalize_food: Any,
+        im_results: list[Any],
+        food_results: list[Any],
+        *,
+        min_im_before_similar: int = 5,
+        im_limit: int | None = None,
+        food_limit: int | None = None,
+    ) -> list[CatalogItem]:
+        items_by_id: dict[str, CatalogItem] = {}
+        for res in im_results:
+            if res is None:
+                continue
+            raw_list = []
+            if isinstance(res, dict):
+                raw_list = list(res.get("products") or [])
+                if len(raw_list) < min_im_before_similar:
+                    raw_list.extend(res.get("similarProducts") or [])
+            elif isinstance(res, list):
+                raw_list = res
+            for raw in (raw_list[:im_limit] if im_limit is not None else raw_list):
+                if isinstance(raw, dict):
+                    for item in normalize_im(raw):
+                        items_by_id[item.item_id] = item
+
+        for fres in food_results:
+            if fres is None:
+                continue
+            raw_food = (
+                fres.get("items", [])
+                if isinstance(fres, dict)
+                else (fres if isinstance(fres, list) else [])
+            )
+            for raw in (raw_food[:food_limit] if food_limit is not None else raw_food):
+                if isinstance(raw, dict):
+                    item = normalize_food(raw)
+                    items_by_id[item.item_id] = item
+
+        return list(items_by_id.values())
+
     async def fetch_catalog(self, intake: StudentIntake) -> tuple[list[CatalogItem], list[str]]:
         """Fetch catalog items and return (items, queries_used)."""
         queries = _default_live_queries(intake, max_queries=self.settings.max_live_queries)
@@ -782,42 +909,22 @@ class SwiggyMCPClient:
         if not address_id:
             raise ValueError("A real Swiggy addressId is required when USE_MOCK_MCP=false.")
 
-        items_by_id: dict[str, CatalogItem] = {}
-        for q in queries:
-            ckey = f"im::{address_id}::{q.lower()}"
-            res = self._cache_get(ckey)
-            if res is None:
-                try:
-                    raw_res = await self.call_tool(
-                        self.settings.swiggy_im_mcp_url,
-                        "search_products",
-                        {"query": q, "addressId": address_id},
-                    )
-                    res = self._unwrap_tool_result(raw_res)
-                    if isinstance(res, (dict, list)):
-                        self._cache_set(ckey, res, ttl_seconds=3600)
-                    await asyncio.sleep(1.25)
-                except MCPAuthRequiredError:
-                    raise
-                except MCPToolError as exc:
-                    if "429" in str(exc):
-                        res = self._cache_get(ckey, allow_stale=True)
-                    if res is None:
-                        logger.warning("Instamart search '%s' failed: %s", q, redact_secrets(str(exc)))
-                        continue
+        im_sem = asyncio.Semaphore(2)
+        im_state: dict[str, int] = {"live_calls": 0, "consecutive_429": 0}
+        im_coros = [
+            self._fetch_cached_or_single_flight(
+                f"im::{address_id}::{q.lower()}",
+                endpoint_url=self.settings.swiggy_im_mcp_url,
+                tool_name="search_products",
+                arguments={"query": q, "addressId": address_id},
+                sem=im_sem,
+                lane_pacing_s=0.25,
+                lane_state=im_state,
+            )
+            for q in queries
+        ]
 
-            raw_list = []
-            if isinstance(res, dict):
-                raw_list = list(res.get("products") or [])
-                if len(raw_list) < 5:
-                    raw_list.extend(res.get("similarProducts") or [])
-            elif isinstance(res, list):
-                raw_list = res
-            for raw in raw_list:
-                if isinstance(raw, dict):
-                    for item in self._normalize_live_im_product(raw):
-                        items_by_id[item.item_id] = item
-
+        food_coros: list[Any] = []
         if intake.allow_food_topup:
             food_queries = (
                 ["jain dal khichdi"]
@@ -825,40 +932,35 @@ class SwiggyMCPClient:
                 else (["paneer bowl", "high protein veg"] if intake.diet in {"veg", "vegan"} else ["high protein bowl", "egg omelette"])
             )
             veg_filter = 1 if intake.diet in {"veg", "vegan", "jain"} else 0
-            for fq in food_queries:
-                ckey = f"food::{address_id}::{veg_filter}::{fq.lower()}"
-                fres = self._cache_get(ckey)
-                if fres is None:
-                    try:
-                        raw_fres = await self.call_tool(
-                            self.settings.swiggy_food_mcp_url,
-                            "search_menu",
-                            {"query": fq, "addressId": address_id, "vegFilter": veg_filter},
-                        )
-                        fres = self._unwrap_tool_result(raw_fres)
-                        if isinstance(fres, (dict, list)):
-                            self._cache_set(ckey, fres, ttl_seconds=3600)
-                        await asyncio.sleep(1.25)
-                    except MCPAuthRequiredError:
-                        raise
-                    except MCPToolError as exc:
-                        if "429" in str(exc):
-                            fres = self._cache_get(ckey, allow_stale=True)
-                        if fres is None:
-                            logger.warning("Swiggy Food search '%s' failed: %s", fq, redact_secrets(str(exc)))
-                            continue
-
-                raw_food = (
-                    fres.get("items", [])
-                    if isinstance(fres, dict)
-                    else (fres if isinstance(fres, list) else [])
+            food_sem = asyncio.Semaphore(2)
+            food_state: dict[str, int] = {"live_calls": 0, "consecutive_429": 0}
+            food_coros = [
+                self._fetch_cached_or_single_flight(
+                    f"food::{address_id}::{veg_filter}::{fq.lower()}",
+                    endpoint_url=self.settings.swiggy_food_mcp_url,
+                    tool_name="search_menu",
+                    arguments={"query": fq, "addressId": address_id, "vegFilter": veg_filter},
+                    sem=food_sem,
+                    lane_pacing_s=0.25,
+                    lane_state=food_state,
                 )
-                for raw in raw_food:
-                    if isinstance(raw, dict):
-                        item = self._normalize_live_food_item(raw)
-                        items_by_id[item.item_id] = item
+                for fq in food_queries
+            ]
 
-        return list(items_by_id.values()), queries
+        gathered = await asyncio.gather(*im_coros, *food_coros)
+        im_results = list(gathered[: len(im_coros)])
+        food_results = list(gathered[len(im_coros) :])
+
+        return (
+            self._merge_catalog_payloads(
+                self._normalize_live_im_product,
+                self._normalize_live_food_item,
+                im_results,
+                food_results,
+                min_im_before_similar=5,
+            ),
+            queries,
+        )
 
     def get_cached_catalog_for_address(self, address_id: str) -> list[CatalogItem]:
         """Return previously cached real Swiggy Instamart SKUs for `address_id` (0 live MCP calls).
@@ -870,7 +972,7 @@ class SwiggyMCPClient:
             return []
         items_by_id: dict[str, CatalogItem] = {}
         try:
-            with sqlite3.connect(str(self.settings.nutrition_db_path)) as conn:
+            with connect_sqlite(self.settings.nutrition_db_path) as conn:
                 rows = conn.execute(
                     "SELECT payload_json FROM mcp_response_cache WHERE cache_key LIKE ?",
                     (f"im::{address_id}::%",),
@@ -988,98 +1090,52 @@ class SwiggyMCPClient:
         if not address_id:
             raise ValueError("A real Swiggy addressId is required when USE_MOCK_MCP=false.")
 
-        items_by_id: dict[str, CatalogItem] = {}
-        made_live_call = False
-        consecutive_429 = 0
-        for q in dedup_im:
-            ckey = f"im::{address_id}::{q}"
-            res = self._cache_get(ckey)
-            if res is None:
-                if consecutive_429 >= 2 or self._in_rate_limit_cooldown():
-                    # Stop hammering Swiggy rate-limiter; fall back strictly to stale real cache if present
-                    res = self._cache_get(ckey, allow_stale=True)
-                    if res is None:
-                        continue
-                else:
-                    if made_live_call:
-                        await asyncio.sleep(1.25)
-                    try:
-                        raw_res = await self.call_tool(
-                            self.settings.swiggy_im_mcp_url,
-                            "search_products",
-                            {"query": q, "addressId": address_id},
-                        )
-                        made_live_call = True
-                        consecutive_429 = 0
-                        res = self._unwrap_tool_result(raw_res)
-                        if isinstance(res, (dict, list)):
-                            self._cache_set(ckey, res, ttl_seconds=3600)
-                    except MCPAuthRequiredError:
-                        raise
-                    except MCPToolError as exc:
-                        made_live_call = True
-                        if "429" in str(exc):
-                            consecutive_429 += 1
-                            self._note_rate_limited(60.0)
-                            res = self._cache_get(ckey, allow_stale=True)
-                        if res is None:
-                            logger.warning("BOM Instamart lookup '%s' failed: %s", q, redact_secrets(str(exc)))
-                            continue
+        im_sem = asyncio.Semaphore(2)
+        im_state: dict[str, int] = {"live_calls": 0, "consecutive_429": 0}
+        im_coros = [
+            self._fetch_cached_or_single_flight(
+                f"im::{address_id}::{q}",
+                endpoint_url=self.settings.swiggy_im_mcp_url,
+                tool_name="search_products",
+                arguments={"query": q, "addressId": address_id},
+                sem=im_sem,
+                lane_pacing_s=0.25,
+                lane_state=im_state,
+            )
+            for q in dedup_im
+        ]
 
-            raw_list = []
-            if isinstance(res, dict):
-                raw_list = list(res.get("products") or [])
-                if len(raw_list) < 3:
-                    raw_list.extend(res.get("similarProducts") or [])
-            elif isinstance(res, list):
-                raw_list = res
-            for raw in raw_list[:6]:
-                if isinstance(raw, dict):
-                    for item in self._normalize_live_im_product(raw):
-                        items_by_id[item.item_id] = item
-
+        food_coros: list[Any] = []
         if allow_food_topup and dedup_food:
             veg_filter = 1 if diet in {"veg", "vegan", "jain"} else 0
-            for fq in dedup_food:
-                ckey = f"food::{address_id}::{veg_filter}::{fq}"
-                fres = self._cache_get(ckey)
-                if fres is None:
-                    if self._in_rate_limit_cooldown():
-                        fres = self._cache_get(ckey, allow_stale=True)
-                        if fres is None:
-                            continue
-                    else:
-                        if made_live_call:
-                            await asyncio.sleep(1.25)
-                        try:
-                            raw_fres = await self.call_tool(
-                                self.settings.swiggy_food_mcp_url,
-                                "search_menu",
-                                {"query": fq, "addressId": address_id, "vegFilter": veg_filter},
-                            )
-                            made_live_call = True
-                            fres = self._unwrap_tool_result(raw_fres)
-                            if isinstance(fres, (dict, list)):
-                                self._cache_set(ckey, fres, ttl_seconds=3600)
-                        except MCPAuthRequiredError:
-                            raise
-                        except MCPToolError as exc:
-                            made_live_call = True
-                            if "429" in str(exc):
-                                self._note_rate_limited(60.0)
-                                fres = self._cache_get(ckey, allow_stale=True)
-                            if fres is None:
-                                logger.warning("BOM Food lookup '%s' failed: %s", fq, redact_secrets(str(exc)))
-                                continue
-
-                raw_food = (
-                    fres.get("items", [])
-                    if isinstance(fres, dict)
-                    else (fres if isinstance(fres, list) else [])
+            food_sem = asyncio.Semaphore(2)
+            food_state: dict[str, int] = {"live_calls": 0, "consecutive_429": 0}
+            food_coros = [
+                self._fetch_cached_or_single_flight(
+                    f"food::{address_id}::{veg_filter}::{fq}",
+                    endpoint_url=self.settings.swiggy_food_mcp_url,
+                    tool_name="search_menu",
+                    arguments={"query": fq, "addressId": address_id, "vegFilter": veg_filter},
+                    sem=food_sem,
+                    lane_pacing_s=0.25,
+                    lane_state=food_state,
                 )
-                for raw in raw_food[:5]:
-                    if isinstance(raw, dict):
-                        item = self._normalize_live_food_item(raw)
-                        items_by_id[item.item_id] = item
+                for fq in dedup_food
+            ]
 
-        return list(items_by_id.values()), queries_used
+        gathered = await asyncio.gather(*im_coros, *food_coros)
+        im_results = list(gathered[: len(im_coros)])
+        food_results = list(gathered[len(im_coros) :])
+
+        return (
+            self._merge_catalog_payloads(
+                self._normalize_live_im_product,
+                self._normalize_live_food_item,
+                im_results,
+                food_results,
+                min_im_before_similar=3,
+                im_limit=6,
+                food_limit=5,
+            ),
+            queries_used,
+        )

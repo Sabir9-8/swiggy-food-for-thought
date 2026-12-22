@@ -84,6 +84,13 @@ export function generatePlan(intake) {
   })
 }
 
+export function generatePlanSchedule(plan) {
+  return request('/plan/schedule', {
+    method: 'POST',
+    body: JSON.stringify(plan),
+  })
+}
+
 export function rerollPlanItem(plan, excludeItemId) {
   return request('/plan/reroll', {
     method: 'POST',

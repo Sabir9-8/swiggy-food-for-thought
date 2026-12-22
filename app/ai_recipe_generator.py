@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from app.sqlite_utils import connect_sqlite
 
 from app.auth import redact_secrets
 from app.gemini_curator import _call_gemini_json
@@ -172,8 +173,7 @@ def build_cohort_cache_key(
 
 
 def _ensure_recipe_cache_table(db_path: Path) -> None:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(str(db_path)) as conn:
+    with connect_sqlite(db_path) as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS ai_recipe_cache (
@@ -221,7 +221,7 @@ def _build_cache_key(
 def _read_recipe_cache(db_path: Path, key: str) -> list[dict[str, Any]] | None:
     try:
         _ensure_recipe_cache_table(db_path)
-        with sqlite3.connect(str(db_path)) as conn:
+        with connect_sqlite(db_path) as conn:
             row = conn.execute(
                 "SELECT payload_json FROM ai_recipe_cache WHERE cache_key = ?",
                 (key,),
@@ -237,7 +237,7 @@ def _read_recipe_cache(db_path: Path, key: str) -> list[dict[str, Any]] | None:
 def _write_recipe_cache(db_path: Path, key: str, raw_recipes: list[dict[str, Any]]) -> None:
     try:
         _ensure_recipe_cache_table(db_path)
-        with sqlite3.connect(str(db_path)) as conn:
+        with connect_sqlite(db_path) as conn:
             conn.execute(
                 """
                 INSERT INTO ai_recipe_cache (cache_key, payload_json, updated_at)

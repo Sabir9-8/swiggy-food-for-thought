@@ -52,6 +52,7 @@ class StudentIntake(BaseModel):
     appliances: list[str] = Field(default_factory=lambda: list(DEFAULT_APPLIANCES))
     allow_food_topup: bool = False
     planner_mode: PlannerMode = "monthly_first_4week_split"
+    include_ai_schedule: bool = False
 
     # Explicit overrides (optional)
     target_daily_protein_g: Optional[float] = Field(default=None, gt=0)
@@ -606,6 +607,7 @@ class UserProfileData(BaseModel):
     appliances: list[str] = Field(default_factory=lambda: list(DEFAULT_APPLIANCES))
     allow_food_topup: bool = False
     planner_mode: PlannerMode = "monthly_first_4week_split"
+    include_ai_schedule: bool = False
     target_daily_protein_g: Optional[float] = Field(default=None, gt=0)
     target_daily_calories_kcal: Optional[float] = Field(default=None, gt=0)
     target_daily_fiber_g: Optional[float] = Field(default=None, gt=0)

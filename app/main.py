@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import logging
 import time
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
+import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
@@ -159,10 +161,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     if supa_warning:
         logger.warning(supa_warning)
 
+    mcp_http_client = httpx.AsyncClient(
+        timeout=20.0,
+        limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+    )
+    gemini_http_client = httpx.AsyncClient(
+        timeout=25.0,
+        limits=httpx.Limits(max_connections=15, max_keepalive_connections=10),
+    )
     oauth = SwiggyOAuthManager(cfg)
     nutrition = NutritionResolver(cfg)
-    mcp_client = SwiggyMCPClient(cfg, oauth=oauth, nutrition=nutrition)
+    mcp_client = SwiggyMCPClient(cfg, oauth=oauth, nutrition=nutrition, http_client=mcp_http_client)
     fallback_profile_store = InMemoryProfileStore()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            await oauth.aclose()
+            await mcp_http_client.aclose()
+            await gemini_http_client.aclose()
 
     def _get_profile_store() -> ProfileStoreProtocol:
         return get_profile_store(cfg, fallback_store=fallback_profile_store)
@@ -175,12 +194,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         title="Swiggy Food for Thought 2.0",
         version="2.0.0",
         description="Dual-horizon student meal planner powered by Swiggy MCP & IFCT/INDB nutrition.",
+        lifespan=lifespan,
     )
 
     application.state.settings = cfg
     application.state.oauth = oauth
     application.state.nutrition = nutrition
     application.state.mcp_client = mcp_client
+    application.state.mcp_http_client = mcp_http_client
+    application.state.gemini_http_client = gemini_http_client
     application.state.fallback_profile_store = fallback_profile_store
 
     allowed_origins = [o.strip().rstrip("/") for o in cfg.cors_origins if o.strip() and o.strip() != "*"]
@@ -443,12 +465,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             catalog, queries_used = await mcp_client.fetch_catalog(intake)
             ai_used = False
             if not cfg.use_mock_mcp and cfg.gemini_api_key:
-                catalog, ai_used = await curate_catalog_with_gemini(catalog, settings=cfg)
+                catalog, ai_used = await curate_catalog_with_gemini(
+                    catalog,
+                    settings=cfg,
+                    http_client=gemini_http_client,
+                )
             plan = optimize_cart(catalog=catalog, intake=intake, queries_used=queries_used)
             plan.ai_curated = ai_used
             plan.ai_provider = f"gemini:{cfg.gemini_model}" if ai_used else None
-            if ai_used:
-                plan.meal_schedule = await generate_meal_schedule_with_gemini(plan, intake, settings=cfg)
+            if ai_used and intake.include_ai_schedule:
+                plan.meal_schedule = await generate_meal_schedule_with_gemini(
+                    plan,
+                    intake,
+                    settings=cfg,
+                    http_client=gemini_http_client,
+                )
             return plan
         except MCPAuthRequiredError as exc:
             return JSONResponse(
@@ -467,6 +498,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 else msg,
             ) from None
 
+    @application.post("/plan/schedule")
+    async def generate_plan_schedule(plan: CartPlan) -> dict[str, Any]:
+        """Lazily generate the 7-day student hostel meal schedule for an existing CartPlan."""
+        schedule = await generate_meal_schedule_with_gemini(
+            plan,
+            plan.intake,
+            settings=cfg,
+            http_client=gemini_http_client,
+        )
+        return {"plan_id": plan.plan_id, "meal_schedule": schedule}
+
     @application.post("/plan/reroll", response_model=CartPlan)
     async def reroll_item(payload: RerollRequest):
         if not cfg.use_mock_mcp and not (payload.plan.intake.address_id or payload.plan.intake.addressId):
@@ -478,7 +520,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             catalog, _ = await mcp_client.fetch_catalog(payload.plan.intake)
             ai_used = False
             if not cfg.use_mock_mcp and cfg.gemini_api_key:
-                catalog, ai_used = await curate_catalog_with_gemini(catalog, settings=cfg)
+                catalog, ai_used = await curate_catalog_with_gemini(
+                    catalog,
+                    settings=cfg,
+                    http_client=gemini_http_client,
+                )
             updated = reroll_plan(
                 existing_plan=payload.plan,
                 exclude_item_id=payload.exclude_item_id,
@@ -513,7 +559,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             # Step 1: Parse custom PG menu via Gemini (+ SQLite cache) & ground AI recipes
             pg_preview, _ = (
-                await parse_custom_pg_menu_with_gemini(intake, settings=cfg)
+                await parse_custom_pg_menu_with_gemini(
+                    intake,
+                    settings=cfg,
+                    http_client=gemini_http_client,
+                )
                 if intake.pg_preset == "custom" and intake.pg_custom_description and cfg.gemini_api_key
                 else compute_pg_offsets(intake)
             )
@@ -526,6 +576,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     pg_preview,
                     catalog=cached_real_skus or None,
                     settings=cfg,
+                    http_client=gemini_http_client,
                 )
             # Step 2: Solve the 7x3 Recipe Matrix (AI recipes + static fallback, strict validation)
             draft = build_recipe_plan(
@@ -550,6 +601,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 catalog, ai_sku_used = await curate_catalog_with_gemini(
                     catalog,
                     settings=cfg,
+                    http_client=gemini_http_client,
                     min_uncached_skus=cfg.gemini_curator_min_uncached,
                 )
             # Step 5: Resolve real SKUs & 3-tier macros onto the Reverse-BOM
@@ -619,7 +671,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
             ai_used = swapped.ai_curated
             if not cfg.use_mock_mcp and cfg.gemini_api_key and catalog:
-                catalog, ai_used = await curate_catalog_with_gemini(catalog, settings=cfg)
+                catalog, ai_used = await curate_catalog_with_gemini(
+                    catalog,
+                    settings=cfg,
+                    http_client=gemini_http_client,
+                )
             return resolve_recipe_plan_skus(
                 swapped,
                 catalog=catalog,

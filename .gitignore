@@ -4,6 +4,8 @@ __pycache__/
 .pytest_cache/
 .tokens/
 *.db
+*.db-wal
+*.db-shm
 .env
 node_modules/
 ui/dist/

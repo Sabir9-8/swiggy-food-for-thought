@@ -15,6 +15,7 @@ from typing import Any, Iterable
 
 from app.auth import redact_secrets
 from app.models import RecoveryEvent
+from app.sqlite_utils import connect_sqlite
 
 logger = logging.getLogger(__name__)
 
@@ -32,10 +33,7 @@ def hash_address_id(address_id: str, secret: str = "") -> str:
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
-    conn.execute("PRAGMA busy_timeout = 5000")
-    return conn
+    return connect_sqlite(db_path)
 
 
 def ensure_persistence_tables(db_path: Path) -> None:

@@ -18,6 +18,7 @@ import {
   fetchLoginUrl,
   fetchProfile,
   generatePlan,
+  generatePlanSchedule,
   generateRecipePlan,
   logoutSwiggy,
   mergeProfile,
@@ -513,6 +514,19 @@ export default function App() {
         setPlan(data)
         setActiveTab('monthly')
         showToast('Built your 28-day plan & 4-week split!')
+        if (data?.ai_curated && !(data?.meal_schedule?.length)) {
+          generatePlanSchedule(data)
+            .then((sched) => {
+              if (sched?.meal_schedule?.length) {
+                setPlan((prev) =>
+                  prev && prev.plan_id === data.plan_id
+                    ? { ...prev, meal_schedule: sched.meal_schedule }
+                    : prev,
+                )
+              }
+            })
+            .catch(() => {})
+        }
       }
     } catch (err) {
       if (err.status === 401 && err.loginUrl) {

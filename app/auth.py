@@ -91,6 +91,19 @@ class SwiggyOAuthManager:
         self.token_path: Path = self.settings.token_store_path
         self.client_reg_path: Path = self.token_path.parent / "swiggy_oauth_client.json"
         self._pending_verifiers: dict[str, str] = {}
+        self._shared_http_client: httpx.AsyncClient | None = None
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._shared_http_client is None or self._shared_http_client.is_closed:
+            self._shared_http_client = httpx.AsyncClient(
+                timeout=15.0,
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+            )
+        return self._shared_http_client
+
+    async def aclose(self) -> None:
+        if self._shared_http_client is not None and not self._shared_http_client.is_closed:
+            await self._shared_http_client.aclose()
 
     def _load_registered_client_id(self) -> str | None:
         if not self.client_reg_path.exists():
@@ -114,8 +127,7 @@ class SwiggyOAuthManager:
         if self.settings.use_mock_mcp:
             return self.settings.swiggy_oauth_client_id
 
-        owns_client = client is None
-        http = client or httpx.AsyncClient(timeout=15.0)
+        http = client or self._get_http_client()
         try:
             meta = await self.discover_metadata(http)
             reg_url = meta.get("registration_endpoint")
@@ -148,9 +160,6 @@ class SwiggyOAuthManager:
             return client_id
         except Exception:
             return self.settings.swiggy_oauth_client_id
-        finally:
-            if owns_client:
-                await http.aclose()
 
     def _write_secure_json(self, path: Path, payload: dict[str, Any]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -224,8 +233,7 @@ class SwiggyOAuthManager:
         if not verifier:
             raise ValueError("Invalid or expired OAuth state parameter.")
 
-        owns_client = client is None
-        http = client or httpx.AsyncClient(timeout=15.0)
+        http = client or self._get_http_client()
         try:
             resp = await http.post(
                 self.settings.swiggy_oauth_token_url,
@@ -259,9 +267,6 @@ class SwiggyOAuthManager:
         except httpx.HTTPStatusError as exc:
             safe_body = redact_secrets(exc.response.text)
             raise RuntimeError(f"OAuth token exchange failed ({exc.response.status_code}): {safe_body}") from None
-        finally:
-            if owns_client:
-                await http.aclose()
 
     async def refresh_access_token(self, client: httpx.AsyncClient | None = None) -> TokenRecord:
         current = self.load_token()

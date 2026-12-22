@@ -37,6 +37,7 @@ from app.config import Settings, get_settings
 from app.gemini_curator import _call_gemini_json
 from app.models import CatalogItem, MealSlot, PGBaselineMacros, StudentIntake
 from app.recipes import RecipeSpec
+from app.sqlite_utils import connect_sqlite
 from app.taxonomy import get_human_caps, has_egg_reference
 from app.telemetry import record_telemetry_event
 
@@ -48,10 +49,7 @@ MAX_PER_SLOT = MAX_POOL_SIZE // len(SLOTS_PER_DAY)  # 21
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
-    conn.execute("PRAGMA busy_timeout = 5000")
-    return conn
+    return connect_sqlite(db_path)
 
 
 def ensure_recipe_pool_table(db_path: Path) -> None:

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from app.sqlite_utils import connect_sqlite
 
 try:
     from rapidfuzz import fuzz, process
@@ -77,9 +78,7 @@ class NutritionResolver:
             seed_database(self.db_path)
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path))
-        conn.row_factory = sqlite3.Row
-        return conn
+        return connect_sqlite(self.db_path, row_factory=sqlite3.Row)
 
     def _cache_key(self, norm_name: str, pack_size: str) -> str:
         return f"{norm_name}||{pack_size.strip().lower()}"

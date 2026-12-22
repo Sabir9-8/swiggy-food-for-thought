@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from app.sqlite_utils import connect_sqlite
 
 from app.auth import redact_secrets
 from app.config import Settings, get_settings
@@ -62,8 +63,7 @@ def extract_pg_staples(description: str | None) -> list[str]:
 
 
 def _ensure_pg_menu_cache(db_path: Path) -> None:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(str(db_path), timeout=5.0) as conn:
+    with connect_sqlite(db_path) as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS pg_menu_cache (
@@ -122,7 +122,7 @@ async def parse_custom_pg_menu_with_gemini(
     parsed: dict[str, Any] | None = None
     try:
         _ensure_pg_menu_cache(cfg.nutrition_db_path)
-        with sqlite3.connect(str(cfg.nutrition_db_path), timeout=5.0) as conn:
+        with connect_sqlite(cfg.nutrition_db_path) as conn:
             row = conn.execute("SELECT payload_json FROM pg_menu_cache WHERE cache_key = ?", (ckey,)).fetchone()
         if row:
             obj = json.loads(row[0])
@@ -160,7 +160,7 @@ async def parse_custom_pg_menu_with_gemini(
                 parsed = raw
                 try:
                     _ensure_pg_menu_cache(cfg.nutrition_db_path)
-                    with sqlite3.connect(str(cfg.nutrition_db_path), timeout=5.0) as conn:
+                    with connect_sqlite(cfg.nutrition_db_path) as conn:
                         conn.execute(
                             """
                             INSERT INTO pg_menu_cache (cache_key, payload_json, updated_at)
