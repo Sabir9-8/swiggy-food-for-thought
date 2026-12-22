@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import {
   deleteProfile,
+  demoLogin,
   fetchAddresses,
   fetchAuthStatus,
   fetchCartPreview,
@@ -265,7 +266,15 @@ export default function App() {
 
   async function refreshAuthStatus() {
     try {
-      const statusData = await fetchAuthStatus()
+      let statusData = await fetchAuthStatus()
+      if (statusData?.use_mock_mcp && !statusData?.profile_authenticated) {
+        try {
+          await demoLogin()
+          statusData = await fetchAuthStatus()
+        } catch {
+          // Keep guest draft usable even if demo cookie issue fails
+        }
+      }
       setAuthStatus(statusData)
       setHealth((prev) => ({
         ...prev,
@@ -345,6 +354,16 @@ export default function App() {
   }
 
   async function handleSignIn() {
+    if (health.use_mock_mcp) {
+      try {
+        await demoLogin()
+        await refreshAuthStatus()
+        showToast('Demo session ready — profile sync enabled.')
+      } catch (err) {
+        showToast(err.message || 'Could not initialize demo session.', 'error')
+      }
+      return
+    }
     try {
       const data = await fetchLoginUrl()
       if (data.authorization_url) {
@@ -402,7 +421,17 @@ export default function App() {
   }
 
   async function handleSaveProfile() {
-    const isSignedIn = Boolean(authStatus?.profile_authenticated || authStatus?.authenticated)
+    let isSignedIn = Boolean(authStatus?.profile_authenticated || authStatus?.authenticated)
+    if (!isSignedIn && health.use_mock_mcp) {
+      try {
+        await demoLogin()
+        const refreshed = await fetchAuthStatus()
+        setAuthStatus(refreshed)
+        isSignedIn = Boolean(refreshed?.profile_authenticated || refreshed?.authenticated)
+      } catch {
+        // Fall through cleanly to local guest draft if demo session fails
+      }
+    }
     setSavingProfile(true)
     setProfileMeta((prev) => ({ ...prev, syncError: '' }))
     try {
@@ -878,7 +907,7 @@ export default function App() {
               Budget & Mode
             </button>
 
-            {isProfileSignedIn ? (
+            {(isProfileSignedIn || health.use_mock_mcp) ? (
               <button
                 type="button"
                 onClick={() => setProfileSheetOpen(true)}
@@ -904,9 +933,11 @@ export default function App() {
                     ? 'Sync Error'
                     : profileDirty
                       ? 'Unsaved'
-                      : profileMeta.source === 'supabase'
-                        ? 'Supabase'
-                        : 'Saved'}
+                      : isProfileSignedIn
+                        ? profileMeta.source === 'supabase'
+                          ? 'Supabase'
+                          : 'Saved'
+                        : 'Demo'}
                 </span>
               </button>
             ) : (

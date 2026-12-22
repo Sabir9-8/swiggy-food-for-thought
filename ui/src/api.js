@@ -34,6 +34,10 @@ export function fetchAuthStatus() {
   return request('/auth/status', { cache: 'no-store' })
 }
 
+export function demoLogin() {
+  return request('/auth/demo', { method: 'POST' })
+}
+
 export function phoneLogin(phone) {
   return request('/auth/phone', {
     method: 'POST',

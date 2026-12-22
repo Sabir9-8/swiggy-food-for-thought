@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import logging
+import secrets
 import time
 from pathlib import Path
 from typing import Any, Literal
@@ -257,9 +258,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         summary = oauth.status()
         cookie_key = _resolve_active_account_key(request, SESSION_COOKIE_NAME)
         swiggy_cookie_key = _resolve_active_account_key(request, SWIGGY_COOKIE_NAME)
-        auth_method: Literal["phone", "swiggy"] | None = None
+        auth_method: Literal["phone", "swiggy", "demo"] | None = None
         if cookie_key:
-            auth_method = "phone" if cookie_key.startswith("phone:") else "swiggy"
+            if cookie_key.startswith("phone:"):
+                auth_method = "phone"
+            elif cookie_key.startswith("demo:"):
+                auth_method = "demo"
+            else:
+                auth_method = "swiggy"
         has_swiggy_cookie = bool(
             (cookie_key and cookie_key.startswith("swiggy:"))
             or (swiggy_cookie_key and swiggy_cookie_key.startswith("swiggy:"))
@@ -269,8 +275,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         swiggy_authenticated = bool(summary.get("authenticated")) and has_swiggy_cookie
         payload = {
             "use_mock_mcp": cfg.use_mock_mcp,
-            "authenticated": swiggy_authenticated,
-            "expired": bool(summary.get("expired")) if has_swiggy_cookie else False,
+            "authenticated": True if cfg.use_mock_mcp else swiggy_authenticated,
+            "expired": False if cfg.use_mock_mcp else (bool(summary.get("expired")) if has_swiggy_cookie else False),
             "scope": summary.get("scope") if has_swiggy_cookie else None,
             "has_refresh_token": bool(summary.get("has_refresh_token")) if has_swiggy_cookie else False,
             "profile_authenticated": bool(cookie_key),
@@ -335,6 +341,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             status_code=403,
             detail="Phone login is disabled pending OTP verification. Sign in with Swiggy OAuth instead.",
         )
+
+    @application.post("/auth/demo")
+    async def demo_login(request: Request) -> JSONResponse:
+        """Issue an isolated per-browser session cookie for Supabase profile saving in Mock MCP mode."""
+        if not cfg.use_mock_mcp:
+            raise HTTPException(
+                status_code=403,
+                detail="Demo profile sessions are disabled in live MCP mode.",
+            )
+        account_key = _resolve_active_account_key(request, SESSION_COOKIE_NAME)
+        if not account_key:
+            account_key = f"demo:{secrets.token_hex(16)}"
+        resp = JSONResponse(
+            status_code=200,
+            content={
+                "use_mock_mcp": True,
+                "authenticated": True,
+                "profile_authenticated": True,
+                "auth_method": "demo",
+                "account_key": account_key,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+        _attach_session_cookie(resp, account_key, cfg, request=request, cookie_name=SESSION_COOKIE_NAME)
+        return resp
 
     @application.get("/profile", response_model=ProfileResponse)
     async def get_user_profile(request: Request):

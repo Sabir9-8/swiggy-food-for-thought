@@ -198,12 +198,16 @@ export default function ProfileSheet({
                 </span>
                 {authStatus?.auth_method && (
                   <span className="text-[10px] font-semibold uppercase tracking-wide text-muted">
-                    {authStatus.auth_method === 'phone' ? 'Phone Session' : 'Swiggy Session'}
+                    {authStatus.auth_method === 'phone'
+                      ? 'Phone Session'
+                      : authStatus.auth_method === 'demo'
+                        ? 'Demo Session'
+                        : 'Swiggy Session'}
                   </span>
                 )}
               </div>
 
-              {isProfileSignedIn && (
+              {isProfileSignedIn && !health.use_mock_mcp && (
                 <button
                   type="button"
                   onClick={onDisconnect}
@@ -565,7 +569,7 @@ export default function ProfileSheet({
               <Save className="h-3.5 w-3.5" />
               {savingProfile
                 ? 'Saving…'
-                : isProfileSignedIn
+                : isProfileSignedIn || health.use_mock_mcp
                   ? 'Save Profile'
                   : 'Save Guest Draft'}
             </button>

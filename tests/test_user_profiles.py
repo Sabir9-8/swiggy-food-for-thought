@@ -302,3 +302,53 @@ async def test_swiggy_auth_callback_cookie_and_incognito_isolation(
         assert inc_st["profile_authenticated"] is False
         assert inc_st["account_key"] is None
         assert (await incognito.get("/profile")).json()["authenticated"] is False
+
+        # Live mode must strictly block /auth/demo
+        assert (await incognito.post("/auth/demo")).status_code == 403
+
+
+async def test_mock_mcp_demo_session_isolation_and_live_mode_403(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.delenv("SUPABASE_URL", raising=False)
+    monkeypatch.delenv("SUPABASE_SERVICE_ROLE_KEY", raising=False)
+    settings = Settings(
+        use_mock_mcp=True,
+        nutrition_db_path=tmp_path / "nutrition.db",
+        token_store_path=tmp_path / "oauth.json",
+        profile_hash_secret="demo-cookie-secret",
+    )
+    app = create_app(settings)
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost:8000") as c1:
+        st0 = (await c1.get("/auth/status")).json()
+        assert st0["use_mock_mcp"] is True
+        assert st0["authenticated"] is True
+        assert st0["profile_authenticated"] is False
+
+        demo1 = await c1.post("/auth/demo")
+        assert demo1.status_code == 200
+        d1 = demo1.json()
+        assert d1["auth_method"] == "demo"
+        assert d1["account_key"].startswith("demo:")
+
+        put1 = await c1.put("/profile", json=UserProfileData(diet="jain").model_dump())
+        assert put1.status_code == 200
+        assert put1.json()["profile"]["diet"] == "jain"
+
+        st1 = (await c1.get("/auth/status")).json()
+        assert st1["profile_authenticated"] is True
+        assert st1["auth_method"] == "demo"
+
+        plan_res = await c1.post("/plan/recipes", json={"weekly_budget_inr": 1200, "diet": "jain"})
+        assert plan_res.status_code == 200
+
+    # Second browser gets its own isolated demo account_key and does NOT see c1's jain profile
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost:8000") as c2:
+        demo2 = await c2.post("/auth/demo")
+        assert demo2.status_code == 200
+        assert demo2.json()["account_key"] != d1["account_key"]
+        prof2 = (await c2.get("/profile")).json()
+        assert prof2["authenticated"] is True
+        assert prof2["profile"] is None
