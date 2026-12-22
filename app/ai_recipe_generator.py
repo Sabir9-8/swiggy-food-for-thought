@@ -45,7 +45,11 @@ from app.telemetry import record_ai_cache_event
 logger = logging.getLogger(__name__)
 
 _ESSENTIAL_PATTERN = re.compile(
-    r"\b(?:salt|namak|cooking\s+oil|sunflower\s+oil|mustard\s+oil|soybean\s+oil|olive\s+oil|oil|butter|ghee|turmeric|haldi|masala|spice|spices|jeera|cumin)\b",
+    r"\b(?:salt|namak|cooking\s+oil|sunflower\s+oil|mustard\s+oil|soybean\s+oil|olive\s+oil|oil|butter|ghee|turmeric|haldi|garam\s+masala|magic\s+masala|chat\s+masala|sabzi\s+masala|kitchen\s+king|spice|spices|jeera|cumin)\b",
+    re.IGNORECASE,
+)
+_CORE_FOOD_NOUN_PATTERN = re.compile(
+    r"\b(?:oats|poha|dalia|upma|khichdi|rice|dal|chana|rajma|paneer|tofu|soya|chicken|egg|eggs|milk|curd|dahi|bread|roti|besan|quinoa|noodles|vermicelli|sprouts)\b",
     re.IGNORECASE,
 )
 
@@ -309,15 +313,18 @@ def _validate_ai_recipe(
         name = str(ing_raw.get("canonical_name") or ing_raw.get("name") or "").strip()
         if not name or len(name) > 80:
             continue
-        is_ess = bool(ing_raw.get("is_essential", False)) or (
-            bool(_ESSENTIAL_PATTERN.search(name)) and "peanut butter" not in name.lower() and "almond butter" not in name.lower()
+        has_core_food_noun = bool(_CORE_FOOD_NOUN_PATTERN.search(name))
+        is_ess = (not has_core_food_noun) and (
+            bool(ing_raw.get("is_essential", False))
+            or (bool(_ESSENTIAL_PATTERN.search(name)) and "peanut butter" not in name.lower() and "almond butter" not in name.lower())
         )
         storage = str(ing_raw.get("storage_kind") or "perishable").strip().lower()
         if storage not in {"bulk_shelf_stable", "perishable", "food_topup"}:
             storage = "perishable"
         if storage == "food_topup" and not intake.allow_food_topup:
             return None
-        cat_group = str(ing_raw.get("category_group") or ("pantry_seasoning" if is_ess else "staples")).strip().lower()
+        raw_cat_group = str(ing_raw.get("category_group") or ("pantry_seasoning" if is_ess else "staples")).strip().lower()
+        cat_group = "grains" if has_core_food_noun and raw_cat_group == "pantry_seasoning" else raw_cat_group
         bucket = normalize_protein_bucket(ing_raw.get("protein_bucket") or "plant_legume")
         search_q = str(ing_raw.get("search_query") or name).strip().lower()[:50]
 

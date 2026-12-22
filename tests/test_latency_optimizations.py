@@ -253,3 +253,175 @@ async def test_lifespan_pools_and_lazy_plan_schedule_endpoints(
     # Lifespan exit closes shared pools cleanly
     assert app.state.mcp_http_client.is_closed is True
     assert app.state.gemini_http_client.is_closed is True
+
+
+def test_masala_oats_not_essential_and_matches_oats_not_tomato(tmp_path: Path) -> None:
+    from app.ai_recipe_generator import _validate_ai_recipe
+    from app.nutrition import NutritionResolver
+    from app.recipe_planner import _match_sku_for_bom
+    from app.models import BOMItem
+
+    intake = StudentIntake(weekly_budget_inr=1000, diet="veg", appliances=["kettle"], max_cook_minutes_per_day=20)
+    spec = _validate_ai_recipe(
+        {
+            "title": "Kettle Tomato Masala Oats",
+            "slot": "lunch",
+            "calories_kcal": 420,
+            "protein_g": 16,
+            "est_cost_inr": 35,
+            "active_cook_minutes": 10,
+            "required_appliances": ["kettle"],
+            "ingredients": [
+                {
+                    "canonical_name": "Saffola Peppy Tomato Masala Oats",
+                    "qty_grams": 70,
+                    "storage_kind": "bulk_shelf_stable",
+                    "category_group": "pantry_seasoning",
+                    "is_essential": True,
+                    "search_query": "oats",
+                    "pack_grams": 400,
+                    "unit_price_est_inr": 95,
+                }
+            ],
+        },
+        0,
+        intake,
+        {"lunch"},
+    )
+    assert spec is not None
+    assert spec.ingredients[0].is_essential is False
+    assert spec.ingredients[0].category_group != "pantry_seasoning"
+
+    bom = BOMItem(
+        bom_id="bom_saffola_peppy_tomato_masala_oats",
+        canonical_name="Saffola Peppy Tomato Masala Oats",
+        storage_kind="bulk_shelf_stable",
+        category_group="grains",
+        protein_bucket="plant_legume",
+        is_essential=False,
+        required_grams=490.0,
+        weekly_packs_needed=2,
+        monthly_packs_needed=5,
+        pack_grams=400.0,
+    )
+    catalog = [
+        CatalogItem(item_id="veg_tom", name="Indian Tomato", price_inr=18.0, pack_size_text="500 g", in_stock=True, diet_tags=["veg", "jain"]),
+        CatalogItem(item_id="grn_oat", name="Quaker Rolled Oats", price_inr=99.0, pack_size_text="500 g", in_stock=True, diet_tags=["veg", "jain"]),
+    ]
+    resolver = NutritionResolver(_make_settings(tmp_path))
+    matched, status, _, _ = _match_sku_for_bom(bom, catalog, intake, resolver)
+    assert matched is not None
+    assert matched.item_id == "grn_oat"
+    assert status == "in_stock"
+
+
+def test_brand_variant_milk_consolidates_and_warnings_do_not_duplicate(tmp_path: Path) -> None:
+    from app.models import MealSlotEntry, PGBaselineMacros, RecipeIngredient, RecipePlan
+    from app.recipe_planner import resolve_recipe_plan_skus
+
+    settings = _make_settings(tmp_path)
+    intake = StudentIntake(weekly_budget_inr=1200, diet="veg", appliances=["kettle"], max_cook_minutes_per_day=20)
+    plan = RecipePlan(
+        plan_id="rplan_warn_check",
+        weekly_budget_inr=1200,
+        monthly_budget_inr=4800,
+        target_weekly_protein_g=420.0,
+        target_weekly_calories_kcal=9800.0,
+        pg_baseline_macros=PGBaselineMacros(
+            target_daily_protein_g=60,
+            target_daily_calories_kcal=1400,
+            remaining_daily_protein_g=60,
+            remaining_daily_calories_kcal=1400,
+            remaining_weekly_protein_g=420,
+            remaining_weekly_calories_kcal=9800,
+        ),
+        meal_matrix=[
+            MealSlotEntry(
+                day="Mon", day_index=0, slot="lunch", recipe_id="ai_1", title="Oats Bowl 1",
+                calories_kcal=350, protein_g=14, est_cost_inr=30,
+                ingredients=[
+                    RecipeIngredient(canonical_name="Amul Taaza Milky Milk", qty_grams=200, search_query="toned milk", pack_grams=1000, unit_price_est_inr=72),
+                ],
+            ),
+            MealSlotEntry(
+                day="Tue", day_index=1, slot="lunch", recipe_id="ai_2", title="Oats Bowl 2",
+                calories_kcal=350, protein_g=14, est_cost_inr=30,
+                ingredients=[
+                    RecipeIngredient(canonical_name="Heritage Daily Health Toned Milk", qty_grams=200, search_query="toned milk", pack_grams=1000, unit_price_est_inr=72),
+                ],
+            ),
+        ],
+        warnings=[
+            "Protein is 89.1% of target (below 90% floor).",
+            "Calories are 81.3% of target (below 90% floor).",
+            "Custom note kept",
+        ],
+        intake=intake,
+    )
+    catalog = [CatalogItem(item_id="milk_1", name="Amul Taaza Toned Milk", price_inr=72.0, pack_size_text="1 L", in_stock=True, diet_tags=["veg"])]
+    resolved = resolve_recipe_plan_skus(plan, catalog=catalog, settings=settings)
+
+    milk_boms = [b for b in resolved.bom_items if "milk" in b.canonical_name.lower()]
+    assert len(milk_boms) == 1
+    assert milk_boms[0].bom_id == "bom_toned_milk"
+    prot_warnings = [w for w in resolved.warnings if w.startswith("Protein is ")]
+    cal_warnings = [w for w in resolved.warnings if w.startswith("Calories are ")]
+    assert len(prot_warnings) == 1
+    assert "89.1%" not in prot_warnings[0]
+    assert len(cal_warnings) == 1
+    assert "Custom note kept" in resolved.warnings
+
+
+async def test_schedule_503_retries_and_uses_cart_fallback(tmp_path: Path) -> None:
+    from app.models import CartPlan, PlanItem
+
+    settings = _make_settings(tmp_path, gemini_api_key="AIzaFakeKey1234567890")
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(503, json={"error": {"code": 503, "message": "Overloaded"}})
+
+    plan = CartPlan(
+        plan_id="plan_sched_fallback",
+        monthly_items=[
+            PlanItem(
+                item_id="im_1",
+                name="Rolled Oats 500g",
+                source="instamart",
+                pack_size_text="500 g",
+                unit_price_inr=99.0,
+                quantity=2,
+                total_price_inr=198.0,
+                storage_kind="bulk_shelf_stable",
+                protein_bucket="plant_legume",
+                category_group="grains",
+            ),
+            PlanItem(
+                item_id="im_2",
+                name="Amul Fresh Curd 400g",
+                source="instamart",
+                pack_size_text="400 g",
+                unit_price_inr=35.0,
+                quantity=2,
+                total_price_inr=70.0,
+                storage_kind="perishable",
+                protein_bucket="dairy",
+                category_group="dairy",
+            ),
+        ],
+        intake=StudentIntake(weekly_budget_inr=1500, diet="veg", appliances=["kettle"]),
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        schedule = await gem_cur.generate_meal_schedule_with_gemini(
+            plan,
+            plan.intake,
+            settings=settings,
+            http_client=client,
+        )
+
+    assert attempts == 2
+    assert len(schedule) == 7
+    assert [row["day"] for row in schedule] == ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    assert any("Rolled Oats 500g" in row["breakfast"] for row in schedule)

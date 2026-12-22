@@ -4,6 +4,7 @@ import {
   Calendar,
   ChevronDown,
   Home,
+  LogIn,
   ShoppingCart,
   SlidersHorizontal,
   Sparkles,
@@ -868,42 +869,48 @@ export default function App() {
               Budget & Mode
             </button>
 
-            <button
-              type="button"
-              onClick={() => setProfileSheetOpen(true)}
-              className={`inline-flex h-10 items-center gap-1.5 rounded-full px-3 text-xs font-bold ring-1 transition ${
-                profileMeta.syncError
-                  ? 'bg-rose-50 text-rose-700 ring-rose-300 hover:bg-rose-100'
-                  : 'bg-canvas text-ink ring-line hover:bg-stone-200'
-              }`}
-              aria-label="Open profile and kitchen settings"
-            >
-              <UserRound className="h-4 w-4" />
-              <span className="hidden xl:inline">Profile</span>
-              <span
-                className={`rounded-full px-1.5 py-0.5 text-[9px] font-extrabold uppercase ${
+            {isProfileSignedIn ? (
+              <button
+                type="button"
+                onClick={() => setProfileSheetOpen(true)}
+                className={`inline-flex h-10 items-center gap-1.5 rounded-full px-3 text-xs font-bold ring-1 transition ${
                   profileMeta.syncError
-                    ? 'bg-rose-200 text-rose-800'
-                    : isProfileSignedIn && !profileDirty
-                      ? 'bg-emerald-100 text-emerald-700'
-                      : isProfileSignedIn && profileDirty
-                        ? 'bg-amber-100 text-amber-800'
-                        : 'bg-stone-200 text-stone-600'
+                    ? 'bg-rose-50 text-rose-700 ring-rose-300 hover:bg-rose-100'
+                    : 'bg-canvas text-ink ring-line hover:bg-stone-200'
                 }`}
+                aria-label="Open profile and kitchen settings"
               >
-                {profileMeta.syncError
-                  ? 'Sync Error'
-                  : isProfileSignedIn
-                    ? profileDirty
+                <UserRound className="h-4 w-4" />
+                <span className="hidden xl:inline">Profile</span>
+                <span
+                  className={`rounded-full px-1.5 py-0.5 text-[9px] font-extrabold uppercase ${
+                    profileMeta.syncError
+                      ? 'bg-rose-200 text-rose-800'
+                      : !profileDirty
+                        ? 'bg-emerald-100 text-emerald-700'
+                        : 'bg-amber-100 text-amber-800'
+                  }`}
+                >
+                  {profileMeta.syncError
+                    ? 'Sync Error'
+                    : profileDirty
                       ? 'Unsaved'
                       : profileMeta.source === 'supabase'
                         ? 'Supabase'
-                        : 'Saved'
-                    : profileDirty
-                      ? 'Draft*'
-                      : 'Guest'}
-              </span>
-            </button>
+                        : 'Saved'}
+                </span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleSignIn}
+                className="inline-flex h-10 items-center gap-1.5 rounded-full bg-swiggy-50 px-3.5 text-xs font-extrabold text-swiggy-700 ring-1 ring-swiggy-200 transition hover:bg-swiggy-100 active:scale-95"
+                aria-label="Log in with Swiggy"
+              >
+                <LogIn className="h-4 w-4" />
+                <span>Log in</span>
+              </button>
+            )}
 
             <button
               type="button"

@@ -593,14 +593,26 @@ def _match_sku_for_bom(
             if len(tok) >= 3 and tok not in _STOP_WORDS
         }
 
+    _PRIMARY_ANCHORS = {
+        "oats", "poha", "dalia", "rice", "dal", "chana", "rajma", "paneer",
+        "tofu", "soya", "chicken", "egg", "eggs", "milk", "curd", "dahi", "bread",
+    }
     target_name = bom.canonical_name.lower()
     target_core = _core_tokens(target_name)
+    required_anchors = {tok for tok in target_core if tok in _PRIMARY_ANCHORS}
+    # Normalize egg/eggs anchor equivalence
+    if "eggs" in required_anchors or "egg" in required_anchors:
+        required_anchors.update({"egg", "eggs"})
+    if "curd" in required_anchors or "dahi" in required_anchors:
+        required_anchors.update({"curd", "dahi"})
     scored: list[tuple[float, CatalogItem]] = []
     for sku in catalog:
         if not _compatible_sku(sku):
             continue
         sku_name = sku.name.lower()
         sku_core = _core_tokens(sku_name)
+        if required_anchors and not (required_anchors & sku_core):
+            continue
         # Never match solely on generic adjectives like "fresh" (prevents Fresh Tomatoes -> Fresh Paneer!)
         core_target_str = " ".join(sorted(target_core)) or target_name
         core_sku_str = " ".join(sorted(sku_core)) or sku_name
@@ -627,13 +639,15 @@ def _match_sku_for_bom(
             score = max(score, 90.0)
         if "curd" in target_name and ("curd" in sku_name or "dahi" in sku_name) and "chips" not in sku_name:
             score = max(score, 90.0)
-        if "spices" in target_name or "masala" in target_name:
+        if (bom.is_essential or not required_anchors) and ("spices" in target_name or "masala" in target_name):
             if any(w in sku_name for w in ("masala", "turmeric", "haldi", "spice", "pepper", "jeera")):
                 score = max(score, 88.0)
         if "paneer" in target_name and ("paneer" in sku_name or "panner" in sku_name):
             score = max(score, 92.0)
-        if "tomato" in target_name and "tomato" in sku_name:
+        if not (required_anchors & {"oats", "poha", "dalia", "rice", "dal"}) and "tomato" in target_name and "tomato" in sku_name:
             score = max(score, 92.0)
+        if "oats" in target_core and "oats" in sku_core:
+            score = max(score, 90.0)
         if score >= 58.0:
             scored.append((score, sku))
 
@@ -846,6 +860,22 @@ def _rebuild_carts_from_boms(
     return list(weekly_cart_map.values()), list(monthly_cart_map.values())
 
 
+def _canonical_bom_group_key(ing: RecipeIngredient) -> tuple[str, str]:
+    """Consolidate brand-prefixed AI staple names while keeping exact canonical names for core library items."""
+    raw_name = ing.canonical_name.strip()
+    low = raw_name.lower()
+    if ing.storage_kind != "food_topup" and not ing.is_essential:
+        if "milk" in low and not re.search(r"\b(?:soy|soya|almond|oat|sofit|coconut)\s*(?:milk|drink)\b", low):
+            return ("toned milk", "Toned Milk")
+        if re.search(r"\b(?:rolled|masala|high\s+protein|instant|steel\s+cut)\s+oats\b|\boats\b", low):
+            return ("rolled oats", "Rolled Oats")
+        if "tomato" in low:
+            return ("fresh tomatoes", "Fresh Tomatoes")
+        if "spinach" in low or "palak" in low:
+            return ("fresh spinach", "Fresh Spinach")
+    return (low, raw_name)
+
+
 def _aggregate_reverse_bom_raw(
     matrix: list[MealSlotEntry],
     catalog: list[CatalogItem],
@@ -858,10 +888,11 @@ def _aggregate_reverse_bom_raw(
         if entry.is_pg_covered:
             continue
         for ing in entry.ingredients:
-            key = ing.canonical_name.strip().lower()
+            key, display_name = _canonical_bom_group_key(ing)
             if key not in grouped:
+                norm_ing = ing if ing.canonical_name == display_name else ing.model_copy(update={"canonical_name": display_name})
                 grouped[key] = {
-                    "ing": ing,
+                    "ing": norm_ing,
                     "qty_g": 0.0,
                     "units": 0.0,
                     "recipes": [],
@@ -2334,20 +2365,29 @@ def resolve_recipe_plan_skus(
     totals = _recompute_totals(
         updated_matrix, plan.pg_baseline_macros, plan.intake, bom_items, weekly_cart, monthly_cart
     )
-    prior_warnings = (
-        [
-            w
-            for w in plan.warnings
-            if "Swiggy MCP returned 0 live SKUs" not in w
-            and "Protected cooking essential" not in w
-        ]
-        if catalog
-        else list(plan.warnings)
+    _RECALC_ALWAYS_PREFIXES = (
+        "You need at home: ",
+        "PG nutrition is an assumption",
+        "Protein is ",
+        "Calories are ",
+        "Fiber is ",
+        "Real cart total ",
     )
+    _RECALC_WITH_CATALOG_PREFIXES = (
+        "Swiggy MCP returned 0 live SKUs",
+        "Protected cooking essential",
+        *_RECALC_ALWAYS_PREFIXES,
+    )
+    active_strip_prefixes = _RECALC_WITH_CATALOG_PREFIXES if catalog else _RECALC_ALWAYS_PREFIXES
+    prior_warnings = [
+        w
+        for w in plan.warnings
+        if not any(w.startswith(prefix) for prefix in active_strip_prefixes)
+    ]
     filtered_rec_warnings = [
         w for w in rec_warnings if "Protected cooking essential" not in w
     ]
-    # Demo & safety guardrails: warn if protein/calories < 90% of target or cart > hard budget
+    # Demo & safety guardrails: warn if protein/calories/fiber < threshold or cart > hard budget
     extra_warnings: list[str] = []
     if any(b.is_essential for b in bom_items):
         extra_warnings.append("You need at home: salt, oil, turmeric/masala")
@@ -2361,6 +2401,11 @@ def resolve_recipe_plan_skus(
         extra_warnings.append(f"Protein is {prot_pct:.1f}% of target (below 90% floor).")
     if cal_pct < 90.0:
         extra_warnings.append(f"Calories are {cal_pct:.1f}% of target (below 90% floor).")
+    if not totals.get("fiber_floor_met", True) and float(totals.get("target_weekly_fiber_g") or 0.0) > 0:
+        extra_warnings.append(
+            f"Fiber is {totals['total_weekly_fiber_g']:.0f}g/wk vs {totals['target_weekly_fiber_g']:.0f}g floor. "
+            "Try swapping a meal for oats, ragi, sprouts, or dal khichdi."
+        )
     wk_cart_total = round(sum(i.total_price_inr for i in weekly_cart), 2)
     if plan.weekly_budget_inr > 0 and wk_cart_total > plan.weekly_budget_inr + 0.01:
         extra_warnings.append(

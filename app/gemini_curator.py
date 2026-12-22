@@ -286,11 +286,18 @@ async def _call_gemini_json(
     owns_client = http_client is None
     client = http_client or httpx.AsyncClient(timeout=25.0)
     try:
-        resp = await client.post(
-            url,
-            headers={"x-goog-api-key": settings.gemini_api_key, "Content-Type": "application/json"},
-            json=payload,
-        )
+        resp: httpx.Response | None = None
+        for attempt in range(2):
+            resp = await client.post(
+                url,
+                headers={"x-goog-api-key": settings.gemini_api_key, "Content-Type": "application/json"},
+                json=payload,
+            )
+            if resp.status_code in {429, 500, 502, 503, 504} and attempt == 0:
+                await asyncio.sleep(0.8)
+                continue
+            break
+        assert resp is not None
         if resp.status_code >= 400:
             raise RuntimeError(f"Gemini HTTP {resp.status_code}: {redact_secrets(resp.text[:300])}")
         data = resp.json()
@@ -437,20 +444,73 @@ async def curate_catalog_with_gemini(
     return curated, ai_used
 
 
+def _fallback_meal_schedule(plan: CartPlan, intake: StudentIntake) -> list[dict[str, Any]]:
+    """Build a deterministic 7-day hostel schedule grounded in the actual cart when Gemini is busy."""
+    items = plan.monthly_items or plan.items
+    if not items:
+        return []
+
+    def _pick(keywords: tuple[str, ...], default: str) -> str:
+        for item in items:
+            low = item.name.lower()
+            if any(k in low for k in keywords):
+                return item.name
+        return default
+
+    breakfast_base = _pick(("oats", "poha", "bread", "muesli", "egg"), items[0].name)
+    dairy_base = _pick(("milk", "curd", "dahi", "yogurt", "tofu", "paneer"), items[min(1, len(items) - 1)].name)
+    lunch_base = _pick(("soya", "chicken", "paneer", "dal", "chana", "rajma", "kebab"), items[0].name)
+    carb_base = _pick(("rice", "poha", "atta", "roti", "bread", "oats"), breakfast_base)
+    snack_base = _pick(("banana", "apple", "peanut", "chana", "curd", "dahi"), dairy_base)
+    pg_covered = set(getattr(plan.pg_baseline_macros, "covered_slots", []) or [])
+    apps = ", ".join(intake.appliances) if intake.appliances else "hostel setup"
+
+    days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    schedule: list[dict[str, Any]] = []
+    for idx, day in enumerate(days):
+        item_rot = items[idx % len(items)].name
+        schedule.append(
+            {
+                "day": day,
+                "breakfast": (
+                    f"PG / Hostel mess ({intake.pg_preset.replace('_', ' ')})"
+                    if "breakfast" in pg_covered
+                    else f"{breakfast_base} + {dairy_base}"
+                ),
+                "lunch": (
+                    f"PG / Hostel mess ({intake.pg_preset.replace('_', ' ')})"
+                    if "lunch" in pg_covered
+                    else f"{lunch_base} paired with {carb_base}"
+                ),
+                "snack": f"{snack_base} + {item_rot}",
+                "dinner": (
+                    f"PG / Hostel mess ({intake.pg_preset.replace('_', ' ')})"
+                    if "dinner" in pg_covered
+                    else f"{item_rot} bowl + {dairy_base}"
+                ),
+                "tip": f"Prep in ≤{intake.max_cook_minutes_per_day} min using {apps} ({intake.diet.replace('_', ' ')}).",
+            }
+        )
+    return schedule
+
+
 async def generate_meal_schedule_with_gemini(
     plan: CartPlan,
     intake: StudentIntake,
     settings: Settings | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> list[dict[str, Any]]:
-    """Generate a concise 7-day student hostel meal schedule using Gemini."""
+    """Generate a concise 7-day student hostel meal schedule using Gemini (with cart fallback on transient failure)."""
     cfg = settings or get_settings()
-    if not cfg.gemini_api_key or not plan.monthly_items:
+    if not (plan.monthly_items or plan.items):
+        return []
+    if not cfg.gemini_api_key:
         return []
 
+    source_items = plan.monthly_items or plan.items
     basket_summary = [
         {"name": i.name, "pack": i.pack_size_text, "qty": i.quantity, "protein_g": i.total_protein_g}
-        for i in plan.monthly_items[:18]
+        for i in source_items[:18]
     ]
     prompt = (
         f"Create a realistic 7-day Indian college student meal schedule using ONLY items from this basket "
@@ -467,7 +527,9 @@ async def generate_meal_schedule_with_gemini(
             _SCHEDULE_RESPONSE_SCHEMA,
         )
         if isinstance(parsed, list):
-            return [row for row in parsed[:7] if isinstance(row, dict)]
+            rows = [row for row in parsed[:7] if isinstance(row, dict)]
+            if rows:
+                return rows
     except Exception as exc:
-        logger.warning("Gemini meal schedule skipped: %s", redact_secrets(str(exc)))
-    return []
+        logger.warning("Gemini meal schedule skipped, using cart fallback: %s", redact_secrets(str(exc)))
+    return _fallback_meal_schedule(plan, intake)
