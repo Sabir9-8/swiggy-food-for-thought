@@ -99,7 +99,11 @@ export default function PlanDashboard({
         proteinPct: plan.monthly_protein_pct,
         calories: plan.monthly_total_calories_kcal,
         targetC: plan.monthly_calories_target_kcal,
-        badge: plan.monthly_within_budget_tolerance ? 'In budget band' : 'Capped safely',
+        badge: plan.monthly_within_budget_tolerance
+          ? 'In budget band'
+          : plan.monthly_total_cost_inr < plan.monthly_budget_inr * 0.9
+            ? 'Under budget'
+            : 'Capped safely',
       }
     }
     if (activeTab === 'weekly') {
@@ -113,7 +117,11 @@ export default function PlanDashboard({
         proteinPct: plan.protein_pct,
         calories: plan.total_calories_kcal,
         targetC: plan.calories_target_kcal,
-        badge: plan.within_budget_tolerance ? 'In budget band' : 'Capped safely',
+        badge: plan.within_budget_tolerance
+          ? 'In budget band'
+          : plan.total_cost_inr < plan.weekly_budget_inr * 0.9
+            ? 'Under budget'
+            : 'Capped safely',
       }
     }
     const weekNum = Number(activeTab.replace('w', ''))

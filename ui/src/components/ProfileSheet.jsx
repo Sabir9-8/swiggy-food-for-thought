@@ -5,7 +5,6 @@ import {
   Clock,
   Database,
   LogOut,
-  Phone,
   RotateCcw,
   Save,
   ShieldCheck,
@@ -45,11 +44,9 @@ export default function ProfileSheet({
   handlers,
   onConnect,
   onDisconnect,
-  onPhoneLogin,
   onSaveProfile,
   onResetProfile,
 }) {
-  const [phoneInput, setPhoneInput] = useState('')
   const bmi = useMemo(
     () => computeQuickBMI(state.heightCm, state.weightKg),
     [state.heightCm, state.weightKg],
@@ -89,13 +86,6 @@ export default function ProfileSheet({
   }, [open, onClose])
 
   if (!open) return null
-
-  const submitPhone = async (e) => {
-    e.preventDefault()
-    if (!phoneInput.trim() || loggingInPhone) return
-    const ok = await onPhoneLogin(phoneInput.trim())
-    if (ok) setPhoneInput('')
-  }
 
   return (
     <div
@@ -231,29 +221,11 @@ export default function ProfileSheet({
               )}
             </div>
 
-            <form onSubmit={submitPhone} className="flex items-center gap-2">
-              <div className="relative flex-1">
-                <Phone className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
-                <input
-                  id="profile_phone_input"
-                  name="phone"
-                  type="tel"
-                  autoComplete="tel"
-                  aria-label="Phone number for account profile persistence"
-                  placeholder="Phone (+91...) to sync profile"
-                  value={phoneInput}
-                  onChange={(e) => setPhoneInput(e.target.value)}
-                  className="w-full rounded-xl bg-white py-1.5 pl-8 pr-3 text-xs font-semibold text-ink ring-1 ring-line outline-none focus:ring-2 focus:ring-swiggy-500"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={loggingInPhone || !phoneInput.trim()}
-                className="rounded-xl bg-white px-3 py-1.5 text-[11px] font-bold text-ink ring-1 ring-line hover:bg-stone-100 disabled:opacity-50"
-              >
-                {loggingInPhone ? 'Signing in…' : isProfileSignedIn ? 'Switch Phone' : 'Phone Sign-In'}
-              </button>
-            </form>
+            {!isProfileSignedIn && (
+              <p className="text-[11px] font-medium text-muted">
+                Connect Swiggy above to sync and restore your profile from Supabase across browsers.
+              </p>
+            )}
 
             {profileMeta?.syncError && (
               <div
@@ -502,6 +474,16 @@ export default function ProfileSheet({
                 <option value="recomp">Recomp</option>
               </select>
             </div>
+            {bmi && bmi.value < 18.5 && state.goal === 'fat_loss' && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-800">
+                BMI is {bmi.value} (underweight). Maintenance or Muscle Gain is recommended; planner enforces a safe maintenance floor.
+              </div>
+            )}
+            {bmi && bmi.value >= 30.0 && state.goal === 'muscle_gain' && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-800">
+                BMI is {bmi.value} (obese). Consider Recomp or mild Fat Loss for metabolic health.
+              </div>
+            )}
           </section>
 
           {/* Hostel Appliances & Cook Time */}

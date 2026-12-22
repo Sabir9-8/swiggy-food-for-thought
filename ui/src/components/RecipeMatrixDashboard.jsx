@@ -55,7 +55,11 @@ function classifyAlert(message) {
   ) {
     return { severity: 'critical', label: 'Budget', icon: 'alert' }
   }
-  if (low.includes('you need at home') || low.includes('already provided by pg')) {
+  if (
+    low.includes('you need at home') ||
+    low.includes('already provided by pg') ||
+    low.includes('custom pg plan:')
+  ) {
     return { severity: 'info', label: low.includes('pg') ? 'PG Covered' : 'Pantry', icon: 'info' }
   }
   if (low.includes('below 90%') || low.includes('budget floor') || low.includes('protein')) {

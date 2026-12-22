@@ -584,6 +584,7 @@ def _match_sku_for_bom(
         "unsweetened", "raw", "whole", "thick", "yellow", "desi", "pack", "basic", "farm",
         "natural", "homestyle", "firm", "malai", "toned", "roasted", "boiled", "grilled",
         "smoked", "spiced", "golden", "iodized", "salted", "medium", "large", "small",
+        "leaf", "leaves", "herb", "herbs", "soppu",
     }
 
     def _core_tokens(text: str) -> set[str]:
@@ -872,6 +873,13 @@ def _canonical_bom_group_key(ing: RecipeIngredient) -> tuple[str, str]:
     """Consolidate brand-prefixed AI staple names while keeping exact canonical names for core library items."""
     raw_name = ing.canonical_name.strip()
     low = raw_name.lower()
+    if ing.is_essential or ing.category_group == "pantry_seasoning":
+        if "salt" in low or "namak" in low:
+            return ("iodized salt", "Iodized Salt")
+        if ("oil" in low or "sunflower" in low or "mustard" in low) and "butter" not in low and "no palm oil" not in low:
+            return ("cooking oil", "Cooking Oil")
+        if any(w in low for w in ("turmeric", "haldi", "masala", "spice", "jeera", "cumin")):
+            return ("turmeric & basic masala", "Turmeric & Basic Masala")
     if ing.storage_kind != "food_topup" and not ing.is_essential:
         if "milk" in low and not re.search(r"\b(?:soy|soya|almond|oat|sofit|coconut)\s*(?:milk|drink)\b", low):
             return ("toned milk", "Toned Milk")
@@ -1152,7 +1160,7 @@ def _apply_partial_bom_recovery(
             last_food_name = None
             for idx in affected_indices:
                 entry = updated_matrix[idx]
-                food_sku = find_food_fallback_for_slot(entry, catalog, intake)
+                food_sku = find_food_fallback_for_slot(entry, catalog, intake, resolver=resolver)
                 if food_sku is None:
                     routed_all = False
                     continue
@@ -2398,6 +2406,7 @@ def resolve_recipe_plan_skus(
         "Fiber is ",
         "Real cart total ",
         "Already provided by PG ",
+        "Custom PG plan: ",
     )
     _RECALC_WITH_CATALOG_PREFIXES = (
         "Swiggy MCP returned 0 live SKUs",
@@ -2445,6 +2454,10 @@ def resolve_recipe_plan_skus(
     if pg_skipped:
         extra_warnings.append(
             f"Already provided by PG (skipped in cart): {', '.join(pg_skipped)}."
+        )
+    elif plan.pg_baseline_macros.preset == "custom" and (plan.pg_baseline_macros.notes or "").strip():
+        extra_warnings.append(
+            f"Custom PG plan: {plan.pg_baseline_macros.notes.strip()}"
         )
     merged_warnings = list(dict.fromkeys([*prior_warnings, *filtered_rec_warnings, *extra_warnings]))
     return plan.model_copy(

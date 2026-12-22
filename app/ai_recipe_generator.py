@@ -576,11 +576,25 @@ async def generate_ai_recipes_with_gemini(
             )
             return [], False
 
-    validated: list[RecipeSpec] = []
+    validated_all: list[RecipeSpec] = []
+    seen_base_titles: set[str] = set()
+    validated_unique: list[RecipeSpec] = []
     for idx, item in enumerate(raw_list[:20]):
         spec = _validate_ai_recipe(item, idx, intake, allowed_set)
         if spec is not None:
-            validated.append(spec)
+            validated_all.append(spec)
+            base_title = re.sub(r"(?:\s*[-#:]?\s*\d+|\s+meal\s*\d+)$", "", spec.title.lower()).strip()
+            if base_title not in seen_base_titles:
+                seen_base_titles.add(base_title)
+                validated_unique.append(spec)
+
+    validated = list(validated_unique)
+    if len(validated) < 3 and len(validated_all) >= 3:
+        for spec in validated_all:
+            if spec not in validated:
+                validated.append(spec)
+            if len(validated) >= 3:
+                break
 
     if len(validated) < 3:
         logger.warning("Only %d valid Gemini recipes passed safety checks; falling back to static library.", len(validated))

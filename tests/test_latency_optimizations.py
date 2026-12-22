@@ -425,3 +425,82 @@ async def test_schedule_503_retries_and_uses_cart_fallback(tmp_path: Path) -> No
     assert len(schedule) == 7
     assert [row["day"] for row in schedule] == ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
     assert any("Rolled Oats 500g" in row["breakfast"] for row in schedule)
+
+
+def test_essential_salt_dedup_herb_leaf_guard_and_custom_pg_note(tmp_path: Path) -> None:
+    from app.models import BOMItem, MealSlotEntry, PGBaselineMacros, RecipeIngredient, RecipePlan
+    from app.nutrition import NutritionResolver
+    from app.recipe_planner import _match_sku_for_bom, resolve_recipe_plan_skus
+
+    settings = _make_settings(tmp_path)
+    intake = StudentIntake(
+        weekly_budget_inr=1200,
+        diet="veg",
+        appliances=["kettle", "pan", "fridge"],
+        max_cook_minutes_per_day=20,
+        pg_preset="custom",
+        pg_custom_description="I only get rice at lunch",
+    )
+    # 1) Essential salts consolidate to 1 BOM item & custom PG note surfaces
+    plan = RecipePlan(
+        plan_id="rplan_salt_pg",
+        weekly_budget_inr=1200,
+        monthly_budget_inr=4800,
+        pg_baseline_macros=PGBaselineMacros(
+            preset="custom",
+            provided_staples=["rice"],
+            notes="PG gives only rice at lunch.",
+            target_daily_protein_g=60,
+            target_daily_calories_kcal=1400,
+            remaining_daily_protein_g=56,
+            remaining_daily_calories_kcal=1200,
+            remaining_weekly_protein_g=392,
+            remaining_weekly_calories_kcal=8400,
+        ),
+        meal_matrix=[
+            MealSlotEntry(
+                day="Mon", day_index=0, slot="lunch", recipe_id="r1", title="Oats Bowl",
+                calories_kcal=400, protein_g=16, est_cost_inr=30,
+                ingredients=[
+                    RecipeIngredient(canonical_name="Rolled Oats", qty_grams=70, search_query="oats"),
+                    RecipeIngredient(canonical_name="Iodized Salt", qty_grams=2, is_essential=True, category_group="pantry_seasoning", search_query="salt"),
+                ],
+            ),
+            MealSlotEntry(
+                day="Tue", day_index=1, slot="lunch", recipe_id="r2", title="Curd Bowl",
+                calories_kcal=400, protein_g=16, est_cost_inr=30,
+                ingredients=[
+                    RecipeIngredient(canonical_name="Fresh Curd", qty_grams=150, search_query="curd"),
+                    RecipeIngredient(canonical_name="Tata Crystal Salt", qty_grams=2, is_essential=True, category_group="pantry_seasoning", search_query="salt"),
+                ],
+            ),
+        ],
+        intake=intake,
+    )
+    catalog = [
+        CatalogItem(item_id="oats_1", name="Quaker Rolled Oats", price_inr=99.0, pack_size_text="500 g", in_stock=True, diet_tags=["veg"]),
+        CatalogItem(item_id="curd_1", name="Amul Fresh Curd", price_inr=35.0, pack_size_text="400 g", in_stock=True, diet_tags=["veg"]),
+        CatalogItem(item_id="salt_1", name="Aashirvaad Iodized Salt", price_inr=20.0, pack_size_text="1 kg", in_stock=True, diet_tags=["veg"]),
+    ]
+    resolved = resolve_recipe_plan_skus(plan, catalog=catalog, settings=settings)
+    salt_boms = [b for b in resolved.bom_items if "salt" in b.canonical_name.lower()]
+    assert len(salt_boms) == 1
+    assert any(w.startswith("Custom PG plan: ") for w in resolved.warnings)
+
+    # 2) Dill Leaves must NOT falsely match Mint Leaves purely via "leaves"
+    dill_bom = BOMItem(
+        bom_id="bom_dill_leaves",
+        canonical_name="Dill Leaves",
+        storage_kind="perishable",
+        category_group="vegetables",
+        protein_bucket="plant_legume",
+        is_essential=False,
+        required_grams=50.0,
+        weekly_packs_needed=1,
+        monthly_packs_needed=2,
+        pack_grams=100.0,
+    )
+    mint_only = [CatalogItem(item_id="mint_1", name="nectr Mint Leaves", price_inr=15.0, pack_size_text="50 g", in_stock=True, diet_tags=["veg"])]
+    matched, status, _, _ = _match_sku_for_bom(dill_bom, mint_only, intake, NutritionResolver(settings))
+    assert matched is None
+    assert status == "unmatched"
