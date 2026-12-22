@@ -8,7 +8,6 @@ import {
   RotateCcw,
   Save,
   ShieldCheck,
-  Sparkles,
   UserRound,
   UtensilsCrossed,
   X,
