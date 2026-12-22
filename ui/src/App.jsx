@@ -988,9 +988,6 @@ export default function App() {
               {/* Studio Action Header Bar */}
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-3xl bg-white px-5 py-3.5 shadow-card ring-1 ring-line">
                 <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-ink">
-                  <span className="rounded-full bg-swiggy-50 px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-wider text-swiggy-700">
-                    Layer 03 · Studio
-                  </span>
                   <span className="tabular-nums">₹{Number(weeklyBudget).toLocaleString('en-IN')}/wk</span>
                   <span className="text-muted">•</span>
                   <span className="capitalize">{diet.replace('_', ' ')}</span>

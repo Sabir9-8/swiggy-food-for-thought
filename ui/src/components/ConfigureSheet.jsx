@@ -62,9 +62,6 @@ export default function ConfigureSheet({
             <div className="border-b border-line px-5 pt-4 pb-3.5">
               <div className="flex items-center justify-between gap-2">
                 <div>
-                  <span className="text-[10px] font-extrabold uppercase tracking-widest text-swiggy-500">
-                    Layer 02 · Run Setup
-                  </span>
                   <h2 className="font-display text-lg font-extrabold text-ink">
                     Budget & Planner Mode
                   </h2>
