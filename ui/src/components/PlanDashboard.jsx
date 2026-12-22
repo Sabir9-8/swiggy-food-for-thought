@@ -179,11 +179,6 @@ export default function PlanDashboard({
                 <span className="inline-flex items-center gap-1 rounded-full bg-instamart-50 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-instamart-700">
                   <Sparkles className="h-3 w-3" /> {view.badge}
                 </span>
-                {plan.ai_curated && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-indigo-700 ring-1 ring-indigo-200/80">
-                    Gemini AI Curated
-                  </span>
-                )}
                 {plan.pg_baseline_macros?.daily_protein_g > 0 && (
                   <span className="rounded-full bg-canvas px-2.5 py-0.5 text-[10px] font-semibold text-muted tabular-nums">
                     PG offset -{plan.pg_baseline_macros.daily_protein_g}g P/day

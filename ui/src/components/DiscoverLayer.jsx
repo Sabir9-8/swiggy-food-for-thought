@@ -104,13 +104,8 @@ export default function DiscoverLayer({
             <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1.5 rounded-full bg-white/10 px-3.5 py-1 text-[11px] font-bold uppercase tracking-wider text-swiggy-200 ring-1 ring-white/15 backdrop-blur">
                 <Sparkles className="h-3.5 w-3.5 text-swiggy-400" />
-                Swiggy Food for Thought 2.0
+                Swiggy&apos;s MessMate
               </span>
-              {health.gemini_enabled && (
-                <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-500/25 px-3 py-1 text-[11px] font-bold text-indigo-100 ring-1 ring-indigo-400/30">
-                  Gemini AI Curated
-                </span>
-              )}
               {addrTag && (
                 <button
                   type="button"
@@ -124,10 +119,10 @@ export default function DiscoverLayer({
             </div>
 
             <h1 className="font-display text-3xl font-extrabold leading-[1.08] tracking-tight sm:text-5xl xl:text-6xl">
-              Your Swiggy,
+              Your weekly meals,
               <br />
               <span className="bg-gradient-to-r from-swiggy-400 via-amber-300 to-swiggy-500 bg-clip-text text-transparent">
-                planned for the week.
+                planned by MessMate.
               </span>
             </h1>
 

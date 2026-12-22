@@ -156,12 +156,6 @@ export default function ProfileSheet({
                       ? 'Swiggy Live Connected'
                       : 'Swiggy Not Connected'}
                 </span>
-                {health.gemini_enabled && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-indigo-50 px-2.5 py-1 text-[11px] font-bold text-indigo-700 ring-1 ring-indigo-200">
-                    <Sparkles className="h-3 w-3" />
-                    {health.gemini_model || 'Gemini AI'}
-                  </span>
-                )}
               </div>
 
               {!health.use_mock_mcp &&

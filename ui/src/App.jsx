@@ -788,11 +788,20 @@ export default function App() {
             <button
               type="button"
               onClick={() => setActiveLayer('discover')}
-              className="shrink-0 transition hover:scale-105"
-              aria-label="Go to Discover home"
+              className="flex shrink-0 items-center gap-2 transition hover:opacity-90"
+              aria-label="Go to Swiggy's MessMate home"
             >
               <SwiggyPinLogo className="h-9 w-9 sm:h-10 sm:w-10" />
+              <div className="hidden text-left leading-none sm:block">
+                <div className="text-[9px] font-bold uppercase tracking-[0.14em] text-swiggy-600">
+                  Swiggy&apos;s
+                </div>
+                <div className="font-display text-[15px] font-extrabold tracking-tight text-ink">
+                  MessMate
+                </div>
+              </div>
             </button>
+            <span className="hidden h-6 w-px shrink-0 bg-line sm:block" aria-hidden="true" />
             <div className="min-w-0">
               <button
                 type="button"
