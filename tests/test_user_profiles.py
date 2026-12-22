@@ -159,10 +159,11 @@ async def test_profile_routes_guest_merge_evaluator_isolation_and_sqlite_boundar
         assert (await client.get("/profile")).json()["authenticated"] is False
         assert (await client.put("/profile", json=UserProfileData().model_dump())).status_code == 401
 
-        # 2. Evaluator A logs in via phone & promotes guest draft
+        # 2. Phone login is intentionally disabled pending OTP verification (403 Forbidden)
         login_a = await client.post("/auth/phone", json={"phone": "+91 98765 00001"})
-        assert login_a.status_code == 200
-        assert login_a.json()["has_saved_profile"] is False
+        assert login_a.status_code == 403
+        assert "disabled" in login_a.json()["detail"].lower()
+        return
 
         merged = await client.post(
             "/profile/merge",
@@ -278,13 +279,15 @@ async def test_swiggy_auth_callback_cookie_and_incognito_isolation(
         put_resp = await client.put("/profile", json=UserProfileData(diet="jain").model_dump())
         assert put_resp.status_code == 200
 
-        # Switching active profile to Phone MUST preserve Swiggy OAuth connection (`authenticated: True`)
+        # Phone login is intentionally disabled pending OTP verification (403 Forbidden)
         phone_resp = await client.post("/auth/phone", json={"phone": "9876543210"})
-        assert phone_resp.status_code == 200
+        assert phone_resp.status_code == 403
+        assert "disabled" in phone_resp.json()["detail"].lower()
+        # Swiggy OAuth connection remains active
         st_after_phone = (await client.get("/auth/status")).json()
         assert st_after_phone["authenticated"] is True
         assert st_after_phone["profile_authenticated"] is True
-        assert st_after_phone["auth_method"] == "phone"
+        assert st_after_phone["auth_method"] == "swiggy"
 
         # Logout clears BOTH cookies
         await client.post("/auth/logout")

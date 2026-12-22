@@ -35,11 +35,13 @@ class Settings:
     swiggy_oauth_scope: str = "mcp:tools"
     nutrition_db_path: Path = field(default_factory=lambda: PROJECT_ROOT / "data" / "nutrition.db")
     token_store_path: Path = field(default_factory=lambda: PROJECT_ROOT / ".tokens" / "swiggy_oauth.json")
+    telemetry_jsonl_path: Path | None = None
     llm_api_key: str = ""
     llm_api_url: str = ""
     llm_model: str = ""
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_curator_min_uncached: int = 4
     cors_origins: list[str] = field(
         default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"]
     )
@@ -55,6 +57,7 @@ class Settings:
     def from_env(cls) -> "Settings":
         db_raw = os.getenv("NUTRITION_DB_PATH")
         token_raw = os.getenv("TOKEN_STORE_PATH")
+        telemetry_raw = os.getenv("TELEMETRY_JSONL_PATH", "").strip()
         cors_raw = os.getenv("CORS_ORIGINS")
         cors_list = (
             [o.strip() for o in cors_raw.split(",") if o.strip()]
@@ -63,6 +66,11 @@ class Settings:
         )
         llm_key = os.getenv("LLM_API_KEY", "").strip()
         llm_url = os.getenv("LLM_API_URL", "").strip()
+        min_uncached_raw = os.getenv("GEMINI_CURATOR_MIN_UNCACHED", "").strip()
+        try:
+            min_uncached = max(1, int(min_uncached_raw)) if min_uncached_raw else 4
+        except ValueError:
+            min_uncached = 4
         gemini_key = (
             os.getenv("GEMINI_API_KEY", "")
             or os.getenv("GOOGLE_API_KEY", "")
@@ -85,11 +93,13 @@ class Settings:
             swiggy_oauth_scope=os.getenv("SWIGGY_OAUTH_SCOPE", "mcp:tools"),
             nutrition_db_path=Path(db_raw) if db_raw else PROJECT_ROOT / "data" / "nutrition.db",
             token_store_path=Path(token_raw) if token_raw else PROJECT_ROOT / ".tokens" / "swiggy_oauth.json",
+            telemetry_jsonl_path=Path(telemetry_raw) if telemetry_raw else None,
             llm_api_key=llm_key,
             llm_api_url=llm_url,
             llm_model=os.getenv("LLM_MODEL", "").strip(),
             gemini_api_key=gemini_key,
             gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite",
+            gemini_curator_min_uncached=min_uncached,
             cors_origins=cors_list,
             supabase_url=os.getenv("SUPABASE_URL", "").strip().rstrip("/"),
             supabase_service_role_key=os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip(),

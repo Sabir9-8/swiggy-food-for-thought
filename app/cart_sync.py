@@ -85,6 +85,50 @@ async def sync_cart_per_item(
             return "food_fallback", None
         return "available", None
 
+    # Live Instamart: read-first get_cart -> merge -> ONE update_cart -> get_cart verify.
+    # If the first read fails, abort IM writes so we never overwrite an existing cart blindly.
+    im_live_items = [
+        it for it in request.items
+        if (not mcp_client.settings.use_mock_mcp)
+        and it.source != "food"
+        and _validate_cart_item(it, address_id)[0] is None
+    ]
+    existing_im_by_id: dict[str, dict[str, Any]] = {}
+    im_read_failed_err: str | None = None
+    if im_live_items:
+        try:
+            pre_res = await mcp_client.call_tool(
+                mcp_client.settings.swiggy_im_mcp_url,
+                "get_cart",
+                {},
+            )
+            pre_unwrapped = mcp_client._unwrap_tool_result(pre_res)
+            raw_existing = (
+                pre_unwrapped.get("items")
+                if isinstance(pre_unwrapped, dict) and isinstance(pre_unwrapped.get("items"), list)
+                else []
+            )
+            for ex in raw_existing:
+                if not isinstance(ex, dict):
+                    continue
+                ex_spin = str(ex.get("spinId") or ex.get("item_id") or "").strip()
+                if not ex_spin:
+                    continue
+                entry_ex: dict[str, Any] = {
+                    "spinId": ex_spin,
+                    "quantity": max(1, int(ex.get("quantity") or 1)),
+                }
+                if ex.get("skuId"):
+                    entry_ex["skuId"] = str(ex["skuId"])
+                existing_im_by_id[ex_spin] = entry_ex
+        except MCPAuthRequiredError:
+            raise
+        except Exception as exc:
+            im_read_failed_err = f"Aborted write because initial get_cart read failed: {redact_secrets(str(exc))}"
+            logger.warning(im_read_failed_err)
+
+    im_batch_entries: list[tuple[PlanItem, dict[str, Any]]] = []
+
     for item in request.items:
         status, reason = _validate_cart_item(item, address_id)
         if status is not None:
@@ -159,19 +203,29 @@ async def sync_cart_per_item(
                 last_food_restaurant_name = item.restaurant_name
             candidate_im_entry = None
         else:
-            endpoint = mcp_client.settings.swiggy_im_mcp_url
-            tool = "update_cart"
+            if im_read_failed_err is not None:
+                rec_st, orig_ing = _recovery_meta(item, "failed_schema")
+                results.append(
+                    CartSyncItemResult(
+                        item_id=item.item_id,
+                        name=item.name,
+                        source=item.source,
+                        quantity=item.quantity,
+                        status="failed_schema",
+                        recovery_status=rec_st,
+                        original_ingredient=orig_ing,
+                        reason=im_read_failed_err,
+                    )
+                )
+                continue
             candidate_im_entry = {
                 "spinId": item.spin_id or item.item_id,
                 "quantity": int(item.quantity),
             }
             if item.sku_id:
                 candidate_im_entry["skuId"] = item.sku_id
-            # Swiggy IM update_cart replaces the entire cart list, so accumulate accepted items
-            payload = {
-                "selectedAddressId": address_id,
-                "items": [*accepted_im_entries, candidate_im_entry],
-            }
+            im_batch_entries.append((item, candidate_im_entry))
+            continue
 
         try:
             await mcp_client.call_tool(endpoint, tool, payload)
@@ -233,6 +287,68 @@ async def sync_cart_per_item(
                     reason=err_text,
                 )
             )
+
+    # Single merged update_cart call for all live Instamart items
+    if im_batch_entries and im_read_failed_err is None:
+        merged_map: dict[str, dict[str, Any]] = dict(existing_im_by_id)
+        for _it, entry in im_batch_entries:
+            key = entry["spinId"]
+            if key in merged_map:
+                merged_map[key] = {
+                    **merged_map[key],
+                    "quantity": int(merged_map[key]["quantity"]) + int(entry["quantity"]),
+                }
+            else:
+                merged_map[key] = dict(entry)
+        batch_payload = {
+            "selectedAddressId": address_id,
+            "items": list(merged_map.values()),
+        }
+        try:
+            await mcp_client.call_tool(
+                mcp_client.settings.swiggy_im_mcp_url,
+                "update_cart",
+                batch_payload,
+            )
+            has_im = True
+            for it, _entry in im_batch_entries:
+                rec_st, orig_ing = _recovery_meta(it, "added")
+                results.append(
+                    CartSyncItemResult(
+                        item_id=it.item_id,
+                        name=it.name,
+                        source=it.source,
+                        quantity=it.quantity,
+                        status="added",
+                        recovery_status=rec_st,
+                        original_ingredient=orig_ing,
+                        reason="Merged & added via single update_cart call.",
+                    )
+                )
+        except MCPAuthRequiredError:
+            raise
+        except Exception as exc:
+            err_text = redact_secrets(str(exc))
+            err_lower = err_text.lower()
+            st = (
+                "skipped_stock"
+                if any(k in err_lower for k in ("out of stock", "oos", "unavailable", "sold out"))
+                else "failed_schema"
+            )
+            for it, _entry in im_batch_entries:
+                rec_st, orig_ing = _recovery_meta(it, st)
+                results.append(
+                    CartSyncItemResult(
+                        item_id=it.item_id,
+                        name=it.name,
+                        source=it.source,
+                        quantity=it.quantity,
+                        status=st,  # type: ignore[arg-type]
+                        recovery_status=rec_st,
+                        original_ingredient=orig_ing,
+                        reason=err_text,
+                    )
+                )
 
     # Fetch authoritative cart read-back (never place orders!)
     im_cart: dict[str, Any] | None = None

@@ -818,11 +818,16 @@ export default function App() {
                   {selectedAddress?.addressLine
                     ? selectedAddress.addressLine.slice(0, 36)
                     : health.use_mock_mcp
-                      ? 'Mock Sandbox'
+                      ? 'Demo data'
                       : health.authenticated
                         ? 'Swiggy Live MCP'
                         : 'Sign in required'}
                 </span>
+                {health.use_mock_mcp && (
+                  <span className="shrink-0 rounded-full bg-amber-100 px-1.5 py-0.5 text-[9px] font-bold text-amber-900">
+                    Demo data
+                  </span>
+                )}
               </div>
             </div>
           </div>

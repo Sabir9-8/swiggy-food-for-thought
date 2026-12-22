@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -37,7 +38,7 @@ from app.models import (
 )
 from app.nutrition import NutritionResolver
 from app.optimizer import optimize_cart, reroll_plan
-from app.pg_offsets import PG_PRESETS, compute_pg_offsets
+from app.pg_offsets import PG_PRESETS, compute_pg_offsets, parse_custom_pg_menu_with_gemini
 from app.profile_store import (
     SESSION_COOKIE_NAME,
     SWIGGY_COOKIE_NAME,
@@ -52,6 +53,7 @@ from app.profile_store import (
     sign_session_token,
     verify_session_token,
 )
+from app.telemetry import compute_planner_metrics, record_recovery_events
 from app.recipe_planner import (
     build_cart_preview,
     build_recipe_plan,
@@ -269,6 +271,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ):
         try:
             record = await oauth.exchange_code(code=code, state=state)
+            mcp_client.clear_address_cache()
             redirect_target = f"{cfg.ui_redirect_url}/?auth=success" if cfg.ui_redirect_url else "/?auth=success"
             if fmt == "json":
                 resp: JSONResponse | RedirectResponse = JSONResponse(
@@ -294,6 +297,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @application.post("/auth/logout")
     async def auth_logout(request: Request) -> JSONResponse:
         oauth.clear_token()
+        mcp_client.clear_address_cache()
         resp = JSONResponse(
             status_code=200,
             content={"status": "logged_out", "authenticated": False, "profile_authenticated": False},
@@ -304,29 +308,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @application.post("/auth/phone", response_model=PhoneLoginResponse)
     async def phone_login(request: Request, body: PhoneLoginRequest):
-        """Attach an HttpOnly session cookie keyed by HMAC-SHA256 phone hash."""
-        try:
-            account_key = derive_phone_account_key(
-                body.phone, secret=cfg.profile_hash_secret or None
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from None
-
-        store = _get_profile_store()
-        try:
-            existing = await store.get_profile(account_key)
-        except ProfileStoreError as exc:
-            return _profile_store_error_response(exc)
-
-        payload = PhoneLoginResponse(
-            authenticated=True,
-            auth_method="phone",
-            account_key=account_key,
-            has_saved_profile=existing is not None,
+        """Disabled until OTP verification is added."""
+        raise HTTPException(
+            status_code=403,
+            detail="Phone login is disabled pending OTP verification. Sign in with Swiggy OAuth instead.",
         )
-        resp = JSONResponse(status_code=200, content=payload.model_dump())
-        _attach_session_cookie(resp, account_key, cfg, request=request)
-        return resp
 
     @application.get("/profile", response_model=ProfileResponse)
     async def get_user_profile(request: Request):
@@ -525,12 +511,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 detail="A real Swiggy addressId is required before generating a recipe plan in live mode.",
             )
         try:
-            # Step 1: Ground Gemini AI recipes in previously cached REAL Swiggy SKUs for this address
-            # (0 extra live MCP calls; stops Gemini inventing uncached synonyms that trigger HTTP 429)
+            # Step 1: Parse custom PG menu via Gemini (+ SQLite cache) & ground AI recipes
+            pg_preview, _ = (
+                await parse_custom_pg_menu_with_gemini(intake, settings=cfg)
+                if intake.pg_preset == "custom" and intake.pg_custom_description and cfg.gemini_api_key
+                else compute_pg_offsets(intake)
+            )
             ai_recipes = []
             ai_rec_used = False
             if not cfg.use_mock_mcp and cfg.gemini_api_key:
-                pg_preview, _ = compute_pg_offsets(intake)
                 cached_real_skus = mcp_client.get_cached_catalog_for_address(address_id or "")
                 ai_recipes, ai_rec_used = await generate_ai_recipes_with_gemini(
                     intake,
@@ -558,15 +547,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # Step 4: Optionally curate live SKUs with Gemini AI (SQLite cached)
             ai_sku_used = False
             if not cfg.use_mock_mcp and cfg.gemini_api_key and catalog:
-                catalog, ai_sku_used = await curate_catalog_with_gemini(catalog, settings=cfg)
+                catalog, ai_sku_used = await curate_catalog_with_gemini(
+                    catalog,
+                    settings=cfg,
+                    min_uncached_skus=cfg.gemini_curator_min_uncached,
+                )
             # Step 5: Resolve real SKUs & 3-tier macros onto the Reverse-BOM
-            return resolve_recipe_plan_skus(
+            t_resolve = time.perf_counter()
+            resolved_plan = resolve_recipe_plan_skus(
                 draft,
                 catalog=catalog,
                 settings=cfg,
                 queries_used=queries_used,
                 ai_curated=(ai_rec_used or ai_sku_used),
             )
+            resolve_ms = (time.perf_counter() - t_resolve) * 1000.0
+            if resolved_plan.recovery_events:
+                record_recovery_events(
+                    cfg.nutrition_db_path,
+                    resolved_plan.recovery_events,
+                    latency_ms=resolve_ms,
+                    jsonl_path=cfg.telemetry_jsonl_path,
+                )
+            if pg_preview.ai_parsed or pg_preview.provided_staples:
+                resolved_plan = resolved_plan.model_copy(
+                    update={"pg_baseline_macros": pg_preview}
+                )
+            return resolved_plan
         except MCPAuthRequiredError as exc:
             return JSONResponse(
                 status_code=401,
@@ -645,6 +652,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             address_id=payload.address_id or payload.addressId,
             essential_quantities=payload.essential_quantities,
         )
+
+    @application.get("/metrics/planner")
+    async def planner_metrics(window_hours: float = Query(default=24.0, ge=0.1, le=720.0)):
+        """Aggregate-only planner telemetry metrics (zero PII, tokens, or raw reasons)."""
+        return compute_planner_metrics(cfg.nutrition_db_path, window_hours=window_hours)
 
     @application.post("/cart/sync", response_model=CartSyncResponse)
     async def sync_cart(payload: CartSyncRequest):

@@ -214,14 +214,18 @@ async def _call_gemini_json(
     prompt: str,
     settings: Settings,
     http_client: httpx.AsyncClient | None = None,
+    response_schema: dict[str, Any] | None = None,
 ) -> Any:
     url = f"{_GEMINI_BASE}/{settings.gemini_model}:generateContent"
+    gen_config: dict[str, Any] = {
+        "temperature": 0.0,
+        "responseMimeType": "application/json",
+    }
+    if response_schema:
+        gen_config["responseSchema"] = response_schema
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.0,
-            "responseMimeType": "application/json",
-        },
+        "generationConfig": gen_config,
     }
     owns_client = http_client is None
     client = http_client or httpx.AsyncClient(timeout=25.0)
@@ -245,10 +249,13 @@ async def curate_catalog_with_gemini(
     catalog: list[CatalogItem],
     settings: Settings | None = None,
     http_client: httpx.AsyncClient | None = None,
+    *,
+    min_uncached_skus: int = 1,
 ) -> tuple[list[CatalogItem], bool]:
     """Curate raw Swiggy SKUs with Gemini AI + SQLite cache.
 
-    Returns `(curated_items, ai_used_bool)`. Never raises — falls back cleanly if key missing/error.
+    Skips calling Gemini when `len(uncached) < min_uncached_skus` (still applying cached records)
+    to avoid burning tokens / hitting 429s on tiny diffs. Never raises.
     """
     cfg = settings or get_settings()
     if not catalog or not cfg.gemini_api_key:
@@ -258,6 +265,22 @@ async def curate_catalog_with_gemini(
     uncached = [item for item in catalog if item.item_id not in cached]
     new_records: dict[str, dict[str, Any]] = {}
     ai_used = bool(cached)
+
+    # Skip remote Gemini call when too few uncached SKUs exist (apply cached records only)
+    if len(uncached) < max(1, int(min_uncached_skus)):
+        all_records = dict(cached)
+        if not all_records:
+            return catalog, False
+        curated_cached: list[CatalogItem] = []
+        for item in catalog:
+            rec = all_records.get(item.item_id)
+            if not rec:
+                curated_cached.append(item)
+                continue
+            updated = _apply_curation(item, rec)
+            if updated is not None:
+                curated_cached.append(updated)
+        return (curated_cached or catalog), ai_used
 
     # Batch up to 60 uncached SKUs per call (usually just 1 Gemini call per search!)
     for start in range(0, len(uncached), 60):

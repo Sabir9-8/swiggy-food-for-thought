@@ -50,7 +50,7 @@ class StudentIntake(BaseModel):
     goal: GoalType = "maintenance"
     max_cook_minutes_per_day: int = Field(default=20, ge=0, le=180)
     appliances: list[str] = Field(default_factory=lambda: list(DEFAULT_APPLIANCES))
-    allow_food_topup: bool = True
+    allow_food_topup: bool = False
     planner_mode: PlannerMode = "monthly_first_4week_split"
 
     # Explicit overrides (optional)
@@ -86,6 +86,8 @@ class StudentIntake(BaseModel):
         # Normalize lowercase allergies and appliances
         self.allergies = sorted({a.strip().lower() for a in self.allergies if a.strip()})
         self.appliances = [a.strip().lower() for a in self.appliances if a.strip()]
+        if self.goal == "fat_loss" and (self.height_cm is None or self.weight_kg is None):
+            raise ValueError("Height and weight are required for fat_loss goal so BMI safety guardrails can run.")
         return self
 
     @property
@@ -113,6 +115,8 @@ class MacroTotals(BaseModel):
 class PGBaselineMacros(BaseModel):
     preset: PGMealPreset = "none"
     covered_slots: list[MealSlot] = Field(default_factory=list)
+    provided_staples: list[str] = Field(default_factory=list)
+    ai_parsed: bool = False
     included_in_rent: bool = True
     weekly_fee_deducted_inr: float = 0.0
     daily_protein_g: float = 0.0
@@ -210,6 +214,16 @@ class PlanItem(BaseModel):
     total_calories_kcal: float = 0.0
     nutrition_source: str = "reference_db"
     reason: str = ""
+    estimate_variance_pct: Optional[float] = None
+    portion_confidence: Optional[Literal["high", "medium", "low"]] = None
+    effective_cost_inr: Optional[float] = None
+
+    # Optional carryover & cash-vs-amortized cost metadata (backwards-compatible)
+    cash_outflow_inr: Optional[float] = None
+    amortized_cost_inr: Optional[float] = None
+    carryover_from_week: Optional[int] = None
+    carryover_qty_grams: float = 0.0
+    carryover_qty_units: float = 0.0
 
     # Real live Swiggy MCP metadata (optional)
     spin_id: Optional[str] = None
@@ -243,6 +257,11 @@ class WeeklyOrderSlice(BaseModel):
     consumed_protein_g: float = 0.0
     consumed_calories_kcal: float = 0.0
     weekly_protein_pct: float = 0.0
+    cash_outflow_inr: Optional[float] = None
+    amortized_cost_inr: Optional[float] = None
+    carryover_from_weeks: list[int] = Field(default_factory=list)
+    expired_carryover_count: int = 0
+    expired_items: list[str] = Field(default_factory=list)
 
 
 class BMIInfo(BaseModel):
@@ -425,10 +444,20 @@ class BOMItem(BaseModel):
     slot_count: int = 0
     matched_sku: Optional[PlanItem] = None
     nutrition_source: str = "reference_db"
+    estimate_variance_pct: Optional[float] = None
+    portion_confidence: Optional[Literal["high", "medium", "low"]] = None
     stock_status: SKUStockStatus = "in_stock"
     swap_suggestion: Optional[str] = None
     est_weekly_cost_inr: float = 0.0
     est_monthly_cost_inr: float = 0.0
+    carryover_qty_grams: float = 0.0
+    carryover_qty_units: float = 0.0
+    carryover_from_week: Optional[int] = None
+    carryover_expired: bool = False
+    net_needed_grams: Optional[float] = None
+    net_needed_units: Optional[float] = None
+    cash_outflow_inr: Optional[float] = None
+    amortized_cost_inr: Optional[float] = None
 
     @field_validator("protein_bucket", mode="before")
     @classmethod
@@ -519,6 +548,9 @@ class RecipePlan(BaseModel):
     recovery_summary: dict[str, int] = Field(default_factory=dict)
     queries_used: list[str] = Field(default_factory=list)
     ai_curated: bool = False
+    pool_metadata: Optional[dict[str, Any]] = None
+    expired_carryover_count: int = 0
+    expired_items: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -572,7 +604,7 @@ class UserProfileData(BaseModel):
     goal: GoalType = "maintenance"
     max_cook_minutes_per_day: int = Field(default=20, ge=0, le=180)
     appliances: list[str] = Field(default_factory=lambda: list(DEFAULT_APPLIANCES))
-    allow_food_topup: bool = True
+    allow_food_topup: bool = False
     planner_mode: PlannerMode = "monthly_first_4week_split"
     target_daily_protein_g: Optional[float] = Field(default=None, gt=0)
     target_daily_calories_kcal: Optional[float] = Field(default=None, gt=0)

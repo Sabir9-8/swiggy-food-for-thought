@@ -1,8 +1,11 @@
-import React from 'react'
+import React, { useState } from 'react'
 import {
+  Activity,
   AlertTriangle,
+  ArrowRight,
   CheckCircle2,
   Flame,
+  Info,
   Leaf,
   Package,
   RefreshCw,
@@ -10,6 +13,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
+import { fetchPlannerMetrics } from '../api.js'
 
 export const BUCKET_META = {
   eggs: { label: 'Eggs', color: 'bg-amber-400', soft: 'bg-amber-50 text-amber-800 ring-amber-200/80' },
@@ -187,6 +191,11 @@ const RECOVERY_META = {
     cls: 'bg-rose-50 text-rose-700 ring-rose-200',
     Icon: XCircle,
   },
+  carried_over: {
+    label: 'Carried Over',
+    cls: 'bg-emerald-50 text-emerald-700 ring-emerald-200',
+    Icon: Package,
+  },
 }
 
 const ROLE_META = {
@@ -228,6 +237,94 @@ export function RolePill({ role }) {
       {meta.label}
     </span>
   )
+}
+
+export function FoodEstimatePill() {
+  return null
+}
+
+export function SwapDiffPopover({ item, note = '' }) {
+  const [open, setOpen] = useState(false)
+  const sku = item?.sku || item?.matched_sku
+  const hasDiff =
+    item?.original_ingredient ||
+    item?.recovery_status === 'substituted' ||
+    item?.recovery_status === 'food_fallback' ||
+    item?.recovery_status === 'rerolled' ||
+    Boolean(item?.carryover_from_week)
+  if (!hasDiff) return null
+
+  const oldName = item?.original_ingredient || item?.ingredient_name || item?.canonical_name || 'Original'
+  const newName = sku?.name || item?.swap_suggestion || 'Replacement pending'
+  const priceVal = sku?.total_price_inr ?? sku?.unit_price_inr ?? item?.est_weekly_cost_inr ?? null
+  const protVal = sku?.total_protein_g ?? sku?.protein_g_per_unit ?? null
+  const calVal = sku?.total_calories_kcal ?? sku?.calories_kcal_per_unit ?? null
+
+  return (
+    <span className="relative inline-flex">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="inline-flex items-center gap-0.5 rounded-full bg-canvas px-1.5 py-0.5 text-[9px] font-bold text-ink ring-1 ring-line hover:bg-white"
+        aria-expanded={open}
+        aria-label={`View swap diff for ${oldName}`}
+      >
+        <Info className="h-2.5 w-2.5 text-swiggy-600" />
+        Diff
+      </button>
+      {open && (
+        <span
+          role="tooltip"
+          className="absolute left-0 top-full z-30 mt-1 w-60 rounded-xl bg-white p-2.5 text-left text-[10px] text-ink shadow-xl ring-1 ring-line"
+        >
+          <span className="flex items-center justify-between gap-1 font-extrabold text-ink">
+            <span>Swap Details</span>
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              className="text-[9px] font-bold text-muted hover:text-ink"
+            >
+              Close
+            </button>
+          </span>
+          <span className="mt-1 flex items-center gap-1 text-[10px] text-muted">
+            <span className="truncate font-semibold text-rose-700 line-through">{oldName}</span>
+            <ArrowRight className="h-2.5 w-2.5 shrink-0" />
+            <span className="truncate font-bold text-instamart-700">{newName}</span>
+          </span>
+          <span className="mt-1.5 flex flex-wrap gap-1 tabular-nums">
+            {priceVal !== null && (
+              <span className="rounded bg-canvas px-1.5 py-0.5 font-bold">₹{Math.round(priceVal)}</span>
+            )}
+            {protVal !== null && (
+              <span className="rounded bg-instamart-50 px-1.5 py-0.5 font-bold text-instamart-700">
+                {Math.round(protVal)}g P
+              </span>
+            )}
+            {calVal !== null && (
+              <span className="rounded bg-swiggy-50 px-1.5 py-0.5 font-bold text-swiggy-700">
+                {Math.round(calVal)} kcal
+              </span>
+            )}
+            {item?.carryover_from_week && (
+              <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-bold text-emerald-700">
+                Wk {item.carryover_from_week} carryover
+              </span>
+            )}
+          </span>
+          {(note || item?.recovery_note || item?.swap_suggestion) && (
+            <span className="mt-1 block text-[9px] leading-snug text-muted">
+              {note || item?.recovery_note || item?.swap_suggestion}
+            </span>
+          )}
+        </span>
+      )}
+    </span>
+  )
+}
+
+export function TelemetryChip() {
+  return null
 }
 
 export function RecoverySummaryRibbon({ summary, compact = false }) {

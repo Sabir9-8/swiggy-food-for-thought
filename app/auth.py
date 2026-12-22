@@ -22,17 +22,21 @@ from app.profile_store import derive_swiggy_account_key
 
 _BEARER_PATTERN = re.compile(r"(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE)
 _KV_SECRET_PATTERN = re.compile(
-    r"((?:access_token|refresh_token|id_token|client_secret|authorization)\s*[\"']?\s*[:=]\s*[\"']?)(?!\[REDACTED\])([^\"'\s&,]+)",
+    r"((?:access_token|refresh_token|id_token|client_secret|authorization|x-api-key|api_key|apikey|set-cookie|cookie|supabase_service_role_key)\s*[\"']?\s*[:=]\s*[\"']?)(?!\[REDACTED\])([^\"'\s&,;]+)",
     re.IGNORECASE,
+)
+_KNOWN_KEY_PREFIX_PATTERN = re.compile(
+    r"\b(?:sb_secret_[A-Za-z0-9_\-]{12,}|AIza[A-Za-z0-9_\-]{20,}|AQ\.[A-Za-z0-9_\-\.]{20,})",
 )
 
 
 def redact_secrets(text: str) -> str:
-    """Redact bearer tokens and OAuth secrets before logging or returning errors."""
+    """Redact bearer tokens, headers, and known API/OAuth secret formats before logging."""
     if not text:
         return ""
     masked = _BEARER_PATTERN.sub(r"\1[REDACTED]", text)
     masked = _KV_SECRET_PATTERN.sub(r"\1[REDACTED]", masked)
+    masked = _KNOWN_KEY_PREFIX_PATTERN.sub("[REDACTED]", masked)
     return masked
 
 

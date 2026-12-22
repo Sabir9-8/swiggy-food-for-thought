@@ -16,6 +16,7 @@ from app.config import Settings, get_settings
 from app.models import CatalogItem, StudentIntake
 from app.nutrition import NutritionResolver
 from app.taxonomy import count_egg_units, extract_weight_grams, normalize_protein_bucket
+from app.telemetry import parse_retry_after_ms, record_mcp_response
 from data.seed_nutrition import MOCK_CATALOG
 
 logger = logging.getLogger(__name__)
@@ -173,11 +174,19 @@ class SwiggyMCPClient:
         if not allow_stale and now > float(expires_at):
             return None
         try:
-            return json.loads(raw_json)
+            parsed = json.loads(raw_json)
         except Exception:
             return None
+        # Never serve poisoned MCP error envelopes from cache
+        if isinstance(parsed, dict) and parsed.get("success") is False:
+            return None
+        return parsed
 
     def _cache_set(self, key: str, payload: Any, ttl_seconds: int) -> None:
+        # Never cache MCP error envelopes (e.g. HTTP 200 with {"success": false, "error": ...})
+        if isinstance(payload, dict) and payload.get("success") is False:
+            logger.debug("Skipping mcp_response_cache write for error payload on %s", key)
+            return
         now = time.time()
         with sqlite3.connect(str(self.settings.nutrition_db_path)) as conn:
             conn.execute(
@@ -192,6 +201,16 @@ class SwiggyMCPClient:
                 (key, json.dumps(payload), now, now + ttl_seconds),
             )
             conn.commit()
+
+    def clear_address_cache(self) -> int:
+        """Invalidate cached Swiggy addresses and MCP session IDs when accounts change."""
+        self._sessions.clear()
+        with sqlite3.connect(str(self.settings.nutrition_db_path)) as conn:
+            cur = conn.execute(
+                "DELETE FROM mcp_response_cache WHERE cache_key = 'real_addresses_v1' OR cache_key LIKE 'real_addresses_v2::%'"
+            )
+            conn.commit()
+            return cur.rowcount
 
     @staticmethod
     def _parse_mcp_response(resp: httpx.Response) -> dict[str, Any]:
@@ -250,7 +269,22 @@ class SwiggyMCPClient:
                 }
                 if endpoint_url in self._sessions:
                     headers["Mcp-Session-Id"] = self._sessions[endpoint_url]
+                t0 = time.perf_counter()
                 resp = await client.post(endpoint_url, json=rpc_body, headers=headers)
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                retry_after_ms = parse_retry_after_ms(
+                    resp.headers.get("retry-after") or resp.headers.get("Retry-After")
+                )
+                record_mcp_response(
+                    self.settings.nutrition_db_path,
+                    endpoint_url=endpoint_url,
+                    tool_name=tool_name,
+                    status_code=resp.status_code,
+                    latency_ms=latency_ms,
+                    retry_after_ms=retry_after_ms,
+                    reason=(f"HTTP {resp.status_code}" if resp.status_code >= 400 else None),
+                    jsonl_path=self.settings.telemetry_jsonl_path,
+                )
                 session_id = resp.headers.get("mcp-session-id") or resp.headers.get("Mcp-Session-Id")
                 if session_id:
                     self._sessions[endpoint_url] = session_id
@@ -320,7 +354,9 @@ class SwiggyMCPClient:
                 }
             ]
 
-        cache_key = "real_addresses_v1"
+        tok = self.oauth.load_token()
+        account_scope = (tok.account_key if tok and tok.account_key else "anon")
+        cache_key = f"real_addresses_v2::{account_scope}"
         cached = self._cache_get(cache_key)
         if isinstance(cached, list) and cached:
             return cached

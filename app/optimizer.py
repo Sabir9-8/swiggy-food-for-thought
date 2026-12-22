@@ -32,6 +32,7 @@ from app.taxonomy import (
     SPREAD_NUT_REGEX,
     VEGGIE_REGEX,
     count_egg_units,
+    get_human_caps,
     has_egg_reference,
     normalize_protein_bucket,
     text_matches_allergen,
@@ -274,24 +275,20 @@ def _item_compatible(item: CatalogItem, intake: StudentIntake, excluded_ids: set
 
 def _item_max_qty(item: CatalogItem, *, horizon_days: int) -> int:
     is_monthly = horizon_days >= 28
+    caps = get_human_caps(horizon_days=horizon_days)
     if _is_pantry_seasoning(item):
         return 1
     if _is_dairy_dessert_or_junk(item):
         return 1
     if _is_egg_sku(item):
         units = max(1, _egg_units_per_pack(item))
-        egg_cap = 72 if is_monthly else 18
-        return max(1, egg_cap // units)
+        return max(1, int(caps.eggs_units) // units)
     if _is_soya_sku(item):
         grams = item.pack_grams if item.pack_grams > 0 else 200.0
-        gram_cap = 1000.0 if is_monthly else 250.0
-        pack_cap = 4 if is_monthly else 1
-        return max(1, min(pack_cap, int(gram_cap // grams)))
+        return max(1, min(caps.soya_packs, int(caps.soya_grams // grams)))
     if _is_dal_or_pulse(item):
         grams = item.pack_grams if item.pack_grams > 0 else 500.0
-        gram_cap = 1500.0 if is_monthly else 500.0
-        pack_cap = 3 if is_monthly else 1
-        return max(1, min(pack_cap, int(gram_cap // grams)))
+        return max(1, min(caps.dal_packs, int(caps.dal_grams // grams)))
     if _is_bread(item):
         return 3 if is_monthly else 1
     if _is_rice_or_grain(item):
@@ -331,8 +328,9 @@ def _global_cap_ok(
         return False
     if _is_dairy_dessert_or_junk(item):
         return False
+    caps = get_human_caps(horizon_days=horizon_days)
     if _is_egg_sku(item):
-        max_eggs = 72 if is_monthly else 18
+        max_eggs = int(caps.eggs_units)
         current_eggs = sum(
             _egg_units_per_pack(catalog_map[iid]) * qty
             for iid, qty in counts.items()
@@ -341,8 +339,8 @@ def _global_cap_ok(
         if current_eggs + _egg_units_per_pack(item) > max_eggs:
             return False
     if _is_soya_sku(item):
-        max_grams = 1000.0 if is_monthly else 250.0
-        max_packs = 4 if is_monthly else 1
+        max_grams = caps.soya_grams
+        max_packs = caps.soya_packs
         current_packs = sum(qty for iid, qty in counts.items() if _is_soya_sku(catalog_map[iid]))
         current_grams = sum(
             (catalog_map[iid].pack_grams or 200.0) * qty
@@ -352,10 +350,19 @@ def _global_cap_ok(
         add_grams = item.pack_grams or 200.0
         if current_packs + 1 > max_packs or current_grams + add_grams > max_grams + 1e-6:
             return False
+    if _is_raw_meat_fish(item):
+        current_meat_grams = sum(
+            (catalog_map[iid].pack_grams or 500.0) * qty
+            for iid, qty in counts.items()
+            if _is_raw_meat_fish(catalog_map[iid])
+        )
+        add_grams = item.pack_grams or 500.0
+        if current_meat_grams + add_grams > caps.meat_fish_grams + 1e-6:
+            return False
     if _is_dal_or_pulse(item):
         # Global cap across ALL brands of dal/pulses (never 14 kg of moong dal!)
-        max_grams = 1500.0 if is_monthly else 500.0
-        max_packs = 3 if is_monthly else 1
+        max_grams = caps.dal_grams
+        max_packs = caps.dal_packs
         current_packs = sum(qty for iid, qty in counts.items() if _is_dal_or_pulse(catalog_map[iid]))
         current_grams = sum(
             (catalog_map[iid].pack_grams or 500.0) * qty
@@ -877,10 +884,13 @@ def _build_weekly_splits(
 
     slices: list[WeeklyOrderSlice] = []
     sum_order_cost = 0.0
+    sum_amortized_cost = 0.0
     sum_order_p = 0.0
     sum_order_c = 0.0
     sum_cons_p = 0.0
     sum_cons_c = 0.0
+    total_bulk_cost = round(sum(i.total_price_inr for i in week_items[0] if i.storage_kind == "bulk_shelf_stable"), 2)
+    has_w1_bulk_carryover = total_bulk_cost > 0
 
     for w in range(4):
         items_w = week_items[w]
@@ -889,26 +899,30 @@ def _build_weekly_splits(
         im_w = [i for i in items_w if i.source == "instamart"]
         food_w = [i for i in items_w if i.source == "food"]
 
+        bulk_cost = round(sum(i.total_price_inr for i in bulk_w), 2)
+        perish_cost = round(sum(i.total_price_inr for i in perish_w), 2)
         if w < 3:
             w_cost = round(sum(i.total_price_inr for i in items_w), 2)
+            w_amortized = round(perish_cost + (total_bulk_cost / 4.0), 2)
             w_order_p = round(sum(i.total_protein_g for i in items_w), 1)
             w_order_c = round(sum(i.total_calories_kcal for i in items_w), 1)
             w_cons_p = round(consumed_protein[w], 1)
             w_cons_c = round(consumed_calories[w], 1)
             sum_order_cost += w_cost
+            sum_amortized_cost += w_amortized
             sum_order_p += w_order_p
             sum_order_c += w_order_c
             sum_cons_p += w_cons_p
             sum_cons_c += w_cons_c
         else:
             w_cost = round(monthly_total_cost - sum_order_cost, 2)
+            w_amortized = round(monthly_total_cost - sum_amortized_cost, 2)
             w_order_p = round(monthly_total_protein - sum_order_p, 1)
             w_order_c = round(monthly_total_calories - sum_order_c, 1)
             w_cons_p = round(monthly_total_protein - sum_cons_p, 1)
             w_cons_c = round(monthly_total_calories - sum_cons_c, 1)
 
-        bulk_cost = round(sum(i.total_price_inr for i in bulk_w), 2)
-        perish_cost = round(sum(i.total_price_inr for i in perish_w), 2)
+        carry_weeks = [1] if (w > 0 and has_w1_bulk_carryover) else []
         wk_pct = (
             round((w_cons_p / weekly_protein_target_g) * 100.0, 1)
             if weekly_protein_target_g > 0
@@ -932,6 +946,9 @@ def _build_weekly_splits(
                 consumed_protein_g=w_cons_p,
                 consumed_calories_kcal=w_cons_c,
                 weekly_protein_pct=wk_pct,
+                cash_outflow_inr=w_cost,
+                amortized_cost_inr=w_amortized,
+                carryover_from_weeks=carry_weeks,
             )
         )
     return slices

@@ -131,7 +131,10 @@ TREE_NUT_REGEX = re.compile(
 )
 SHELLFISH_REGEX = re.compile(r"\b(?:prawn|prawns|shrimp|crab|lobster|shellfish)\b", re.IGNORECASE)
 
-SOYA_ITEM_REGEX = re.compile(r"\b(?:soya|soy|nutrela)\s*(?:chunks?|granules?|mini)?\b", re.IGNORECASE)
+SOYA_ITEM_REGEX = re.compile(
+    r"\b(?:(?:soya|soy)\s+(?:chunks?|granules?|mini\s+chunks?|nuggets?)|nutrela)\b",
+    re.IGNORECASE,
+)
 SPREAD_NUT_REGEX = re.compile(
     r"\b(?:peanut\s+butter|almond\s+butter|spread|almonds|cashews|walnuts|mixed\s+nuts|badam|kaju|trail\s+mix)\b",
     re.IGNORECASE,
@@ -233,7 +236,7 @@ INGREDIENT_ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
     "apple": ("apple", "apples", "seb", "shimla apple"),
     "paneer": ("paneer", "panner", "cottage cheese", "high protein paneer", "malai paneer"),
     "tofu": ("tofu", "soy paneer", "firm tofu"),
-    "soya": ("soya", "soya chunks", "soy chunks", "nutrela"),
+    "soya": ("soya chunks", "soy chunks", "soya granules", "soya mini chunks", "soya nuggets", "nutrela"),
     "moong_dal": ("moong dal", "yellow moong dal", "green gram", "split moong"),
     "toor_dal": ("toor dal", "arhar dal", "pigeon pea"),
     "roasted_chana": ("roasted chana", "bhuna chana", "split roasted gram"),
@@ -248,7 +251,7 @@ INGREDIENT_ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
     "fish": ("fish", "rohu", "rohu fish", "catla", "salmon", "fresh fish"),
     "chicken": ("chicken", "chicken breast", "chicken curry cut", "boneless chicken", "skinless chicken"),
     "milk": ("milk", "toned milk", "double toned milk", "taaza"),
-    "soy_milk": ("soy milk", "soya milk", "sofit"),
+    "soy_milk": ("soy milk", "soya milk", "soya drink", "soy drink", "soya beverage", "soy beverage", "sofit"),
     "sprouts": ("sprouts", "moong sprouts", "green moong sprouts"),
     "peanut_butter": ("peanut butter", "natural peanut butter", "unsweetened peanut butter"),
     "almonds": ("almonds", "badam", "california almonds"),
@@ -277,6 +280,9 @@ def matching_alias_groups(text: str) -> set[str]:
     for canon, pattern in _COMPILED_ALIAS_PATTERNS.items():
         if pattern.search(cleaned):
             hits.add(canon)
+    # Soy beverages/drinks must never collide with solid cooking soya chunks
+    if "soy_milk" in hits:
+        hits.discard("soya")
     return hits
 
 
@@ -287,4 +293,43 @@ def matches_same_alias_group(name_a: str, name_b: str) -> bool:
         return False
     groups_b = matching_alias_groups(name_b)
     return bool(groups_a & groups_b)
+
+
+# --- Shared Human Weekly/Monthly Consumption Caps (single source of truth) ---
+
+from dataclasses import dataclass as _dataclass  # noqa: E402
+
+
+@_dataclass(frozen=True, slots=True)
+class HumanCaps:
+    """Safe human consumption limits shared by optimizer.py and recipe_planner.py."""
+
+    eggs_units: float
+    soya_grams: float
+    soya_packs: int
+    meat_fish_grams: float
+    dal_grams: float
+    dal_packs: int
+    paneer_tofu_grams: float
+    bread_units: float
+
+
+def get_human_caps(*, horizon_days: int, tight_budget: bool = False) -> HumanCaps:
+    """Return horizon-scaled human consumption caps (horizon_days is required keyword-only)."""
+    weeks = 4.0 if horizon_days >= 28 else max(1.0, float(horizon_days) / 7.0)
+    is_monthly = horizon_days >= 28
+    weekly_eggs = 24.0 if tight_budget else 18.0
+    weekly_soya_g = 350.0 if tight_budget else 250.0
+    weekly_dal_g = 650.0 if tight_budget else 520.0
+    weekly_paneer_g = 800.0 if tight_budget else 650.0
+    return HumanCaps(
+        eggs_units=weekly_eggs * weeks,
+        soya_grams=weekly_soya_g * weeks,
+        soya_packs=4 if is_monthly else 1,
+        meat_fish_grams=1000.0 * weeks,
+        dal_grams=(1500.0 if is_monthly and not tight_budget else weekly_dal_g * weeks),
+        dal_packs=3 if is_monthly else 1,
+        paneer_tofu_grams=weekly_paneer_g * weeks,
+        bread_units=16.0 * weeks,
+    )
 

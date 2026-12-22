@@ -34,6 +34,7 @@ from app.bom_recovery import (
     is_anchor_protein_ingredient,
     summarize_recovery,
 )
+from app.carryover import CarryoverEntry, apply_carryover_to_bom
 from app.config import Settings
 from app.mcp_client import _has_cooking_capability
 from app.models import (
@@ -62,6 +63,7 @@ from app.taxonomy import (
     JAIN_FORBIDDEN_REGEX,
     MEAT_REGEX,
     NON_FOOD_REGEX,
+    get_human_caps,
     has_egg_reference,
     matches_same_alias_group,
     matching_alias_groups,
@@ -227,10 +229,13 @@ def _check_ingredient_caps(
     tight_budget: bool = False,
 ) -> bool:
     """Enforce realistic human weekly caps across aggregated recipe ingredients."""
-    egg_cap = 24.0 if tight_budget else 18.0
-    soya_cap = 350.0 if tight_budget else 250.0
-    dal_cap = 650.0 if tight_budget else 520.0
-    paneer_cap = 800.0 if tight_budget else 650.0
+    caps = get_human_caps(horizon_days=7, tight_budget=tight_budget)
+    egg_cap = caps.eggs_units
+    soya_cap = caps.soya_grams
+    dal_cap = caps.dal_grams
+    paneer_cap = caps.paneer_tofu_grams
+    meat_fish_cap = caps.meat_fish_grams
+    bread_cap = caps.bread_units
     for ing in recipe.ingredients:
         key = ing.canonical_name.lower()
         if ing.is_essential:
@@ -245,10 +250,10 @@ def _check_ingredient_caps(
             if ing_totals_g[key] + ing.qty_grams > dal_cap:
                 return False
         if "bread" in key:
-            if ing_totals_units[key] + ing.unit_count > 16.0:
+            if ing_totals_units[key] + ing.unit_count > bread_cap:
                 return False
         if any(t in key for t in ("chicken", "fish", "rohu")) and ing.storage_kind != "food_topup":
-            if ing_totals_g[key] + ing.qty_grams > 1000.0:
+            if ing_totals_g[key] + ing.qty_grams > meat_fish_cap:
                 return False
         if "paneer" in key or "tofu" in key:
             if ing_totals_g[key] + ing.qty_grams > paneer_cap:
@@ -534,6 +539,20 @@ def _match_sku_for_bom(
         if bom.storage_kind != "food_topup" and sku.source == "food":
             return False
         low = f"{sku.name} {sku.brand}".lower()
+        t_low = bom.canonical_name.lower()
+        # Hard anti-confusion guards: never swap soy/plant milk for dairy milk or peanut butter for butter!
+        is_plant_milk_sku = bool(re.search(r"\b(?:soy|soya|almond|oat|sofit|coconut)\s*(?:milk|drink|beverage)\b", low))
+        is_plant_milk_target = bool(re.search(r"\b(?:soy|soya|almond|oat|sofit|coconut)\s*(?:milk|drink|beverage)\b", t_low))
+        if "milk" in t_low and not is_plant_milk_target and is_plant_milk_sku:
+            return False
+        if is_plant_milk_target and not is_plant_milk_sku:
+            return False
+        is_nut_butter_sku = bool(re.search(r"\b(?:peanut|almond|cashew|hazelnut|walnut|seed)\s+butter\b", low))
+        is_nut_butter_target = bool(re.search(r"\b(?:peanut|almond|cashew|hazelnut|walnut|seed)\s+butter\b", t_low))
+        if "butter" in t_low and not is_nut_butter_target and is_nut_butter_sku:
+            return False
+        if is_nut_butter_target and not is_nut_butter_sku:
+            return False
         tags = {t.lower() for t in sku.diet_tags}
         if intake.diet == "veg":
             if EGG_REGEX.search(low) or MEAT_REGEX.search(low) or FISH_REGEX.search(low):
@@ -675,27 +694,54 @@ def _match_sku_for_bom(
 def _rebuild_carts_from_boms(
     bom_items: list[BOMItem],
     essential_quantities: dict[str, int] | None = None,
+    carryover_map: dict[str, CarryoverEntry] | dict[str, dict] | None = None,
+    *,
+    current_week: int = 1,
+    pg_provided_staples: list[str] | set[str] | None = None,
 ) -> tuple[list[PlanItem], list[PlanItem]]:
     """Build merged weekly & monthly cart item lists containing ONLY in-stock recoverable SKUs.
 
     Cooking essentials (`bom.is_essential`) stay listed in `bom_items` with matched SKUs,
     but default to qty=0 ("already in pantry") so they don't eat into the weekly food budget
     until the student explicitly increments them via `essential_quantities`.
+
+    When `carryover_map` is provided, computes `net_needed_qty = max(0, bom_qty - carryover_qty)`
+    BEFORE sizing packs, separating `cash_outflow_inr` from `amortized_cost_inr`.
     """
     ess_qty_map = essential_quantities or {}
     weekly_cart_map: dict[str, PlanItem] = {}
     monthly_cart_map: dict[str, PlanItem] = {}
 
+    pg_staple_set = {str(s).strip().lower().replace("_", " ") for s in (pg_provided_staples or ()) if str(s).strip()}
+
     for bom in bom_items:
         sku = bom.matched_sku
         if sku is None or not sku.in_stock or bom.recovery_status == "dropped":
             continue
+        if pg_staple_set and not bom.is_essential:
+            if any(matches_same_alias_group(bom.canonical_name, st) for st in pg_staple_set):
+                bom.weekly_packs = 0
+                bom.monthly_packs = 0
+                bom.est_weekly_cost_inr = 0.0
+                bom.est_monthly_cost_inr = 0.0
+                bom.cash_outflow_inr = 0.0
+                bom.recovery_note = "Provided by PG menu — skipped duplicate buy"
+                continue
+        net_g, net_u, src_week = apply_carryover_to_bom(
+            bom,
+            carryover_map,
+            current_week=current_week,
+        )
+        pack_g = max(sku.pack_grams or bom.pack_grams, 1.0)
+        amort_wk = round((bom.required_grams / pack_g) * sku.unit_price_inr, 2) if bom.required_grams > 0 else sku.unit_price_inr
         if bom.is_essential:
             requested_qty = int(ess_qty_map.get(bom.bom_id, 0) or 0)
             bom.weekly_packs = 1
             bom.est_weekly_cost_inr = sku.unit_price_inr
             bom.monthly_packs = 1
             bom.est_monthly_cost_inr = sku.unit_price_inr
+            bom.amortized_cost_inr = amort_wk
+            bom.cash_outflow_inr = round(sku.unit_price_inr * requested_qty, 2) if requested_qty > 0 else 0.0
             if requested_qty <= 0:
                 continue
             wk_item = sku.model_copy(
@@ -704,22 +750,61 @@ def _rebuild_carts_from_boms(
                     "total_price_inr": round(sku.unit_price_inr * requested_qty, 2),
                     "total_protein_g": round(sku.protein_g_per_unit * requested_qty, 1),
                     "total_calories_kcal": round(sku.calories_kcal_per_unit * requested_qty, 1),
+                    "cash_outflow_inr": round(sku.unit_price_inr * requested_qty, 2),
+                    "amortized_cost_inr": amort_wk,
+                    "carryover_from_week": src_week,
+                    "carryover_qty_grams": bom.carryover_qty_grams,
+                    "carryover_qty_units": bom.carryover_qty_units,
                 }
             )
             weekly_cart_map[sku.item_id] = wk_item
             monthly_cart_map[sku.item_id] = wk_item
             continue
         if bom.storage_kind == "food_topup" or sku.source == "food":
+            wk_qty = sku.quantity
             mo_qty = sku.quantity * 4
         else:
-            mo_qty = max(
-                sku.quantity,
-                min(6, math.ceil((bom.required_grams * 4.0) / max(sku.pack_grams or bom.pack_grams, 1.0))),
-            )
-        bom.weekly_packs = sku.quantity
-        bom.est_weekly_cost_inr = sku.total_price_inr
+            if carryover_map is not None:
+                if bom.required_units > 0 and net_u <= 0:
+                    wk_qty = 0
+                elif bom.required_grams > 0 and net_g <= 0:
+                    wk_qty = 0
+                else:
+                    wk_qty = max(1, math.ceil(net_g / pack_g)) if net_g > 0 else sku.quantity
+                monthly_net_g = max(0.0, (bom.required_grams * 4.0) - bom.carryover_qty_grams)
+                mo_qty = (
+                    0
+                    if (bom.required_grams > 0 and monthly_net_g <= 0)
+                    else max(wk_qty, min(6, math.ceil(monthly_net_g / pack_g)))
+                )
+            else:
+                wk_qty = sku.quantity
+                mo_qty = max(
+                    sku.quantity,
+                    min(6, math.ceil((bom.required_grams * 4.0) / pack_g)),
+                )
+        bom.weekly_packs = wk_qty
+        bom.est_weekly_cost_inr = round(sku.unit_price_inr * wk_qty, 2)
         bom.monthly_packs = mo_qty
         bom.est_monthly_cost_inr = round(sku.unit_price_inr * mo_qty, 2)
+        bom.cash_outflow_inr = bom.est_weekly_cost_inr
+        bom.amortized_cost_inr = amort_wk
+        if wk_qty <= 0:
+            continue
+        if wk_qty != sku.quantity or carryover_map is not None:
+            sku = sku.model_copy(
+                update={
+                    "quantity": wk_qty,
+                    "total_price_inr": bom.est_weekly_cost_inr,
+                    "total_protein_g": round(sku.protein_g_per_unit * wk_qty, 1),
+                    "total_calories_kcal": round(sku.calories_kcal_per_unit * wk_qty, 1),
+                    "cash_outflow_inr": bom.cash_outflow_inr,
+                    "amortized_cost_inr": amort_wk,
+                    "carryover_from_week": src_week,
+                    "carryover_qty_grams": bom.carryover_qty_grams,
+                    "carryover_qty_units": bom.carryover_qty_units,
+                }
+            )
 
         if sku.item_id in weekly_cart_map:
             prev = weekly_cart_map[sku.item_id]
@@ -735,27 +820,28 @@ def _rebuild_carts_from_boms(
         else:
             weekly_cart_map[sku.item_id] = sku
 
-        mo_item = sku.model_copy(
-            update={
-                "quantity": mo_qty,
-                "total_price_inr": round(sku.unit_price_inr * mo_qty, 2),
-                "total_protein_g": round(sku.protein_g_per_unit * mo_qty, 1),
-                "total_calories_kcal": round(sku.calories_kcal_per_unit * mo_qty, 1),
-            }
-        )
-        if sku.item_id in monthly_cart_map:
-            prev_m = monthly_cart_map[sku.item_id]
-            merged_m = prev_m.quantity + mo_qty
-            monthly_cart_map[sku.item_id] = prev_m.model_copy(
+        if mo_qty > 0:
+            mo_item = sku.model_copy(
                 update={
-                    "quantity": merged_m,
-                    "total_price_inr": round(prev_m.unit_price_inr * merged_m, 2),
-                    "total_protein_g": round(prev_m.protein_g_per_unit * merged_m, 1),
-                    "total_calories_kcal": round(prev_m.calories_kcal_per_unit * merged_m, 1),
+                    "quantity": mo_qty,
+                    "total_price_inr": round(sku.unit_price_inr * mo_qty, 2),
+                    "total_protein_g": round(sku.protein_g_per_unit * mo_qty, 1),
+                    "total_calories_kcal": round(sku.calories_kcal_per_unit * mo_qty, 1),
                 }
             )
-        else:
-            monthly_cart_map[sku.item_id] = mo_item
+            if sku.item_id in monthly_cart_map:
+                prev_m = monthly_cart_map[sku.item_id]
+                merged_m = prev_m.quantity + mo_qty
+                monthly_cart_map[sku.item_id] = prev_m.model_copy(
+                    update={
+                        "quantity": merged_m,
+                        "total_price_inr": round(prev_m.unit_price_inr * merged_m, 2),
+                        "total_protein_g": round(prev_m.protein_g_per_unit * merged_m, 1),
+                        "total_calories_kcal": round(prev_m.calories_kcal_per_unit * merged_m, 1),
+                    }
+                )
+            else:
+                monthly_cart_map[sku.item_id] = mo_item
 
     return list(weekly_cart_map.values()), list(monthly_cart_map.values())
 
@@ -1967,31 +2053,60 @@ def build_recipe_plan(
                 else 1.0
             )
             target_scale = max(desired_cal_scale, desired_prot_scale)
-            scale = max(1.0, min(1.75, target_scale, max_prot_scale, max_budget_scale))
-            if scale > 1.03:
+            # Enforce shared 250g/wk soya chunks cap during portion scaling
+            cur_soya_g = sum(
+                ing.qty_grams
+                for idx in non_pg_cookable_indices
+                for ing in matrix[idx].ingredients
+                if not ing.is_essential and "soya" in ing.canonical_name.lower()
+            )
+            max_soya_scale = (250.0 / cur_soya_g) if cur_soya_g > 0 else 1.75
+            scale_base = max(1.0, min(1.75, target_scale, max_prot_scale, max_budget_scale))
+            scale_soya = max(1.0, min(scale_base, max_soya_scale))
+            if scale_base > 1.03:
                 for idx in non_pg_cookable_indices:
                     e = matrix[idx]
+                    has_soya = any(
+                        not ing.is_essential and "soya" in ing.canonical_name.lower()
+                        for ing in e.ingredients
+                    )
+                    item_scale = scale_soya if has_soya else scale_base
+                    if item_scale <= 1.03:
+                        continue
                     scaled_ings = [
                         ing
                         if ing.is_essential
                         else ing.model_copy(
                             update={
-                                "qty_grams": round(ing.qty_grams * scale, 1),
-                                "unit_count": round(ing.unit_count * scale, 1) if ing.unit_count > 0 else 0.0,
+                                "qty_grams": round(ing.qty_grams * item_scale, 1),
+                                "unit_count": round(ing.unit_count * item_scale, 1) if ing.unit_count > 0 else 0.0,
                             }
                         )
                         for ing in e.ingredients
                     ]
                     matrix[idx] = e.model_copy(
                         update={
-                            "calories_kcal": round(e.calories_kcal * scale, 1),
-                            "protein_g": round(e.protein_g * scale, 1),
-                            "fiber_g": round(e.fiber_g * scale, 1),
-                            "carbs_g": round(e.carbs_g * scale, 1),
-                            "fat_g": round(e.fat_g * scale, 1),
-                            "est_cost_inr": round(e.est_cost_inr * scale, 2),
+                            "calories_kcal": round(e.calories_kcal * item_scale, 1),
+                            "protein_g": round(e.protein_g * item_scale, 1),
+                            "fiber_g": round(e.fiber_g * item_scale, 1),
+                            "carbs_g": round(e.carbs_g * item_scale, 1),
+                            "fat_g": round(e.fat_g * item_scale, 1),
+                            "est_cost_inr": round(e.est_cost_inr * item_scale, 2),
                             "ingredients": scaled_ings,
                         }
+                    )
+            # Show actual soya grams per meal in title (never hardcoded)
+            for idx, e in enumerate(matrix):
+                if e.is_pg_covered:
+                    continue
+                soya_meal_g = sum(
+                    ing.qty_grams
+                    for ing in e.ingredients
+                    if not ing.is_essential and "soya" in ing.canonical_name.lower()
+                )
+                if soya_meal_g > 0 and "soya)" not in e.title.lower():
+                    matrix[idx] = e.model_copy(
+                        update={"title": f"{e.title} ({int(round(soya_meal_g))}g soya)"}
                     )
 
     # Step B: Rebalance weekly budget ±10% via recipe swaps ONLY if still over/under budget
@@ -2219,7 +2334,39 @@ def resolve_recipe_plan_skus(
     totals = _recompute_totals(
         updated_matrix, plan.pg_baseline_macros, plan.intake, bom_items, weekly_cart, monthly_cart
     )
-    merged_warnings = list(dict.fromkeys([*plan.warnings, *rec_warnings]))
+    prior_warnings = (
+        [
+            w
+            for w in plan.warnings
+            if "Swiggy MCP returned 0 live SKUs" not in w
+            and "Protected cooking essential" not in w
+        ]
+        if catalog
+        else list(plan.warnings)
+    )
+    filtered_rec_warnings = [
+        w for w in rec_warnings if "Protected cooking essential" not in w
+    ]
+    # Demo & safety guardrails: warn if protein/calories < 90% of target or cart > hard budget
+    extra_warnings: list[str] = []
+    if any(b.is_essential for b in bom_items):
+        extra_warnings.append("You need at home: salt, oil, turmeric/masala")
+    if plan.pg_baseline_macros.preset == "breakfast_and_dinner":
+        extra_warnings.append(
+            "PG nutrition is an assumption (about 40 g protein and 1,150 kcal a day)."
+        )
+    prot_pct = float(totals.get("protein_pct") or 0.0)
+    cal_pct = float(totals.get("calories_pct") or 0.0)
+    if prot_pct < 90.0:
+        extra_warnings.append(f"Protein is {prot_pct:.1f}% of target (below 90% floor).")
+    if cal_pct < 90.0:
+        extra_warnings.append(f"Calories are {cal_pct:.1f}% of target (below 90% floor).")
+    wk_cart_total = round(sum(i.total_price_inr for i in weekly_cart), 2)
+    if plan.weekly_budget_inr > 0 and wk_cart_total > plan.weekly_budget_inr + 0.01:
+        extra_warnings.append(
+            f"Real cart total ₹{wk_cart_total:.0f} exceeds ₹{plan.weekly_budget_inr:.0f} hard budget cap."
+        )
+    merged_warnings = list(dict.fromkeys([*prior_warnings, *filtered_rec_warnings, *extra_warnings]))
     return plan.model_copy(
         update={
             "meal_matrix": updated_matrix,

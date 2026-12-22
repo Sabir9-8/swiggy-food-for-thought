@@ -9,6 +9,7 @@ import {
   Lock,
   Minus,
   Package,
+  Pin,
   Plus,
   RefreshCw,
   ShieldCheck,
@@ -17,7 +18,17 @@ import {
   UtensilsCrossed,
   XCircle,
 } from 'lucide-react'
-import { MacroRing, RecoveryBadge, RecoverySummaryRibbon, RolePill, StorageBadge, SyncBadge } from './IconsAndBadges.jsx'
+import {
+  FoodEstimatePill,
+  MacroRing,
+  RecoveryBadge,
+  RecoverySummaryRibbon,
+  RolePill,
+  StorageBadge,
+  SwapDiffPopover,
+  SyncBadge,
+  TelemetryChip,
+} from './IconsAndBadges.jsx'
 
 const DAYS_ORDER = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
 const SLOTS_ORDER = ['breakfast', 'lunch', 'dinner']
@@ -109,8 +120,10 @@ function SlotCard({ entry, loadingSlotKey, onRerollSlot }) {
         <div className="mt-1 font-display text-xs font-bold leading-snug text-ink">
           {entry.title}
         </div>
-        {(entry.recovery_status === 'food_fallback' || entry.recovery_status === 'rerolled') && (
-          <div className="mt-1.5">
+        {(entry.recovery_status === 'food_fallback' ||
+          entry.recovery_status === 'rerolled' ||
+          entry.recovery_status === 'substituted') && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-1">
             <RecoveryBadge status={entry.recovery_status} title={entry.recovery_note || ''} />
           </div>
         )}
@@ -170,8 +183,18 @@ export default function RecipeMatrixDashboard({
 }) {
   const [localSubTab, setLocalSubTab] = useState('matrix')
   const [selectedDay, setSelectedDay] = useState('all')
+  const [pinnedBomIds, setPinnedBomIds] = useState(() => new Set())
   const subTab = controlledSubTab || localSubTab
   const setSubTab = setControlledSubTab || setLocalSubTab
+
+  function togglePinBom(bomId) {
+    setPinnedBomIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(bomId)) next.delete(bomId)
+      else next.add(bomId)
+      return next
+    })
+  }
 
   const matrixByDay = useMemo(() => {
     const map = {}
@@ -244,6 +267,9 @@ export default function RecipeMatrixDashboard({
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="inline-flex items-center gap-1 rounded-full bg-swiggy-50 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-swiggy-700">
                   Recipe-First → BOM
+                </span>
+                <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-[10px] font-bold text-amber-900 ring-1 ring-amber-200">
+                  Check labels for allergens
                 </span>
                 {coveredCount > 0 && (
                   <span className="rounded-full bg-instamart-50 px-2.5 py-0.5 text-[10px] font-bold text-instamart-700">
@@ -339,7 +365,12 @@ export default function RecipeMatrixDashboard({
       </section>
 
       {/* Sub-navigation Tabs */}
-      <RecoverySummaryRibbon summary={plan.recovery_summary} />
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          <RecoverySummaryRibbon summary={plan.recovery_summary} />
+        </div>
+        <TelemetryChip windowHours={24} />
+      </div>
 
       <div className="no-scrollbar flex gap-2 overflow-x-auto pb-0.5">
         {[
@@ -553,6 +584,7 @@ export default function RecipeMatrixDashboard({
                         ) : (
                           <StockBadge status={bom.stock_status || 'unmatched'} />
                         )}
+                        <SwapDiffPopover item={bom} note={bom.recovery_note || ''} />
                       </div>
                       <p className="mt-0.5 text-xs text-muted">
                         Need <strong>{Math.round(bom.required_grams)}g</strong>

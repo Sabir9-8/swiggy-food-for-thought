@@ -1,10 +1,11 @@
-import React from 'react'
+import React, { useMemo, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
   Minus,
+  Pin,
   Plus,
   RefreshCw,
   ShieldCheck,
@@ -14,7 +15,14 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
-import { RecoveryBadge, RecoverySummaryRibbon, SyncBadge } from './IconsAndBadges.jsx'
+import {
+  FoodEstimatePill,
+  RecoveryBadge,
+  RecoverySummaryRibbon,
+  SwapDiffPopover,
+  SyncBadge,
+  TelemetryChip,
+} from './IconsAndBadges.jsx'
 import { AnimatedNumber } from './MotionPrimitives.jsx'
 
 function MiniStockBadge({ status }) {
@@ -67,8 +75,54 @@ export default function CartDrawer({
   loadingSync,
   onFillCart,
 }) {
+  const [pinnedIds, setPinnedIds] = useState(() => new Set())
+  const [safePlanAccepted, setSafePlanAccepted] = useState(false)
+  const [acceptedCount, setAcceptedCount] = useState(0)
+
   const isRecipes = plannerEngine === 'recipes'
   const mappings = isRecipes ? cartPreview?.mappings || [] : []
+
+  const liveMacros = useMemo(() => {
+    let prot = 0
+    let cals = 0
+    for (const m of mappings) {
+      const sku = m.sku
+      if (!sku) continue
+      const qty = m.is_essential ? essentialQtyMap[m.bom_id] || 0 : sku.quantity || 1
+      if (qty <= 0) continue
+      prot += (sku.protein_g_per_unit || 0) * qty
+      cals += (sku.calories_kcal_per_unit || 0) * qty
+    }
+    return { protein: Math.round(prot), calories: Math.round(cals) }
+  }, [mappings, essentialQtyMap])
+
+  const pendingNonAnchorSwaps = useMemo(
+    () =>
+      mappings.filter(
+        (m) =>
+          m.role !== 'core_anchor' &&
+          !pinnedIds.has(m.bom_id) &&
+          (m.recovery_status === 'substituted' ||
+            m.recovery_status === 'food_fallback' ||
+            m.recovery_status === 'rerolled'),
+      ),
+    [mappings, pinnedIds],
+  )
+
+  function togglePin(bomId) {
+    setSafePlanAccepted(false)
+    setPinnedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(bomId)) next.delete(bomId)
+      else next.add(bomId)
+      return next
+    })
+  }
+
+  function handleAcceptSafePlan() {
+    setAcceptedCount(pendingNonAnchorSwaps.length)
+    setSafePlanAccepted(true)
+  }
   const totalCost = isRecipes
     ? liveRecipeTotal !== undefined
       ? liveRecipeTotal
@@ -158,7 +212,25 @@ export default function CartDrawer({
 
             {/* Recovery Summary Ribbon (before checkout!) */}
             {isRecipes && (
-              <RecoverySummaryRibbon summary={cartPreview?.recovery_summary || syncSummary?.recovery_summary} compact />
+              <div className="space-y-1.5 border-b border-line bg-canvas/50 px-5 py-2">
+                <RecoverySummaryRibbon summary={cartPreview?.recovery_summary || syncSummary?.recovery_summary} compact />
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] tabular-nums">
+                  <div className="flex flex-wrap items-center gap-1.5 font-bold">
+                    <span className="rounded-md bg-instamart-50 px-1.5 py-0.5 text-instamart-700">
+                      {liveMacros.protein}g P
+                    </span>
+                    <span className="rounded-md bg-swiggy-50 px-1.5 py-0.5 text-swiggy-700">
+                      {liveMacros.calories} kcal
+                    </span>
+                    {pinnedIds.size > 0 && (
+                      <span className="rounded-md bg-indigo-50 px-1.5 py-0.5 text-indigo-700">
+                        {pinnedIds.size} pinned
+                      </span>
+                    )}
+                  </div>
+                  <TelemetryChip windowHours={24} />
+                </div>
+              </div>
             )}
 
             {/* Quick Pantry Essentials Strip */}
@@ -247,6 +319,7 @@ export default function CartDrawer({
                             ) : (
                               <MiniStockBadge status={m.stock_status || 'unmatched'} />
                             )}
+                            <SwapDiffPopover item={m} note={m.swap_suggestion || ''} />
                             {sku && (!m.is_essential || essQty > 0) && <SyncBadge result={syncMap[sku.item_id]} />}
                           </div>
                           <div className="truncate font-display text-xs font-extrabold text-ink">
@@ -383,6 +456,9 @@ export default function CartDrawer({
                   </span>
                 </div>
               )}
+              <p className="mb-2 text-center text-[10px] font-bold text-amber-900">
+                Check labels for allergens.
+              </p>
               <button
                 type="button"
                 onClick={onFillCart}
