@@ -3,12 +3,57 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from app.models import BOMItem, StorageKind
 from app.telemetry import get_pantry_carryover, upsert_pantry_carryover
+
+_FRESH_HERBS_RE = re.compile(
+    r"\b(?:coriander|dhania|mint|pudina|palak|spinach|methi|lettuce|curry\s+leaves|greens)\b",
+    re.IGNORECASE,
+)
+_FRESH_DAIRY_RE = re.compile(
+    r"\b(?:curd|dahi|milk|paneer|buttermilk|lassi|fresh\s+cream)\b",
+    re.IGNORECASE,
+)
+_BAKED_RE = re.compile(r"\b(?:bread|roti|chapati|pav|bun)\b", re.IGNORECASE)
+_RAW_MEAT_FISH_RE = re.compile(r"\b(?:chicken|fish|rohu|catla|mutton|prawns|salmon)\b", re.IGNORECASE)
+_EGG_RE = re.compile(r"\b(?:egg|eggs|anda)\b", re.IGNORECASE)
+_OIL_SPICE_RE = re.compile(
+    r"\b(?:oil|ghee|salt|namak|turmeric|haldi|masala|spice|spices|jeera|cumin|pepper)\b",
+    re.IGNORECASE,
+)
+_DRY_STAPLE_RE = re.compile(
+    r"\b(?:rice|atta|flour|oats|poha|ragi|besan|dal|lentil|soya|soy|chana|rajma|dalia|quinoa)\b",
+    re.IGNORECASE,
+)
+
+
+def default_shelf_life_days(canonical_name: str, storage_kind: str = "bulk_shelf_stable") -> int:
+    """Return conservative default shelf-life window (days) by canonical item and storage kind."""
+    name = (canonical_name or "").strip()
+    if _FRESH_HERBS_RE.search(name):
+        return 3
+    if _RAW_MEAT_FISH_RE.search(name):
+        return 2
+    if _FRESH_DAIRY_RE.search(name) or _BAKED_RE.search(name):
+        return 4
+    if _EGG_RE.search(name):
+        return 14
+    if _OIL_SPICE_RE.search(name) and "peanut butter" not in name.lower():
+        return 240
+    if _DRY_STAPLE_RE.search(name):
+        return 180
+    if storage_kind == "food_topup":
+        return 1
+    if storage_kind == "perishable":
+        return 4
+    if storage_kind == "pantry_essential":
+        return 240
+    return 180
 
 
 def compute_net_needed(bom_qty: float, carryover_qty: float) -> float:
@@ -29,6 +74,64 @@ class CarryoverEntry:
     storage_kind: str = "bulk_shelf_stable"
     remaining_amortized_cost_inr: float = 0.0
     source_week: int = 1
+    remaining_shelf_days: int | None = None
+    expires_after_week: int | None = None
+
+
+def is_carryover_expired(
+    entry: CarryoverEntry | dict[str, Any],
+    *,
+    current_week: int = 1,
+    elapsed_days: int = 0,
+) -> bool:
+    """True when a carryover entry has exceeded its shelf-life or expiry week."""
+    if isinstance(entry, CarryoverEntry):
+        name = entry.canonical_name
+        storage_kind = entry.storage_kind
+        src_week = int(entry.source_week if entry.source_week is not None else 1)
+        rem_days = entry.remaining_shelf_days
+        exp_week = entry.expires_after_week
+    else:
+        name = str(entry.get("canonical_name") or "")
+        storage_kind = str(entry.get("storage_kind") or "bulk_shelf_stable")
+        raw_src_week = entry.get("source_week")
+        src_week = int(raw_src_week) if raw_src_week is not None else 1
+        rem_days = entry.get("remaining_shelf_days")
+        exp_week = entry.get("expires_after_week")
+
+    week_gap = max(0, int(current_week) - src_week)
+    days_passed = max(int(elapsed_days), week_gap * 7)
+
+    if exp_week is not None and int(current_week) > int(exp_week):
+        return True
+    if rem_days is not None and (int(rem_days) - days_passed) <= 0:
+        return True
+
+    default_days = default_shelf_life_days(name, storage_kind)
+    if (default_days - days_passed) <= 0:
+        return True
+    if storage_kind == "perishable" and week_gap >= 1 and default_days <= 6:
+        return True
+    return False
+
+
+def filter_expired_carryover(
+    carryover_map: dict[str, dict[str, Any]] | dict[str, CarryoverEntry] | None,
+    *,
+    current_week: int = 1,
+    elapsed_days: int = 0,
+) -> tuple[dict[str, Any], list[str]]:
+    """Split a carryover map into `(active_entries, expired_canonical_names)`."""
+    if not carryover_map:
+        return {}, []
+    active: dict[str, Any] = {}
+    expired: list[str] = []
+    for key, entry in carryover_map.items():
+        if is_carryover_expired(entry, current_week=current_week, elapsed_days=elapsed_days):
+            expired.append(key)
+        else:
+            active[key] = entry
+    return active, expired
 
 
 @dataclass(slots=True)
@@ -56,6 +159,8 @@ class RenewalLedger:
     total_amortized_cost_inr: float = 0.0
     monthly_budget_inr: float = 0.0
     within_budget_tolerance: bool = True
+    expired_carryover_count: int = 0
+    expired_items: list[str] = field(default_factory=list)
 
     def week_cash_outflow(self, week_index: int) -> float:
         return round(sum(i.cash_outflow_inr for i in self.weeks.get(week_index, [])), 2)
@@ -120,10 +225,15 @@ def persist_carryover_entries(
 def apply_carryover_to_bom(
     bom: BOMItem,
     carryover_map: dict[str, dict[str, Any]] | dict[str, CarryoverEntry] | None,
+    *,
+    current_week: int = 1,
+    elapsed_days: int = 0,
 ) -> tuple[float, float, int | None]:
     """Compute net needed (grams, units, source_week) for one BOM item without mutating safety caps.
 
-    Also populates `carryover_*`, `net_needed_*` metadata fields on `bom`.
+    Filters out expired carryover entries before subtraction so stale dairy/herbs/meat are never
+    double-counted as available pantry stock. Also populates `carryover_*`, `net_needed_*`, and
+    `carryover_expired` metadata fields on `bom`.
     """
     if not carryover_map:
         bom.net_needed_grams = bom.required_grams
@@ -133,6 +243,15 @@ def apply_carryover_to_bom(
     key = (bom.canonical_name or "").strip().lower()
     entry = carryover_map.get(key)
     if entry is None:
+        bom.net_needed_grams = bom.required_grams
+        bom.net_needed_units = bom.required_units
+        return bom.required_grams, bom.required_units, None
+
+    if is_carryover_expired(entry, current_week=current_week, elapsed_days=elapsed_days):
+        bom.carryover_qty_grams = 0.0
+        bom.carryover_qty_units = 0.0
+        bom.carryover_from_week = None
+        bom.carryover_expired = True
         bom.net_needed_grams = bom.required_grams
         bom.net_needed_units = bom.required_units
         return bom.required_grams, bom.required_units, None
@@ -184,6 +303,12 @@ def simulate_4week_renewal(
     )
 
     for week in (1, 2, 3, 4):
+        # Discard any expired pantry carryover rows at the start of the week
+        pantry, expired_now = filter_expired_carryover(pantry, current_week=week)
+        if expired_now:
+            ledger.expired_carryover_count += len(expired_now)
+            ledger.expired_items.extend(expired_now)
+
         for req in weekly_requirements:
             active_weeks = req.get("weeks", (1, 2, 3, 4))
             if week not in active_weeks:

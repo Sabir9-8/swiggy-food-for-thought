@@ -9,6 +9,7 @@ import {
   Lock,
   Minus,
   Package,
+  Pin,
   Plus,
   RefreshCw,
   ShieldCheck,
@@ -17,7 +18,17 @@ import {
   UtensilsCrossed,
   XCircle,
 } from 'lucide-react'
-import { MacroRing, RecoveryBadge, RecoverySummaryRibbon, RolePill, StorageBadge, SyncBadge } from './IconsAndBadges.jsx'
+import {
+  FoodEstimatePill,
+  MacroRing,
+  RecoveryBadge,
+  RecoverySummaryRibbon,
+  RolePill,
+  StorageBadge,
+  SwapDiffPopover,
+  SyncBadge,
+  TelemetryChip,
+} from './IconsAndBadges.jsx'
 
 const DAYS_ORDER = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
 const SLOTS_ORDER = ['breakfast', 'lunch', 'dinner']
@@ -109,9 +120,19 @@ function SlotCard({ entry, loadingSlotKey, onRerollSlot }) {
         <div className="mt-1 font-display text-xs font-bold leading-snug text-ink">
           {entry.title}
         </div>
-        {(entry.recovery_status === 'food_fallback' || entry.recovery_status === 'rerolled') && (
-          <div className="mt-1.5">
-            <RecoveryBadge status={entry.recovery_status} title={entry.recovery_note || ''} />
+        {(entry.recovery_status === 'food_fallback' ||
+          entry.recovery_status === 'rerolled' ||
+          entry.recovery_status === 'substituted' ||
+          entry.carryover_from_week) && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-1">
+            {(entry.recovery_status === 'food_fallback' ||
+              entry.recovery_status === 'rerolled' ||
+              entry.recovery_status === 'substituted') && (
+              <RecoveryBadge status={entry.recovery_status} title={entry.recovery_note || ''} />
+            )}
+            {entry.carryover_from_week && (
+              <RecoveryBadge status="carried_over" title={`Carried over from Week ${entry.carryover_from_week}`} />
+            )}
           </div>
         )}
         <div className="mt-1.5 flex flex-wrap gap-1 text-[10px] font-semibold tabular-nums">
@@ -170,8 +191,18 @@ export default function RecipeMatrixDashboard({
 }) {
   const [localSubTab, setLocalSubTab] = useState('matrix')
   const [selectedDay, setSelectedDay] = useState('all')
+  const [pinnedBomIds, setPinnedBomIds] = useState(() => new Set())
   const subTab = controlledSubTab || localSubTab
   const setSubTab = setControlledSubTab || setLocalSubTab
+
+  function togglePinBom(bomId) {
+    setPinnedBomIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(bomId)) next.delete(bomId)
+      else next.add(bomId)
+      return next
+    })
+  }
 
   const matrixByDay = useMemo(() => {
     const map = {}
@@ -245,6 +276,14 @@ export default function RecipeMatrixDashboard({
                 <span className="inline-flex items-center gap-1 rounded-full bg-swiggy-50 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-swiggy-700">
                   Recipe-First → BOM
                 </span>
+                {plan.pool_metadata?.pool_hit_count > 0 && (
+                  <span
+                    title="Reused from your 63-recipe rolling pool"
+                    className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[10px] font-bold text-emerald-700 ring-1 ring-emerald-200"
+                  >
+                    Pool: {plan.pool_metadata.pool_hit_count} reused
+                  </span>
+                )}
                 {coveredCount > 0 && (
                   <span className="rounded-full bg-instamart-50 px-2.5 py-0.5 text-[10px] font-bold text-instamart-700">
                     {coveredCount}/21 PG slots · {plan.pg_baseline_macros?.included_in_rent ? '₹0 extra' : 'fee deducted'}
@@ -339,7 +378,12 @@ export default function RecipeMatrixDashboard({
       </section>
 
       {/* Sub-navigation Tabs */}
-      <RecoverySummaryRibbon summary={plan.recovery_summary} />
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0 flex-1">
+          <RecoverySummaryRibbon summary={plan.recovery_summary} />
+        </div>
+        <TelemetryChip windowHours={24} />
+      </div>
 
       <div className="no-scrollbar flex gap-2 overflow-x-auto pb-0.5">
         {[
@@ -553,6 +597,29 @@ export default function RecipeMatrixDashboard({
                         ) : (
                           <StockBadge status={bom.stock_status || 'unmatched'} />
                         )}
+                        {bom.carryover_from_week && (
+                          <RecoveryBadge status="carried_over" title={`Carried over from Week ${bom.carryover_from_week}`} />
+                        )}
+                        <FoodEstimatePill
+                          nutritionSource={bom.matched_sku?.nutrition_source || bom.nutrition_source}
+                          variancePct={bom.matched_sku?.estimate_variance_pct ?? bom.estimate_variance_pct}
+                          confidence={bom.matched_sku?.portion_confidence ?? bom.portion_confidence}
+                        />
+                        <SwapDiffPopover item={bom} note={bom.recovery_note || ''} />
+                        <button
+                          type="button"
+                          onClick={() => togglePinBom(bom.bom_id)}
+                          aria-pressed={pinnedBomIds.has(bom.bom_id)}
+                          title={pinnedBomIds.has(bom.bom_id) ? 'Pinned (locked from swaps)' : 'Pin ingredient'}
+                          className={`inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[9px] font-bold ring-1 transition ${
+                            pinnedBomIds.has(bom.bom_id)
+                              ? 'bg-indigo-50 text-indigo-700 ring-indigo-200'
+                              : 'bg-canvas text-muted ring-line hover:text-ink'
+                          }`}
+                        >
+                          <Pin className="h-2.5 w-2.5" />
+                          {pinnedBomIds.has(bom.bom_id) ? 'Pinned' : 'Pin'}
+                        </button>
                       </div>
                       <p className="mt-0.5 text-xs text-muted">
                         Need <strong>{Math.round(bom.required_grams)}g</strong>

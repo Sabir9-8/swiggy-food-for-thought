@@ -38,7 +38,7 @@ from app.models import (
 )
 from app.nutrition import NutritionResolver
 from app.optimizer import optimize_cart, reroll_plan
-from app.pg_offsets import PG_PRESETS, compute_pg_offsets
+from app.pg_offsets import PG_PRESETS, compute_pg_offsets, parse_custom_pg_menu_with_gemini
 from app.profile_store import (
     SESSION_COOKIE_NAME,
     SWIGGY_COOKIE_NAME,
@@ -271,6 +271,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ):
         try:
             record = await oauth.exchange_code(code=code, state=state)
+            mcp_client.clear_address_cache()
             redirect_target = f"{cfg.ui_redirect_url}/?auth=success" if cfg.ui_redirect_url else "/?auth=success"
             if fmt == "json":
                 resp: JSONResponse | RedirectResponse = JSONResponse(
@@ -296,6 +297,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @application.post("/auth/logout")
     async def auth_logout(request: Request) -> JSONResponse:
         oauth.clear_token()
+        mcp_client.clear_address_cache()
         resp = JSONResponse(
             status_code=200,
             content={"status": "logged_out", "authenticated": False, "profile_authenticated": False},
@@ -527,12 +529,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 detail="A real Swiggy addressId is required before generating a recipe plan in live mode.",
             )
         try:
-            # Step 1: Ground Gemini AI recipes in previously cached REAL Swiggy SKUs for this address
-            # (0 extra live MCP calls; stops Gemini inventing uncached synonyms that trigger HTTP 429)
+            # Step 1: Parse custom PG menu via Gemini (+ SQLite cache) & ground AI recipes
+            pg_preview, _ = (
+                await parse_custom_pg_menu_with_gemini(intake, settings=cfg)
+                if intake.pg_preset == "custom" and intake.pg_custom_description and cfg.gemini_api_key
+                else compute_pg_offsets(intake)
+            )
             ai_recipes = []
             ai_rec_used = False
             if not cfg.use_mock_mcp and cfg.gemini_api_key:
-                pg_preview, _ = compute_pg_offsets(intake)
                 cached_real_skus = mcp_client.get_cached_catalog_for_address(address_id or "")
                 ai_recipes, ai_rec_used = await generate_ai_recipes_with_gemini(
                     intake,
@@ -581,6 +586,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     resolved_plan.recovery_events,
                     latency_ms=resolve_ms,
                     jsonl_path=cfg.telemetry_jsonl_path,
+                )
+            if pg_preview.ai_parsed or pg_preview.provided_staples:
+                resolved_plan = resolved_plan.model_copy(
+                    update={"pg_baseline_macros": pg_preview}
                 )
             return resolved_plan
         except MCPAuthRequiredError as exc:

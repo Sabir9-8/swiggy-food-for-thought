@@ -681,6 +681,9 @@ def _rebuild_carts_from_boms(
     bom_items: list[BOMItem],
     essential_quantities: dict[str, int] | None = None,
     carryover_map: dict[str, CarryoverEntry] | dict[str, dict] | None = None,
+    *,
+    current_week: int = 1,
+    pg_provided_staples: list[str] | set[str] | None = None,
 ) -> tuple[list[PlanItem], list[PlanItem]]:
     """Build merged weekly & monthly cart item lists containing ONLY in-stock recoverable SKUs.
 
@@ -695,11 +698,26 @@ def _rebuild_carts_from_boms(
     weekly_cart_map: dict[str, PlanItem] = {}
     monthly_cart_map: dict[str, PlanItem] = {}
 
+    pg_staple_set = {str(s).strip().lower().replace("_", " ") for s in (pg_provided_staples or ()) if str(s).strip()}
+
     for bom in bom_items:
         sku = bom.matched_sku
         if sku is None or not sku.in_stock or bom.recovery_status == "dropped":
             continue
-        net_g, net_u, src_week = apply_carryover_to_bom(bom, carryover_map)
+        if pg_staple_set and not bom.is_essential:
+            if any(matches_same_alias_group(bom.canonical_name, st) for st in pg_staple_set):
+                bom.weekly_packs = 0
+                bom.monthly_packs = 0
+                bom.est_weekly_cost_inr = 0.0
+                bom.est_monthly_cost_inr = 0.0
+                bom.cash_outflow_inr = 0.0
+                bom.recovery_note = "Provided by PG menu — skipped duplicate buy"
+                continue
+        net_g, net_u, src_week = apply_carryover_to_bom(
+            bom,
+            carryover_map,
+            current_week=current_week,
+        )
         pack_g = max(sku.pack_grams or bom.pack_grams, 1.0)
         amort_wk = round((bom.required_grams / pack_g) * sku.unit_price_inr, 2) if bom.required_grams > 0 else sku.unit_price_inr
         if bom.is_essential:
@@ -2273,7 +2291,12 @@ def resolve_recipe_plan_skus(
     totals = _recompute_totals(
         updated_matrix, plan.pg_baseline_macros, plan.intake, bom_items, weekly_cart, monthly_cart
     )
-    merged_warnings = list(dict.fromkeys([*plan.warnings, *rec_warnings]))
+    prior_warnings = (
+        [w for w in plan.warnings if "Swiggy MCP returned 0 live SKUs" not in w]
+        if catalog
+        else list(plan.warnings)
+    )
+    merged_warnings = list(dict.fromkeys([*prior_warnings, *rec_warnings]))
     return plan.model_copy(
         update={
             "meal_matrix": updated_matrix,

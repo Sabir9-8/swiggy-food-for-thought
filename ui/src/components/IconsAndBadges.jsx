@@ -1,8 +1,11 @@
-import React from 'react'
+import React, { useState } from 'react'
 import {
+  Activity,
   AlertTriangle,
+  ArrowRight,
   CheckCircle2,
   Flame,
+  Info,
   Leaf,
   Package,
   RefreshCw,
@@ -10,6 +13,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
+import { fetchPlannerMetrics } from '../api.js'
 
 export const BUCKET_META = {
   eggs: { label: 'Eggs', color: 'bg-amber-400', soft: 'bg-amber-50 text-amber-800 ring-amber-200/80' },
@@ -187,6 +191,11 @@ const RECOVERY_META = {
     cls: 'bg-rose-50 text-rose-700 ring-rose-200',
     Icon: XCircle,
   },
+  carried_over: {
+    label: 'Carried Over',
+    cls: 'bg-emerald-50 text-emerald-700 ring-emerald-200',
+    Icon: Package,
+  },
 }
 
 const ROLE_META = {
@@ -227,6 +236,180 @@ export function RolePill({ role }) {
     <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[9px] font-bold uppercase tracking-wide ring-1 ${meta.cls}`}>
       {meta.label}
     </span>
+  )
+}
+
+export function FoodEstimatePill({ nutritionSource, variancePct, confidence }) {
+  if (nutritionSource !== 'food_estimate') return null
+  const pct = typeof variancePct === 'number' ? Math.round(variancePct * 100) : 22
+  return (
+    <span
+      title={`Restaurant estimate${confidence ? ` (${confidence} confidence)` : ''}: macros may vary ±${pct}%`}
+      className="inline-flex items-center gap-0.5 rounded-full bg-orange-50 px-1.5 py-0.5 text-[9px] font-bold text-orange-800 ring-1 ring-orange-200 tabular-nums"
+    >
+      <UtensilsCrossed className="h-2.5 w-2.5" /> Est. ±{pct}%
+    </span>
+  )
+}
+
+export function SwapDiffPopover({ item, note = '' }) {
+  const [open, setOpen] = useState(false)
+  const sku = item?.sku || item?.matched_sku
+  const hasDiff =
+    item?.original_ingredient ||
+    item?.recovery_status === 'substituted' ||
+    item?.recovery_status === 'food_fallback' ||
+    item?.recovery_status === 'rerolled' ||
+    Boolean(item?.carryover_from_week)
+  if (!hasDiff) return null
+
+  const oldName = item?.original_ingredient || item?.ingredient_name || item?.canonical_name || 'Original'
+  const newName = sku?.name || item?.swap_suggestion || 'Replacement pending'
+  const priceVal = sku?.total_price_inr ?? sku?.unit_price_inr ?? item?.est_weekly_cost_inr ?? null
+  const protVal = sku?.total_protein_g ?? sku?.protein_g_per_unit ?? null
+  const calVal = sku?.total_calories_kcal ?? sku?.calories_kcal_per_unit ?? null
+
+  return (
+    <span className="relative inline-flex">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="inline-flex items-center gap-0.5 rounded-full bg-canvas px-1.5 py-0.5 text-[9px] font-bold text-ink ring-1 ring-line hover:bg-white"
+        aria-expanded={open}
+        aria-label={`View swap diff for ${oldName}`}
+      >
+        <Info className="h-2.5 w-2.5 text-swiggy-600" />
+        Diff
+      </button>
+      {open && (
+        <span
+          role="tooltip"
+          className="absolute left-0 top-full z-30 mt-1 w-60 rounded-xl bg-white p-2.5 text-left text-[10px] text-ink shadow-xl ring-1 ring-line"
+        >
+          <span className="flex items-center justify-between gap-1 font-extrabold text-ink">
+            <span>Swap Details</span>
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              className="text-[9px] font-bold text-muted hover:text-ink"
+            >
+              Close
+            </button>
+          </span>
+          <span className="mt-1 flex items-center gap-1 text-[10px] text-muted">
+            <span className="truncate font-semibold text-rose-700 line-through">{oldName}</span>
+            <ArrowRight className="h-2.5 w-2.5 shrink-0" />
+            <span className="truncate font-bold text-instamart-700">{newName}</span>
+          </span>
+          <span className="mt-1.5 flex flex-wrap gap-1 tabular-nums">
+            {priceVal !== null && (
+              <span className="rounded bg-canvas px-1.5 py-0.5 font-bold">₹{Math.round(priceVal)}</span>
+            )}
+            {protVal !== null && (
+              <span className="rounded bg-instamart-50 px-1.5 py-0.5 font-bold text-instamart-700">
+                {Math.round(protVal)}g P
+              </span>
+            )}
+            {calVal !== null && (
+              <span className="rounded bg-swiggy-50 px-1.5 py-0.5 font-bold text-swiggy-700">
+                {Math.round(calVal)} kcal
+              </span>
+            )}
+            {item?.carryover_from_week && (
+              <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-bold text-emerald-700">
+                Wk {item.carryover_from_week} carryover
+              </span>
+            )}
+          </span>
+          {(note || item?.recovery_note || item?.swap_suggestion) && (
+            <span className="mt-1 block text-[9px] leading-snug text-muted">
+              {note || item?.recovery_note || item?.swap_suggestion}
+            </span>
+          )}
+        </span>
+      )}
+    </span>
+  )
+}
+
+export function TelemetryChip({ windowHours = 24 }) {
+  const [open, setOpen] = useState(false)
+  const [metrics, setMetrics] = useState(null)
+  const [loading, setLoading] = useState(false)
+  const [err, setErr] = useState('')
+
+  async function toggle() {
+    const next = !open
+    setOpen(next)
+    if (next && !metrics && !loading) {
+      setLoading(true)
+      setErr('')
+      try {
+        const data = await fetchPlannerMetrics(windowHours)
+        setMetrics(data)
+      } catch (e) {
+        setErr(e?.message || 'Unavailable')
+      } finally {
+        setLoading(false)
+      }
+    }
+  }
+
+  async function refresh() {
+    setLoading(true)
+    setErr('')
+    try {
+      const data = await fetchPlannerMetrics(windowHours)
+      setMetrics(data)
+    } catch (e) {
+      setErr(e?.message || 'Unavailable')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <button
+        type="button"
+        onClick={toggle}
+        className="inline-flex items-center gap-1 rounded-full bg-canvas px-2.5 py-1 text-[10px] font-bold text-muted ring-1 ring-line transition hover:bg-white hover:text-ink"
+      >
+        <Activity className="h-3 w-3 text-swiggy-600" />
+        {open ? 'Hide Telemetry' : 'Telemetry'}
+      </button>
+      {open && (
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded-xl bg-canvas/90 px-3 py-1.5 text-[10px] text-ink ring-1 ring-line tabular-nums">
+          {loading ? (
+            <span className="text-muted">Loading…</span>
+          ) : err ? (
+            <span className="text-rose-700">{err}</span>
+          ) : metrics ? (
+            <>
+              <span>
+                429s: <strong className={metrics.mcp_429_count > 0 ? 'text-amber-800' : 'text-instamart-700'}>{metrics.mcp_429_count}</strong>
+              </span>
+              <span>
+                Cache: <strong>{Math.round((metrics.ai_cache_hit_ratio || 0) * 100)}%</strong>
+              </span>
+              <span>
+                MCP avg: <strong>{Math.round(metrics.mcp_avg_latency_ms || 0)}ms</strong>
+              </span>
+              <span>
+                Recoveries: <strong>{metrics.recovery_total}</strong>
+              </span>
+              <button
+                type="button"
+                onClick={refresh}
+                className="font-bold text-swiggy-600 hover:underline"
+              >
+                Refresh
+              </button>
+            </>
+          ) : null}
+        </div>
+      )}
+    </div>
   )
 }
 

@@ -523,3 +523,14 @@ def test_cart_sync_reports_per_item_recovery_statuses():
     assert resp.recovery_summary["food_fallback"] == 1
     assert resp.recovery_summary["rerolled"] == 1
     assert resp.recovery_summary["dropped"] == 1
+
+
+def test_soya_chunks_never_matches_soy_milk_or_drink() -> None:
+    from app.taxonomy import SOYA_ITEM_REGEX, matches_same_alias_group
+
+    assert matches_same_alias_group("Soya Chunks", "Sofit Soya Drink Vanila") is False
+    assert matches_same_alias_group("Soya Chunks", "So Good Soy Beverage Unsweetened") is False
+    assert matches_same_alias_group("Soya Chunks", "Nutrela Soya Chunks 200g") is True
+    assert matches_same_alias_group("Soy Milk", "Sofit Soya Drink Vanila") is True
+    assert SOYA_ITEM_REGEX.search("Sofit Soya Drink Vanila") is None
+    assert SOYA_ITEM_REGEX.search("Nutrela Soya Chunks 200g") is not None

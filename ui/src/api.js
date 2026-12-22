@@ -136,3 +136,9 @@ export function fetchCartPreview(plan, horizon = 'weekly', addressId = null, ess
     }),
   })
 }
+
+export function fetchPlannerMetrics(windowHours = 24) {
+  return request(`/metrics/planner?window_hours=${encodeURIComponent(windowHours)}`, {
+    cache: 'no-store',
+  })
+}

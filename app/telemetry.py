@@ -444,6 +444,15 @@ def compute_planner_metrics(db_path: Path, *, window_hours: float = 24.0) -> dic
             (cutoff,),
         ).fetchall()
 
+        pool_rows = conn.execute(
+            """
+            SELECT reason
+            FROM telemetry_events
+            WHERE event_type = 'recipe_pool' AND created_at >= ?
+            """,
+            (cutoff,),
+        ).fetchall()
+
     recovery_total = 0
     hit_rates_by_tier: dict[str, dict[str, Any]] = {}
     for row in tier_rows:
@@ -473,6 +482,25 @@ def compute_planner_metrics(db_path: Path, *, window_hours: float = 24.0) -> dic
     fallbacks = cache_counts.get("fallback", 0)
     cache_lookups = hits + misses
 
+    pool_metrics = {
+        "pool_hit_count": 0,
+        "pool_miss_count": 0,
+        "pool_topup_slots": 0,
+        "pool_evictions": 0,
+    }
+    for pr in pool_rows:
+        text = str(pr["reason"] or "")
+        for part in text.split(";"):
+            if ":" not in part:
+                continue
+            k, v = part.split(":", 1)
+            k = k.strip()
+            if k in pool_metrics:
+                try:
+                    pool_metrics[k] += int(v.strip())
+                except ValueError:
+                    pass
+
     return {
         "window_hours": safe_window,
         "recovery_total": recovery_total,
@@ -487,4 +515,5 @@ def compute_planner_metrics(db_path: Path, *, window_hours: float = 24.0) -> dic
         "ai_cache_misses": misses,
         "ai_cache_fallbacks": fallbacks,
         "ai_cache_hit_ratio": round(hits / cache_lookups, 4) if cache_lookups > 0 else 0.0,
+        **pool_metrics,
     }

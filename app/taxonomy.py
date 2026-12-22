@@ -131,7 +131,10 @@ TREE_NUT_REGEX = re.compile(
 )
 SHELLFISH_REGEX = re.compile(r"\b(?:prawn|prawns|shrimp|crab|lobster|shellfish)\b", re.IGNORECASE)
 
-SOYA_ITEM_REGEX = re.compile(r"\b(?:soya|soy|nutrela)\s*(?:chunks?|granules?|mini)?\b", re.IGNORECASE)
+SOYA_ITEM_REGEX = re.compile(
+    r"\b(?:(?:soya|soy)\s+(?:chunks?|granules?|mini\s+chunks?|nuggets?)|nutrela)\b",
+    re.IGNORECASE,
+)
 SPREAD_NUT_REGEX = re.compile(
     r"\b(?:peanut\s+butter|almond\s+butter|spread|almonds|cashews|walnuts|mixed\s+nuts|badam|kaju|trail\s+mix)\b",
     re.IGNORECASE,
@@ -233,7 +236,7 @@ INGREDIENT_ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
     "apple": ("apple", "apples", "seb", "shimla apple"),
     "paneer": ("paneer", "panner", "cottage cheese", "high protein paneer", "malai paneer"),
     "tofu": ("tofu", "soy paneer", "firm tofu"),
-    "soya": ("soya", "soya chunks", "soy chunks", "nutrela"),
+    "soya": ("soya chunks", "soy chunks", "soya granules", "soya mini chunks", "soya nuggets", "nutrela"),
     "moong_dal": ("moong dal", "yellow moong dal", "green gram", "split moong"),
     "toor_dal": ("toor dal", "arhar dal", "pigeon pea"),
     "roasted_chana": ("roasted chana", "bhuna chana", "split roasted gram"),
@@ -248,7 +251,7 @@ INGREDIENT_ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
     "fish": ("fish", "rohu", "rohu fish", "catla", "salmon", "fresh fish"),
     "chicken": ("chicken", "chicken breast", "chicken curry cut", "boneless chicken", "skinless chicken"),
     "milk": ("milk", "toned milk", "double toned milk", "taaza"),
-    "soy_milk": ("soy milk", "soya milk", "sofit"),
+    "soy_milk": ("soy milk", "soya milk", "soya drink", "soy drink", "soya beverage", "soy beverage", "sofit"),
     "sprouts": ("sprouts", "moong sprouts", "green moong sprouts"),
     "peanut_butter": ("peanut butter", "natural peanut butter", "unsweetened peanut butter"),
     "almonds": ("almonds", "badam", "california almonds"),
@@ -277,6 +280,9 @@ def matching_alias_groups(text: str) -> set[str]:
     for canon, pattern in _COMPILED_ALIAS_PATTERNS.items():
         if pattern.search(cleaned):
             hits.add(canon)
+    # Soy beverages/drinks must never collide with solid cooking soya chunks
+    if "soy_milk" in hits:
+        hits.discard("soya")
     return hits
 
 

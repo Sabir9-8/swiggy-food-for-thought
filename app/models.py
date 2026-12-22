@@ -113,6 +113,8 @@ class MacroTotals(BaseModel):
 class PGBaselineMacros(BaseModel):
     preset: PGMealPreset = "none"
     covered_slots: list[MealSlot] = Field(default_factory=list)
+    provided_staples: list[str] = Field(default_factory=list)
+    ai_parsed: bool = False
     included_in_rent: bool = True
     weekly_fee_deducted_inr: float = 0.0
     daily_protein_g: float = 0.0
@@ -256,6 +258,8 @@ class WeeklyOrderSlice(BaseModel):
     cash_outflow_inr: Optional[float] = None
     amortized_cost_inr: Optional[float] = None
     carryover_from_weeks: list[int] = Field(default_factory=list)
+    expired_carryover_count: int = 0
+    expired_items: list[str] = Field(default_factory=list)
 
 
 class BMIInfo(BaseModel):
@@ -447,6 +451,7 @@ class BOMItem(BaseModel):
     carryover_qty_grams: float = 0.0
     carryover_qty_units: float = 0.0
     carryover_from_week: Optional[int] = None
+    carryover_expired: bool = False
     net_needed_grams: Optional[float] = None
     net_needed_units: Optional[float] = None
     cash_outflow_inr: Optional[float] = None
@@ -541,6 +546,9 @@ class RecipePlan(BaseModel):
     recovery_summary: dict[str, int] = Field(default_factory=dict)
     queries_used: list[str] = Field(default_factory=list)
     ai_curated: bool = False
+    pool_metadata: Optional[dict[str, Any]] = None
+    expired_carryover_count: int = 0
+    expired_items: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
 
