@@ -220,3 +220,36 @@ def test_deterministic_fallback_handles_partial_staple_only_note() -> None:
     assert "rice" in pg.provided_staples
     assert pg.daily_protein_g == 8.0  # 4g + 4g realistic plain staple, NOT 47g!
     assert pg.daily_calories_kcal == 400.0
+
+
+def test_partial_pg_reroll_slot_preserves_skipped_staples_and_refreshes_warnings(tmp_path: Path) -> None:
+    from app.models import CatalogItem
+    from app.recipe_planner import build_recipe_plan, reroll_recipe_slot, resolve_recipe_plan_skus
+    from data.seed_nutrition import MOCK_CATALOG
+
+    cfg = Settings(use_mock_mcp=True, nutrition_db_path=tmp_path / "pg_reroll.db")
+    intake = StudentIntake(
+        weekly_budget_inr=1200.0,
+        diet="non_veg",
+        pg_preset="custom",
+        pg_custom_description="I only get rice at lunch and dinner",
+    )
+    pg, _ = compute_pg_offsets(intake)
+    catalog = [CatalogItem(**e) for e in MOCK_CATALOG]
+    draft = build_recipe_plan(catalog=[], intake=intake, settings=cfg, pg_override=pg)
+    plan = resolve_recipe_plan_skus(draft, catalog=catalog, settings=cfg)
+
+    target = next(e for e in plan.meal_matrix if not e.is_pg_covered)
+    swapped = reroll_recipe_slot(
+        plan,
+        day=target.day,
+        slot=target.slot,
+        catalog=[],
+        exclude_recipe_id=target.recipe_id,
+        settings=cfg,
+    )
+    re_resolved = resolve_recipe_plan_skus(swapped, catalog=catalog, settings=cfg)
+
+    assert all("rice" not in it.name.lower() for it in re_resolved.cart_items)
+    pg_warnings = [w for w in re_resolved.warnings if w.startswith("Already provided by PG ")]
+    assert len(pg_warnings) <= 1

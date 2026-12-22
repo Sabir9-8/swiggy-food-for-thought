@@ -2310,6 +2310,7 @@ def reroll_recipe_slot(
             existing_plan.intake,
             resolver,
             excluded_by_slot=excl_map,
+            pg_provided_staples=pg.provided_staples,
         )
     )
     totals = _recompute_totals(updated_matrix, pg, existing_plan.intake, bom_items, weekly_cart, monthly_cart)
@@ -2396,6 +2397,7 @@ def resolve_recipe_plan_skus(
         "Calories are ",
         "Fiber is ",
         "Real cart total ",
+        "Already provided by PG ",
     )
     _RECALC_WITH_CATALOG_PREFIXES = (
         "Swiggy MCP returned 0 live SKUs",
